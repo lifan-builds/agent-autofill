@@ -1,6 +1,7 @@
 ---
 name: agent-autofill-form-memory
 description: "Suggest and retrieve reusable Agent Autofill records while preparing or reviewing a form, then let the acting agent complete and submit it through its browser after the required confirmation gate. Do not use for unrelated email search, account administration, or generic profile writing."
+triggers: [user]
 ---
 
 # Agent Autofill form memory

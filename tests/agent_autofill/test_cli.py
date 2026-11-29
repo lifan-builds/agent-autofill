@@ -1408,3 +1408,16 @@ def test_messages_add_and_messages_test_verify_readonly_access(
         cli.main(["--db", "unused.sqlite", "messages-test"])
     assert "Messages database not found" in str(exc.value)
     assert "Fix:" in str(exc.value)
+
+
+def test_tty_star_hint_prints_only_on_interactive_tty(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: False)
+    assert cli.main(["demo"]) == 0
+    assert "Star on GitHub:" not in capsys.readouterr().out
+
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    assert cli.main(["demo", "--json"]) == 0
+    assert "Star on GitHub:" not in capsys.readouterr().out
+
+    assert cli.main(["demo"]) == 0
+    assert "Star on GitHub: https://github.com/lifan-builds/agent-autofill" in capsys.readouterr().out

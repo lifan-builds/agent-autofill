@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import re
+import sys
 import tomllib
 from datetime import date, time
 from importlib.metadata import version
@@ -83,6 +84,12 @@ def _print_next(message: str) -> None:
     """Print the one next action users can take after a CLI operation."""
 
     print(f"Next: {message}")
+
+
+def _print_tty_star_hint(stream: Any = None) -> None:
+    target = sys.stdout if stream is None else stream
+    if getattr(target, "isatty", lambda: False)():
+        print("Star on GitHub: https://github.com/lifan-builds/agent-autofill", file=target)
 
 
 def _print_fix(message: str) -> None:
@@ -1571,6 +1578,13 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="pair the local service and merge the agent-autofill MCP entry into the client config file",
     )
+    from .plugin_setup import configure_plugin_setup_parser
+
+    plugin_setup = sub.add_parser(
+        "plugin-setup",
+        help="install the bundled Agent Autofill skills, native Antigravity plugin, or DeepSeek Harness config",
+    )
+    configure_plugin_setup_parser(plugin_setup)
     serve = sub.add_parser("serve", help="run the local JSON-lines MCP transport")
     serve.add_argument(
         "--service",
@@ -1657,7 +1671,12 @@ def _codex_config(source: str, command: str, args: list[str]) -> str:
 
 
 def main(argv=None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "plugin-setup":
+        from .plugin_setup import run_plugin_setup_args
+
+        return run_plugin_setup_args(args, db_path=args.db, error_fn=parser.error)
     if args.command == "review-agent":
         from .agent_onboarding import run
 
@@ -1798,6 +1817,7 @@ def main(argv=None) -> int:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(contents, encoding="utf-8")
         print(json.dumps(result, indent=2))
+        _print_tty_star_hint(sys.stderr)
         return 0
     if args.command == "pair-browser":
         from .fill_server import pair_browser
@@ -1834,6 +1854,7 @@ def main(argv=None) -> int:
                 print(f"Passed: {step['step']}")
             print(demo["scope"])
             _print_next("agent-autofill start")
+            _print_tty_star_hint()
         return 0
     if args.command == "email-test-thunderbird":
         try:
@@ -2449,4 +2470,5 @@ def main(argv=None) -> int:
             _print_next(
                 f"agent-autofill --db {args.db} status; open `inbox-web` for a visual inventory"
             )
+        _print_tty_star_hint()
     return 0

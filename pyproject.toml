@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-autofill"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local-first personal information broker for AI agents"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -37,7 +37,12 @@ agent-autofill-server = "agent_autofill.server:main"
 include = ["agent_autofill*"]
 
 [tool.setuptools.package-data]
-agent_autofill = ["review_assets/*.html", "review_assets/*.css", "review_assets/*.js"]
+agent_autofill = [
+  "review_assets/*.html",
+  "review_assets/*.css",
+  "review_assets/*.js",
+  "bundle/**/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -489,6 +489,7 @@ def test_mcp_introspection_succeeds_without_touching_os_credential_store(
             "\n".join(
                 json.dumps(req)
                 for req in [
+                    {"jsonrpc": "2.0", "id": 0, "method": "server/discover"},
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
                     {"jsonrpc": "2.0", "method": "notifications/initialized"},
                     {"jsonrpc": "2.0", "id": 2, "method": "ping"},
@@ -506,6 +507,9 @@ def test_mcp_introspection_succeeds_without_touching_os_credential_store(
 
     captured = capsys.readouterr()
     replies = [json.loads(line) for line in captured.out.splitlines()]
+    assert replies.pop(0) == {
+        "jsonrpc": "2.0", "id": 0, "error": {"code": -32601, "message": "Method not found"},
+    }
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, 6]
     assert replies[0]["result"]["serverInfo"]["name"] == "agent-autofill"
     assert replies[1]["result"] == {}

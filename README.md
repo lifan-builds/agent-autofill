@@ -1,12 +1,13 @@
 # Agent Autofill
 
 <p align="center">
-  <strong>Local encrypted autofill and 2FA broker for AI agents.</strong><br>
-  Give Claude, Cursor, Codex, and Antigravity your saved profiles, logins, payment cards, and live <strong>Mac Messages (zero Full Disk Access)</strong> or email OTP codes over local MCP — while keeping secrets encrypted on your Mac and form submission behind your confirmation.
+  <strong>Chrome-seeded, local-encrypted autofill and form memory for AI agents.</strong><br>
+  Your Chrome already knows your Home vs. Work addresses, contact details, logins, and cards — while every AI agent starts blank. Agent Autofill seeds from Chrome locally, stores values in a macOS Keychain-encrypted SQLite vault, matches form fields by metadata before reading values, and pauses for your confirmation before external submit or payment.
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/agent-autofill/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/agent-autofill?color=3776AB"></a>
+  <a href="https://www.skills.sh/lifan-builds/agent-autofill"><img alt="skills.sh" src="https://skills.sh/b/lifan-builds/agent-autofill"></a>
   <a href="https://glama.ai/mcp/servers/lifan-builds/agent-autofill"><img alt="lifan-builds/agent-autofill MCP server" src="https://glama.ai/mcp/servers/lifan-builds/agent-autofill/badges/score.svg"></a>
   <a href="https://www.python.org/downloads/"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white"></a>
   <a href="https://modelcontextprotocol.io/"><img alt="MCP local stdio" src="https://img.shields.io/badge/MCP-local%20stdio-6E56CF"></a>
@@ -18,10 +19,10 @@
 <p align="center">
   <a href="https://clifan.com/agent-autofill/">Website</a> ·
   <a href="#try-it-in-10-seconds">1-command quickstart</a> ·
-  <a href="#zero-full-disk-access-mac-messages-2fa">Zero-FDA Mac Messages 2FA</a> ·
+  <a href="docs/chrome-seed-onboarding.md">Chrome seed intake</a> ·
+  <a href="#llm-guided-record-matching">Form memory</a> ·
   <a href="#watch-the-33-second-product-tour">Product tour</a> ·
   <a href="https://clifan.com/agent-autofill/demo/">Interactive demo</a> ·
-  <a href="#choose-your-delivery-mode">Delivery modes</a> ·
   <a href="docs/index.md">Docs</a>
 </p>
 
@@ -44,18 +45,39 @@ Passed: Deliver a login through a one-time browser handoff
 Passed: Revoke the agent and verify the next read is denied
 ```
 
-**Connect it to your MCP agent** (Claude Desktop, Cursor, Codex, or Antigravity):
+### 1. Antigravity (1-command native plugin + 3 skills)
+
+Installs the native Antigravity plugin to `~/.gemini/config/plugins/agent-autofill/` (MCP server + `agent-autofill`, `agent-autofill-chrome-intake`, and `agent-autofill-form-memory` skills + routing rule) and pairs the local Keychain vault:
 
 ```bash
+uvx --from agent-autofill agent-autofill plugin-setup --antigravity
+```
+
+### 2. Claude Code, Codex, Cursor, or `skills.sh`
+
+```bash
+# Install the 3 bundled skills across detected harnesses (--claude, --codex, --cursor, --all) or via skills.sh:
+uvx --from agent-autofill agent-autofill plugin-setup --all
+npx skills add lifan-builds/agent-autofill
+
+# Initialize the Keychain-backed local vault and register the MCP server:
 uv tool install agent-autofill
-agent-autofill start                                 # create the Keychain-backed encrypted vault
+agent-autofill start
 agent-autofill mcp-install --client claude --write   # or cursor, codex, antigravity
 ```
 
-> **Platform:** macOS first (Keychain, Chrome intake, and Messages 2FA). Linux and Windows support are coming soon.
+### 3. DeepSeek Harness (`dsh`) desktop users
+
+```bash
+uvx --from agent-autofill agent-autofill plugin-setup --dsh
+# Or via dsh CLI:
+dsh plugin --profile desktop add github:lifan-builds/agent-autofill#path:integrations/dsh-plugin
+```
+
+> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA). Linux and Windows support are coming soon. Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) for `0.0 px`-drift background Chrome and macOS execution.
 > Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).
 
-Tired of copy-pasting addresses, logins, and 2FA codes into agent sessions? [Star this repo](https://github.com/lifan-builds/agent-autofill) so other builders can find it.
+Tired of copy-pasting addresses, logins, and cards into agent sessions? [Star this repo](https://github.com/lifan-builds/agent-autofill) so other builders can find it.
 
 ## Zero-Full-Disk-Access Mac Messages 2FA
 
@@ -288,9 +310,13 @@ Read the [support matrix](docs/support-matrix.md) before integrating, and use [S
 
 <!-- mcp-name: io.github.lifan-builds/agent-autofill -->
 
+## Community
+
+Thanks to the [LINUX DO](https://linux.do) open-source developer community for discussions and feedback.
+
 ## License
 
-Open source under [AGPL-3.0-only](https://github.com/lifan-builds/agent-autofill/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](ATTRIBUTION.md). Copies and modified versions must keep this credit in their README and `--version` or About output, mark their changes, and may not use the Agent Autofill name:
+Open source under [AGPL-3.0-only](https://github.com/lifan-builds/agent-autofill/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/agent-autofill/blob/main/ATTRIBUTION.md). Copies and modified versions must keep this credit in their README and `--version` or About output, mark their changes, and may not use the Agent Autofill name:
 
 > Based on Agent Autofill by lifan-builds (https://github.com/lifan-builds/agent-autofill)
 

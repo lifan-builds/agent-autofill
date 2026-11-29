@@ -1,0 +1,18 @@
+{
+  "name": "agent-autofill",
+  "displayName": "Agent Autofill + Form Memory",
+  "version": "0.2.1",
+  "description": "Local-first Keychain-encrypted autofill and form-memory broker for AI agents, bundled with Chrome profile intake and contextual form-memory skills.",
+  "author": {
+    "name": "lifan-builds",
+    "url": "https://github.com/lifan-builds"
+  },
+  "homepage": "https://clifan.com/agent-autofill/",
+  "repository": "https://github.com/lifan-builds/agent-autofill",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Seed Agent Autofill from my Chrome Default profile and review Home vs Work address bundles",
+    "Match this form's fields against my saved Agent Autofill profile and pause before submitting",
+    "Show what profile fields, logins, and sources are currently configured in Agent Autofill"
+  ]
+}

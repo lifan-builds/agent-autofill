@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1
+
+- Added `agent-autofill plugin-setup` (`--antigravity`, `--dsh`, `--claude`,
+  `--codex`, `--cursor`, `--all`, `--skill-only`) bundling the MCP broker,
+  routing rule, and all three Agent Autofill skills into a 1-command native
+  Antigravity plugin and DeepSeek Harness (`integrations/dsh-plugin/`) bundle.
+- Refocused `README.md` quickstart around Chrome-seeded local-encrypted autofill
+  and metadata-first form memory across MCP clients and `skills.sh`.
+- Returned JSON-RPC `-32601 Method not found` on unknown server discovery calls
+  without touching the OS credential store, and added interactive TTY-only
+  GitHub star hints on `demo`, `start`, and `mcp-install --write`.
+
 ## 0.2.0
 
 - Added zero-Full-Disk-Access macOS Messages reading via read-only

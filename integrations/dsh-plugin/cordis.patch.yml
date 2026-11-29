@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
+- insert:
+    - id: mcp-agent-autofill
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: "agent-autofill"
+        transport: "stdio"
+        command: "uvx"
+        args: [ "--from", "agent-autofill", "agent-autofill-server", "--service", "dsh" ]
+        startupTimeoutMs: 120000

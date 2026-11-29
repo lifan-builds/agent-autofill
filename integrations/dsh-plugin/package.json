@@ -1,0 +1,18 @@
+{
+  "name": "@lifan-builds/dsh-plugin-agent-autofill",
+  "version": "0.2.1",
+  "description": "Local-first Keychain-encrypted autofill and form-memory MCP broker for DeepSeek Harness (dsh), launched via uvx.",
+  "license": "AGPL-3.0-only",
+  "author": "lifan-builds",
+  "homepage": "https://clifan.com/agent-autofill/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lifan-builds/agent-autofill.git",
+    "directory": "integrations/dsh-plugin"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,6 +1,7 @@
 ---
 name: agent-autofill-chrome-intake
 description: Bootstrap Agent Autofill from a user-selected local Chrome profile by organizing saved autofill names, contact details, and addresses, with an optional explicit local-only import of Chrome Password Manager credentials. Use for Chrome cold-start intake, not general form filling, autocomplete-history mining, payment extraction, or browser automation.
+triggers: [user]
 ---
 
 # Chrome agentic intake

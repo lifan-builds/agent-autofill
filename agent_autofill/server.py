@@ -251,9 +251,16 @@ def main(argv=None):
                         ],
                         "isError": False,
                     }
-                else:
+                elif any(tool["name"] == name for tool in TOOLS):
                     active_broker, active_conn = _ensure_broker()
                     result = _call(active_broker, name, p, connection=active_conn)
+                else:
+                    if req_id is not None:
+                        print(json.dumps({
+                            "jsonrpc": "2.0", "id": req_id,
+                            "error": {"code": -32601, "message": "Method not found"},
+                        }), flush=True)
+                    continue
                 if req_id is not None:
                     print(
                         json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}),
