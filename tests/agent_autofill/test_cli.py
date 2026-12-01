@@ -1299,6 +1299,7 @@ def test_mcp_install_prints_and_writes_client_config(monkeypatch, tmp_path, caps
 
 def test_mcp_install_codex_preview_and_write(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     connect = Mock()
     monkeypatch.setattr("agent_autofill.local.connect_service", connect)
     config_file = tmp_path / ".codex/config.toml"

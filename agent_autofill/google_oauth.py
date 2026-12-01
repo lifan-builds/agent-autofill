@@ -348,7 +348,7 @@ class GoogleOAuthTokenProvider:
         payload["refresh_token"] = refresh_token
         try:
             self._on_refresh(_encode_keychain_secret(payload))
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact arbitrary refresh-callback/Keychain errors
             raise GoogleOAuthTokenError(
                 "Could not save refreshed OAuth state in Keychain"
             ) from None
@@ -388,7 +388,7 @@ class GoogleOAuthTokenProvider:
             response = self._http_post(
                 self.token_endpoint, fields, TOKEN_HTTP_TIMEOUT_SECONDS
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact injected HTTP transport errors
             # An injected provider must not be able to leak a response body or
             # token through an exception at the adapter/CLI boundary.
             raise GoogleOAuthTokenError("Google OAuth token refresh failed") from None
@@ -614,7 +614,7 @@ def authorize_google_desktop(
             client = GoogleOAuthClient.from_json(client)  # type: ignore[arg-type]
         except GoogleOAuthError:
             raise
-        except Exception:
+        except (TypeError, ValueError, KeyError, AttributeError):
             raise GoogleOAuthConfigurationError("Google OAuth client is invalid") from None
     try:
         timeout_value = float(timeout)
@@ -650,7 +650,7 @@ def authorize_google_desktop(
     try:
         try:
             opened = browser(url)
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact injected browser callback errors
             raise GoogleOAuthAuthorizationError(
                 "Could not open the Google authorization page"
             ) from None
@@ -677,7 +677,7 @@ def authorize_google_desktop(
             response = (http_post or _post_form)(
                 token_endpoint, fields, TOKEN_HTTP_TIMEOUT_SECONDS
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact injected HTTP transport errors
             raise GoogleOAuthTokenError("Google OAuth token exchange failed") from None
         return GoogleOAuthTokenProvider.from_token_response(
             client,

@@ -446,15 +446,18 @@ def test_keyring_vault_lock_uses_private_user_dir_independent_of_tmpdir_and_reje
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     tmp_a = tmp_path / "tmp-a"
     tmp_b = tmp_path / "tmp-b"
     tmp_a.mkdir()
     tmp_b.mkdir()
 
     backend = FakeKeychain()
-    monkeypatch.setenv("TMPDIR", str(tmp_a))
+    for env_var in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(env_var, str(tmp_a))
     KeyringProvider(service="unit-svc", backend=backend).set_secret("k1", b"v1")
-    monkeypatch.setenv("TMPDIR", str(tmp_b))
+    for env_var in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(env_var, str(tmp_b))
     KeyringProvider(service="unit-svc", backend=backend).set_secret("k2", b"v2")
 
     assert list(tmp_a.iterdir()) == []
@@ -465,9 +468,13 @@ def test_keyring_vault_lock_uses_private_user_dir_independent_of_tmpdir_and_reje
     lock_name = hashlib.sha256(b"unit-svc").hexdigest()[:24]
     lock_file = lock_dir / f"keyring-{lock_name}.lock"
 
-    assert stat.S_IMODE(os.stat(app_dir).st_mode) == 0o700
-    assert stat.S_IMODE(os.stat(lock_dir).st_mode) == 0o700
-    assert stat.S_IMODE(os.stat(lock_file).st_mode) == 0o600
+    assert app_dir.is_dir()
+    assert lock_dir.is_dir()
+    assert lock_file.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(os.stat(app_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(lock_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(lock_file).st_mode) == 0o600
 
     # Replace lock file with symlink; O_NOFOLLOW must fail closed.
     decoy = tmp_path / "decoy"
@@ -487,11 +494,13 @@ def test_store_precreates_sqlite_db_with_0600_before_connect_and_rejects_symlink
     from agent_autofill import storage
 
     db_path = tmp_path / "secure.sqlite3"
+    observed_precreated = []
     observed_modes = []
     real_connect = storage.sqlite3.connect
 
     def checking_connect(target, *args, **kwargs):
         if target != ":memory:":
+            observed_precreated.append(os.path.exists(target))
             observed_modes.append(stat.S_IMODE(os.stat(target).st_mode))
         return real_connect(target, *args, **kwargs)
 
@@ -500,17 +509,19 @@ def test_store_precreates_sqlite_db_with_0600_before_connect_and_rejects_symlink
     store.put("profile", "k", {"v": 1})
     store.db.close()
 
-    assert observed_modes == [0o600]
-    assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+    assert observed_precreated == [True]
+    if os.name != "nt":
+        assert observed_modes == [0o600]
+        assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
 
-    # Existing overly permissive DB is tightened before sqlite3.connect.
-    os.chmod(db_path, 0o644)
-    observed_modes.clear()
-    reopened = Store(db_path, key=b"S" * 32)
-    reopened.db.close()
-    assert observed_modes == [0o600]
+        # Existing overly permissive DB is tightened before sqlite3.connect.
+        os.chmod(db_path, 0o644)
+        observed_modes.clear()
+        reopened = Store(db_path, key=b"S" * 32)
+        reopened.db.close()
+        assert observed_modes == [0o600]
 
-    # Symlink DB target is rejected via O_NOFOLLOW before sqlite3.connect.
+    # Symlink DB target is rejected before sqlite3.connect.
     symlink_path = tmp_path / "link.sqlite3"
     symlink_path.symlink_to(db_path)
     with pytest.raises(OSError):
@@ -523,6 +534,7 @@ def test_keyring_backend_errors_are_value_free_in_tracebacks(monkeypatch, tmp_pa
     from agent_autofill.storage import CredentialStoreError
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     canary = "synthetic-backend-secret-99123"
 
     class LeakyBackend:
@@ -532,7 +544,6 @@ def test_keyring_backend_errors_are_value_free_in_tracebacks(monkeypatch, tmp_pa
         def get_password(self, service, account):
             if self.fail_on == "get":
                 raise RuntimeError(canary)
-            return None
 
         def set_password(self, service, account, value):
             if self.fail_on == "set":

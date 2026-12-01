@@ -258,7 +258,7 @@ class IMAPEmailAdapter:
                 if getter is None:
                     raise TypeError("OAuth provider has no access-token method")
                 token = getter() if callable(getter) else getter
-            except Exception:
+            except Exception:  # noqa: BLE001 - redact arbitrary OAuth provider errors
                 # Provider exceptions can contain an HTTP response or token;
                 # translate them before they reach CLI, MCP, or audit output.
                 raise IMAPAuthenticationError(
@@ -279,7 +279,7 @@ class IMAPEmailAdapter:
             conn = imaplib.IMAP4_SSL(
                 self.host, self.port, ssl_context=ssl.create_default_context(), timeout=30.0
             )
-        except Exception:
+        except (imaplib.IMAP4.error, OSError, ValueError):
             raise IMAPConnectionError("IMAP connection failed") from None
 
         try:
@@ -291,7 +291,7 @@ class IMAPEmailAdapter:
                 status, _ = conn.authenticate("XOAUTH2", auth)
             else:
                 status, _ = conn.login(self.username, self.password)
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact arbitrary IMAP auth/server errors
             self._logout(conn)
             raise IMAPAuthenticationError("IMAP authentication failed") from None
         if status != "OK":
@@ -306,7 +306,7 @@ class IMAPEmailAdapter:
                 escaped = mailbox.replace("\\", "\\\\").replace('"', '\\"')
                 mailbox = f'"{escaped}"'
             status, _ = conn.select(mailbox, readonly=True)
-        except Exception:
+        except (imaplib.IMAP4.error, OSError, ValueError):
             self._logout(conn)
             raise IMAPMailboxError("IMAP mailbox selection failed") from None
         if status != "OK":
@@ -359,7 +359,11 @@ class IMAPEmailAdapter:
                     return None
                 # imaplib splits FETCH metadata around the message literal.
                 metadata += next(fetched, b"")
-                date = re.search(rb'[( ]INTERNALDATE(?= |\)|$)(?: +"([^"]* [+-]\d{4})")?', metadata, re.I)
+                date = re.search(
+                    rb'[( ]INTERNALDATE(?= |\)|$)(?: +"([^"]* [+-]\d{4})")?',
+                    metadata,
+                    re.IGNORECASE,
+                )
                 internal_date = (date[1] or b"").decode("ascii", "replace") if date else None
                 if internal_date and internal_date.endswith(" -0000"):
                     # The email date parser treats -0000 as a naive datetime.

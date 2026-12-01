@@ -524,9 +524,7 @@ def _is_financial_field(raw: dict[str, Any], label: str) -> bool:
     if _contains_term(label, _FINANCIAL_TERMS):
         return True
     legend = raw.get("group_legend")
-    if isinstance(legend, str) and _contains_term(legend, _FINANCIAL_TERMS):
-        return True
-    return False
+    return isinstance(legend, str) and _contains_term(legend, _FINANCIAL_TERMS)
 
 
 def _is_split_phone_field(raw: dict[str, Any], label: str, semantic: str | None) -> bool:

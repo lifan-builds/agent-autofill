@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -18,8 +19,13 @@ from cryptography.fernet import Fernet, InvalidToken
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - the supported host is macOS/Unix.
+except ImportError:  # pragma: no cover - Windows uses msvcrt.
     fcntl = None  # type: ignore[assignment]
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    msvcrt = None  # type: ignore[assignment]
 
 
 def _ensure_private_dir(path: Path) -> Path:
@@ -34,6 +40,15 @@ def _ensure_private_dir(path: Path) -> Path:
             os.mkdir(path, 0o700)
         except FileExistsError:
             pass
+    if os.name == "nt":
+        # Windows CRT os.open() cannot open directory handles (raises PermissionError);
+        # lstat verifies the directory without following symlinks.
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError("private application directory must not be a symlink")
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError("private application directory is not a directory")
+        return path
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -47,7 +62,7 @@ def _ensure_private_dir(path: Path) -> Path:
             raise RuntimeError("private application directory is not a directory")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
             raise RuntimeError("private application directory is not owned by the current user")
-        if stat.S_IMODE(st.st_mode) & 0o077:
+        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
             os.fchmod(fd, 0o700)
     finally:
         os.close(fd)
@@ -63,6 +78,8 @@ def _prepare_private_sqlite_file(db_path: Path) -> None:
     """Pre-create or validate a user-owned 0600 SQLite file before sqlite3.connect."""
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    if not hasattr(os, "O_NOFOLLOW") and db_path.is_symlink():
+        raise OSError(errno.ELOOP, "refusing to follow symlink", str(db_path))
     flags = (
         os.O_RDWR
         | os.O_CREAT
@@ -76,7 +93,7 @@ def _prepare_private_sqlite_file(db_path: Path) -> None:
             raise ValueError("database path must be a regular file")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
             raise ValueError("database file is not owned by the current user")
-        if stat.S_IMODE(st.st_mode) & 0o077:
+        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
             os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
@@ -85,6 +102,8 @@ def _prepare_private_sqlite_file(db_path: Path) -> None:
 def _tighten_existing_private_file(path: Path) -> None:
     """Validate and tighten an existing SQLite sidecar file without following symlinks."""
 
+    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+        raise OSError(errno.ELOOP, "refusing to follow symlink", str(path))
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -100,7 +119,7 @@ def _tighten_existing_private_file(path: Path) -> None:
             raise ValueError("database sidecar path must be a regular file")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
             raise ValueError("database sidecar file is not owned by the current user")
-        if stat.S_IMODE(st.st_mode) & 0o077:
+        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
             os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
@@ -269,6 +288,8 @@ class KeyringProvider(KeyProvider):
         lock_dir = _vault_lock_dir()
         lock_name = hashlib.sha256(self.service.encode("utf-8")).hexdigest()[:24]
         lock_path = lock_dir / f"keyring-{lock_name}.lock"
+        if not hasattr(os, "O_NOFOLLOW") and lock_path.is_symlink():
+            raise OSError(errno.ELOOP, "refusing to follow symlink", str(lock_path))
         flags = (
             os.O_RDWR
             | os.O_CREAT
@@ -282,15 +303,24 @@ class KeyringProvider(KeyProvider):
                 raise RuntimeError("vault lock path is not a regular file")
             if hasattr(os, "getuid") and st.st_uid != os.getuid():
                 raise RuntimeError("vault lock file is not owned by the current user")
-            if stat.S_IMODE(st.st_mode) & 0o077:
+            if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
                 os.fchmod(fd, 0o600)
-            if fcntl is None:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            elif sys.platform == "win32" and msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
                 raise RuntimeError("vault file locking is unavailable on this platform")
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -342,7 +372,7 @@ class KeyringProvider(KeyProvider):
             serialized = self._keyring().get_password(
                 self.service, self._VAULT_ACCOUNT
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             raise CredentialStoreError(exc) from None
         if serialized is None:
             vault = self._empty_vault()
@@ -369,7 +399,7 @@ class KeyringProvider(KeyProvider):
             self._keyring().set_password(
                 self.service, self._VAULT_ACCOUNT, serialized
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             raise CredentialStoreError(exc) from None
         self._vault = vault
 
@@ -378,7 +408,7 @@ class KeyringProvider(KeyProvider):
             return None
         try:
             value = self._keyring().get_password(self.service, name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             raise CredentialStoreError(exc) from None
         return self._decode(value, "legacy secret") if value else None
 
@@ -387,7 +417,7 @@ class KeyringProvider(KeyProvider):
             return
         try:
             self._keyring().delete_password(self.service, name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             message = str(exc).lower()
             if (
                 isinstance(exc, (KeyError, LookupError))
@@ -435,7 +465,7 @@ class KeyringProvider(KeyProvider):
                 return raw
         except (OSError, RuntimeError):
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - redact unexpected keyring backend errors
             raise CredentialStoreError(exc) from None
 
     def get_secret(self, name: str) -> bytes | None:
