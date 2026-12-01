@@ -3,11 +3,14 @@
 """Minimal JSON-lines MCP-style transport for local clients."""
 
 import argparse
+import inspect
 import json
 import os
 import sys
 import threading
+from collections.abc import Callable
 from importlib.metadata import version
+from typing import Any
 
 from . import ATTRIBUTION
 from .catalog import TOOLS
@@ -32,6 +35,19 @@ def _initialize_update_instructions() -> str | None:
             f"Upgrade with `{upd.upgrade_command}`. {upd.mcp_reload_hint}"
         )
     return None
+
+
+def _invoke_bound(
+    name: str,
+    fn: Callable[..., Any],
+    leading_args: tuple[Any, ...],
+    params: dict[str, Any],
+) -> Any:
+    try:
+        inspect.signature(fn).bind(*leading_args, **params)
+    except TypeError as exc:
+        raise BrokerError(f"invalid arguments for {name}: {exc}") from None
+    return fn(*leading_args, **params)
 
 
 def _call(
@@ -61,58 +77,56 @@ def _call(
         "match_email_sources",
     } and not broker.authenticate_agent(agent, token):
         raise BrokerError("agent authentication failed")
-    dispatch = {
-        "write_context": lambda: ContextMemory(broker).write(agent, **params),
-        "get_task_context": lambda: ContextMemory(broker).retrieve(agent, **params),
-        "list_sources": lambda: broker.list_sources(**params),
-        "list_profile_fields": lambda: broker.list_profile_fields(**params),
-        "list_profile_groups": lambda: broker.list_profile_groups(),
-        "match_form_fields": lambda: broker.match_form_fields(**params),
-        "record_form_mapping_feedback": lambda: broker.record_form_mapping_feedback(
-            agent, **params
+    dispatch: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {
+        "write_context": (ContextMemory(broker).write, (agent,)),
+        "get_task_context": (ContextMemory(broker).retrieve, (agent,)),
+        "list_sources": (broker.list_sources, ()),
+        "list_profile_fields": (broker.list_profile_fields, ()),
+        "list_profile_groups": (broker.list_profile_groups, ()),
+        "match_form_fields": (broker.match_form_fields, ()),
+        "record_form_mapping_feedback": (broker.record_form_mapping_feedback, (agent,)),
+        "list_credentials": (broker.list_credentials, ()),
+        "match_credentials": (broker.match_credentials, ()),
+        "list_financial_records": (broker.list_financial_records, ()),
+        "match_financial_records": (broker.match_financial_records, ()),
+        "write_records": (broker.write_records, (agent,)),
+        "update_record_scope": (broker.update_record_scope, (agent,)),
+        "request_credential_fields": (broker.request_credential_fields, (agent,)),
+        "request_credential": (broker.request_credential, (agent,)),
+        "request_financial_fields": (broker.request_financial_fields, (agent,)),
+        "request_profile_fields": (broker.request_profile_fields, (agent,)),
+        "search_email": (broker.search_email, (agent,)),
+        "get_email_message": (broker.get_email_message, (agent,)),
+        "request_auth_code": (broker.request_auth_code, (agent,)),
+        "request_auth_code_for_recipient": (broker.request_auth_code_for_recipient, (agent,)),
+        "request_messages_auth_code": (broker.request_messages_auth_code, (agent,)),
+        "match_email_sources": (broker.match_email_sources, ()),
+        "request_verification_link_for_recipient": (
+            broker.request_verification_link_for_recipient,
+            (agent,),
         ),
-        "list_credentials": lambda: broker.list_credentials(**params),
-        "match_credentials": lambda: broker.match_credentials(**params),
-        "list_financial_records": lambda: broker.list_financial_records(**params),
-        "match_financial_records": lambda: broker.match_financial_records(**params),
-        "write_records": lambda: broker.write_records(agent, **params),
-        "update_record_scope": lambda: broker.update_record_scope(agent, **params),
-        "request_credential_fields": lambda: broker.request_credential_fields(
-            agent, **params
-        ),
-        "request_credential": lambda: broker.request_credential(agent, **params),
-        "request_financial_fields": lambda: broker.request_financial_fields(
-            agent, **params
-        ),
-        "request_profile_fields": lambda: broker.request_profile_fields(
-            agent, **params
-        ),
-        "search_email": lambda: broker.search_email(agent, **params),
-        "get_email_message": lambda: broker.get_email_message(agent, **params),
-        "request_auth_code": lambda: broker.request_auth_code(agent, **params),
-        "request_auth_code_for_recipient": lambda: broker.request_auth_code_for_recipient(
-            agent, **params
-        ),
-        "request_messages_auth_code": lambda: broker.request_messages_auth_code(
-            agent, **params
-        ),
-        "match_email_sources": lambda: broker.match_email_sources(**params),
-        "request_verification_link_for_recipient": lambda: broker.request_verification_link_for_recipient(
-            agent, **params
-        ),
-        "search_messages": lambda: broker.search_messages(agent, **params),
-        "list_conversations": lambda: broker.list_conversations(agent, **params),
-        "get_message": lambda: broker.get_message(agent, **params),
-        "request_credential_use": lambda: broker.request_credential_use(
-            agent, **params
-        ),
+        "search_messages": (broker.search_messages, (agent,)),
+        "list_conversations": (broker.list_conversations, (agent,)),
+        "get_message": (broker.get_message, (agent,)),
+        "generate_and_store_password": (broker.generate_and_store_password, (agent,)),
+        "request_credential_use": (broker.request_credential_use, (agent,)),
     }
     if name not in dispatch:
         raise BrokerError(f"unknown method: {name}")
-    return dispatch[name]()
+    fn, leading_args = dispatch[name]
+    return _invoke_bound(name, fn, leading_args, params)
 
 
-def _register_connections(broker: Broker, keyring: KeyringProvider) -> None:
+def _connection_fingerprint(broker: Broker) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (str(row["key"]), str(row["value"]))
+        for row in broker.store.db.execute(
+            "select key, value from kv where namespace='connection' order by key"
+        ).fetchall()
+    )
+
+
+def _register_connections(broker: Broker, keyring: KeyringProvider | None) -> None:
     for row in broker.store.db.execute(
         "select key from kv where namespace='connection'"
     ):
@@ -126,7 +140,7 @@ def _register_connections(broker: Broker, keyring: KeyringProvider) -> None:
                     source_id, "email", config.get("label") or source_id
                 )
             secret_name = config.get("secret_name")
-            if not secret_name:
+            if not secret_name or keyring is None:
                 broker.mark_email_unavailable(source_id)
                 continue
             try:
@@ -154,12 +168,18 @@ def _register_connections(broker: Broker, keyring: KeyringProvider) -> None:
                 source_id, adapter, config.get("label")
             )
         elif config.get("kind") == "messages":
-            broker.register_message_adapter(
-                config["source_id"],
-                MacMessagesAdapter(
+            source_id = config.get("source_id") or row["key"]
+            backend = config.get("backend") or "auto"
+            try:
+                msg_adapter = MacMessagesAdapter(
                     config.get("database"),
-                    backend=config.get("backend", "auto"),
-                ),
+                    backend=backend,
+                )
+            except ValueError:
+                msg_adapter = MacMessagesAdapter(config.get("database"), backend="auto")
+            broker.register_message_adapter(
+                source_id,
+                msg_adapter,
                 config.get("label"),
             )
 
@@ -175,26 +195,59 @@ def main(argv=None):
     args = parser.parse_args(argv)
     connection = None
     broker = None
+    keyring_provider: KeyringProvider | None = None
+    connection_fingerprint: tuple[tuple[str, str], ...] | None = None
+    managed_connection_ids: dict[str, set[str]] = {"email": set(), "messages": set()}
+
+    def _connection_ids_in_store(active_broker: Broker) -> dict[str, set[str]]:
+        ids: dict[str, set[str]] = {"email": set(), "messages": set()}
+        for row in active_broker.store.db.execute(
+            "select key from kv where namespace='connection'"
+        ).fetchall():
+            config = active_broker.store.get("connection", row["key"])
+            if not config:
+                continue
+            source_id = config.get("source_id") or row["key"]
+            if config.get("kind") in {"imap", "gmail"}:
+                ids["email"].add(source_id)
+            elif config.get("kind") == "messages":
+                ids["messages"].add(source_id)
+        return ids
+
+    def _sync_connections(active_broker: Broker) -> None:
+        nonlocal connection_fingerprint, managed_connection_ids
+        current_fp = _connection_fingerprint(active_broker)
+        if connection_fingerprint is not None and current_fp == connection_fingerprint:
+            return
+        next_ids = _connection_ids_in_store(active_broker)
+        for stale_email in managed_connection_ids["email"] - next_ids["email"]:
+            active_broker.email_adapters.pop(stale_email, None)
+        for stale_msg in managed_connection_ids["messages"] - next_ids["messages"]:
+            active_broker.message_adapters.pop(stale_msg, None)
+        _register_connections(active_broker, keyring_provider)
+        managed_connection_ids = next_ids
+        connection_fingerprint = current_fp
 
     def _ensure_broker() -> tuple[Broker, LocalConnection | None]:
-        nonlocal connection, broker
+        nonlocal connection, broker, keyring_provider
         if broker is not None:
+            _sync_connections(broker)
             return broker, connection
         try:
             if args.service:
                 connection = connect_service(args.service, args.db)
-                keyring = connection.keyring
+                keyring_provider = connection.keyring
                 broker = connection.broker
             else:
-                keyring = KeyringProvider()
+                keyring_provider = KeyringProvider()
                 db_path = default_database_path(args.db)
                 key_name = args.key_name or db_path.expanduser().absolute().as_posix()
                 broker = Broker(
-                    Store(db_path, key_provider=keyring, key_name=key_name)
+                    Store(db_path, key_provider=keyring_provider, key_name=key_name)
                 )
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from exc
-        _register_connections(broker, keyring)
+        _sync_connections(broker)
         return broker, connection
 
     try:

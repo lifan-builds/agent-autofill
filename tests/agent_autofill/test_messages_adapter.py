@@ -292,3 +292,96 @@ def test_messages_adapter_ax_errors_surface_actionable_reasons(tmp_path, monkeyp
         adapter.check_connection()
     assert not_running.value.reason == "messages_app_not_running"
     assert "Messages app" in not_running.value.next_action
+
+
+def test_messages_adapter_db_query_errors_translate_to_messages_unavailable(tmp_path):
+    # Database file exists and opens, but lacks Messages tables -> OperationalError on query.
+    bad_db = tmp_path / "broken #1.db"
+    conn = sqlite3.connect(bad_db)
+    conn.execute("create table unrelated (id integer)")
+    conn.commit()
+    conn.close()
+
+    adapter = MacMessagesAdapter(bad_db, backend="db")
+    for call in (
+        lambda: adapter.list_conversations(),
+        lambda: adapter.search("hello"),
+        lambda: adapter.recent(300),
+        lambda: adapter.get("1"),
+    ):
+        with pytest.raises(MessagesUnavailable) as exc_info:
+            call()
+        assert exc_info.value.reason == "messages_unavailable"
+        assert "unrelated" not in str(exc_info.value)
+
+    # Non-integer message_id on db backend raises KeyError (not raw ValueError).
+    with pytest.raises(KeyError):
+        adapter.get("not-a-rowid")
+
+
+def test_messages_adapter_db_busy_and_permission_errors_during_query(tmp_path, monkeypatch):
+    db_path = tmp_path / "chat.db"
+    db_path.write_bytes(b"")
+
+    class FailingConn:
+        def __init__(self, err):
+            self._err = err
+
+        def execute(self, sql, *_args, **_kwargs):
+            if sql.startswith("PRAGMA"):
+                return
+            raise self._err
+
+        def close(self):
+            return None
+
+    adapter = MacMessagesAdapter(db_path, backend="db")
+
+    monkeypatch.setattr(
+        "agent_autofill.messages_adapter.sqlite3.connect",
+        lambda *_a, **_kw: FailingConn(sqlite3.OperationalError("database is locked")),
+    )
+    with pytest.raises(MessagesUnavailable) as busy_exc:
+        adapter.list_conversations()
+    assert busy_exc.value.reason == "messages_busy"
+
+    monkeypatch.setattr(
+        "agent_autofill.messages_adapter.sqlite3.connect",
+        lambda *_a, **_kw: FailingConn(sqlite3.OperationalError("authorization denied")),
+    )
+    with pytest.raises(MessagesUnavailable) as perm_exc:
+        adapter.search("code")
+    assert perm_exc.value.reason == "messages_permission_denied"
+
+
+def test_messages_adapter_empty_socket_falls_back_to_cli_and_discovers_user_bin(
+    tmp_path, monkeypatch
+):
+    from agent_autofill.messages_adapter import _default_fmu_command
+
+    # Cross-platform home override (HOME + USERPROFILE).
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("AGENT_AUTOFILL_FMU_COMMAND", raising=False)
+    monkeypatch.setattr("agent_autofill.messages_adapter.shutil.which", lambda _cmd: None)
+    monkeypatch.setattr("agent_autofill.messages_adapter.Path.home", lambda: tmp_path)
+
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_bin = bin_dir / "agy-cua"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    assert _default_fmu_command() == str(fake_bin)
+
+    # Empty socket response must fall back to CLI instead of aborting.
+    adapter = MacMessagesAdapter(backend="ax", fmu_socket=tmp_path / "missing.sock")
+    monkeypatch.setattr(adapter, "_query_fmu_socket", lambda _payload: None)
+    monkeypatch.setattr(
+        adapter,
+        "_query_fmu_cli",
+        lambda _req: '@a2 statictext "22395, Your code is 123456, Now"',
+    )
+    convs = adapter.list_conversations()
+    assert convs == [
+        {"conversation_id": "ax:22395", "title": "22395", "source": "mac-messages-ax"}
+    ]

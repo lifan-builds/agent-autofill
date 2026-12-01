@@ -1422,3 +1422,70 @@ def test_tty_star_hint_prints_only_on_interactive_tty(monkeypatch, capsys):
 
     assert cli.main(["demo"]) == 0
     assert "Star on GitHub: https://github.com/lifan-builds/agent-autofill" in capsys.readouterr().out
+
+
+def test_cli_password_generate_stores_encrypted_credential_without_printing_plaintext(
+    monkeypatch, capsys
+):
+    broker = Broker(Store(":memory:", key=b"p" * 32))
+    broker.create_agent("codex")
+    monkeypatch.setattr(cli, "_broker", lambda _path: broker)
+
+    assert (
+        cli.main(
+            [
+                "--db",
+                "unused.sqlite",
+                "password-generate",
+                "https://edge.example.test/signup",
+                "ada@example.test",
+                "--name",
+                "Edge Cloud",
+                "--length",
+                "18",
+                "--agent-id",
+                "codex",
+            ]
+        )
+        == 0
+    )
+    raw_out = capsys.readouterr().out
+    payload = json.loads(raw_out)
+    assert payload["status"] == "created"
+    assert payload["credential_id"] == "edge.example.test"
+    assert payload["password_policy"]["length"] == 18
+    assert payload["fill_handoff"]["fill_mode"] == "signup"
+    assert payload["fill_handoff"]["dual_save_chrome"] is True
+
+    consumed = broker.consume_credential_handle(
+        payload["fill_handoff"]["handle"],
+        "codex",
+        "https://edge.example.test",
+    )
+    assert len(consumed["password"]) == 18
+    assert consumed["password"] not in raw_out
+
+    # Rotating with --overwrite updates in place without echoing password.
+    assert (
+        cli.main(
+            [
+                "--db",
+                "unused.sqlite",
+                "generate-password",
+                "https://edge.example.test",
+                "ada@example.test",
+                "--overwrite",
+                "--length",
+                "22",
+            ]
+        )
+        == 0
+    )
+    rotated = json.loads(capsys.readouterr().out)
+    assert rotated["status"] == "updated"
+    assert rotated["password_policy"]["length"] == 22
+    assert rotated["fill_handoff"] is None
+    stored_pw = broker.store.get("credential", "edge.example.test")["password"]
+    assert len(stored_pw) == 22
+    assert stored_pw != consumed["password"]
+    assert stored_pw not in json.dumps(rotated)

@@ -64,6 +64,16 @@ _MAX_TEXT_LENGTH = 4096
 _MAX_SCOPE_ITEMS = 100
 _FORM_MAPPING_NAMESPACE = "form-mapping"
 _FORM_MAPPING_OUTCOMES = {"accepted", "corrected"}
+_PASSWORD_UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_PASSWORD_LOWERCASE = "abcdefghijklmnopqrstuvwxyz"
+_PASSWORD_DIGITS = "0123456789"
+_PASSWORD_DEFAULT_SYMBOLS = "!@#$%^&*-_+=?"
+_PASSWORD_AMBIGUOUS_CHARS = set("O0Il1|")
+_PASSWORD_MIN_LENGTH = 8
+_PASSWORD_MAX_LENGTH = 128
+_PASSWORD_DEFAULT_LENGTH = 20
+_CREDENTIAL_FILL_MODES = {"signup", "password_change", "login"}
+_SYSTEM_RANDOM = secrets.SystemRandom()
 _EMAIL_GRANT_OPERATIONS = {
     "email.search",
     "email.read",
@@ -543,6 +553,72 @@ def _normalize_additional_security_code(value: Any) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"\d{3}", value):
         raise BrokerError("additional security code must contain 3 digits")
     return value
+
+
+def generate_strong_password(
+    *,
+    length: int = _PASSWORD_DEFAULT_LENGTH,
+    include_uppercase: bool = True,
+    include_lowercase: bool = True,
+    include_digits: bool = True,
+    include_symbols: bool = True,
+    symbols: str | None = None,
+    exclude_ambiguous: bool = False,
+) -> tuple[str, list[str]]:
+    """Generate a Chrome-compatible cryptographically strong password locally."""
+
+    if isinstance(length, bool) or not isinstance(length, int):
+        raise BrokerError("password length must be an integer")
+    if length < _PASSWORD_MIN_LENGTH or length > _PASSWORD_MAX_LENGTH:
+        raise BrokerError(
+            f"password length must be between {_PASSWORD_MIN_LENGTH} and {_PASSWORD_MAX_LENGTH}"
+        )
+    for flag_name, flag_val in (
+        ("include_uppercase", include_uppercase),
+        ("include_lowercase", include_lowercase),
+        ("include_digits", include_digits),
+        ("include_symbols", include_symbols),
+        ("exclude_ambiguous", exclude_ambiguous),
+    ):
+        if not isinstance(flag_val, bool):
+            raise BrokerError(f"{flag_name} must be a boolean")
+
+    symbol_pool = _PASSWORD_DEFAULT_SYMBOLS
+    if symbols is not None:
+        if not isinstance(symbols, str) or not symbols or len(symbols) > 64:
+            raise BrokerError("symbols must be a non-empty string of at most 64 characters")
+        if any(ord(ch) < 33 or ord(ch) > 126 for ch in symbols):
+            raise BrokerError("symbols must contain only printable ASCII non-whitespace characters")
+        symbol_pool = "".join(dict.fromkeys(symbols))
+
+    pools: list[tuple[str, str]] = []
+    if include_uppercase:
+        pools.append(("uppercase", _PASSWORD_UPPERCASE))
+    if include_lowercase:
+        pools.append(("lowercase", _PASSWORD_LOWERCASE))
+    if include_digits:
+        pools.append(("digits", _PASSWORD_DIGITS))
+    if include_symbols:
+        pools.append(("symbols", symbol_pool))
+
+    if exclude_ambiguous:
+        pools = [
+            (name, "".join(ch for ch in chars if ch not in _PASSWORD_AMBIGUOUS_CHARS))
+            for name, chars in pools
+        ]
+    if not pools:
+        raise BrokerError("at least one password character class must be enabled")
+    for name, chars in pools:
+        if not chars:
+            raise BrokerError(f"password character class '{name}' has no available characters")
+    if length < len(pools):
+        raise BrokerError("password length is too short for the selected character classes")
+
+    chars_out = [secrets.choice(chars) for _, chars in pools]
+    combined = "".join(dict.fromkeys("".join(chars for _, chars in pools)))
+    chars_out.extend(secrets.choice(combined) for _ in range(length - len(chars_out)))
+    _SYSTEM_RANDOM.shuffle(chars_out)
+    return "".join(chars_out), [name for name, _ in pools]
 
 
 def _normal_identifier(value: Any, label: str) -> str:
@@ -2903,6 +2979,439 @@ class Broker:
             ],
         )
 
+    def _derive_generated_credential_id(self, origin_host: str, username: str) -> str:
+        base = re.sub(r"[^a-z0-9._-]+", "-", origin_host.lower()).strip("-.") or "account"
+        if re.search(r"\d{8,}", base) or _forbidden_transient_name(base):
+            base = f"site-{hashlib.sha256(origin_host.lower().encode()).hexdigest()[:12]}"
+        base = base[:_MAX_RECORD_ID_LENGTH]
+        existing = self.store.get("credential", base)
+        if existing is None or str(existing.get("username", "")).strip().lower() == username.strip().lower():
+            return _normal_identifier(base, "credential_id")
+        local_part = username.split("@", 1)[0].strip().lower()
+        user_slug = re.sub(r"[^a-z0-9_-]+", "-", local_part).strip("-")
+        if not user_slug or re.search(r"\d{8,}", user_slug) or _forbidden_transient_name(user_slug):
+            user_slug = hashlib.sha256(username.strip().lower().encode()).hexdigest()[:8]
+        suffix = f"-{user_slug}"
+        candidate = f"{base[: _MAX_RECORD_ID_LENGTH - len(suffix)]}{suffix}"
+        return _normal_identifier(candidate, "credential_id")
+
+    def generate_and_store_password(
+        self,
+        agent_id: str,
+        origin: str,
+        username: str,
+        *,
+        confirmed: Any = False,
+        name: str | None = None,
+        record_id: str | None = None,
+        credential_id: str | None = None,
+        target_origin: str | None = None,
+        purpose: str = "signup",
+        allowed_origins: list[str] | None = None,
+        allowed_purposes: list[str] | None = None,
+        note: str = "",
+        overwrite: bool = False,
+        length: int = _PASSWORD_DEFAULT_LENGTH,
+        include_uppercase: bool = True,
+        include_lowercase: bool = True,
+        include_digits: bool = True,
+        include_symbols: bool = True,
+        symbols: str | None = None,
+        exclude_ambiguous: bool = False,
+        issue_fill_handle: bool = True,
+        expires_in: int = 120,
+        fill_mode: str | None = None,
+        dual_save_chrome: bool = True,
+        provenance: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Generate a strong password locally, persist it to the encrypted vault, and never return plaintext."""
+
+        return self._generate_and_store_password_impl(
+            agent_id,
+            origin,
+            username,
+            confirmed=confirmed,
+            name=name,
+            record_id=record_id,
+            credential_id=credential_id,
+            target_origin=target_origin,
+            purpose=purpose,
+            allowed_origins=allowed_origins,
+            allowed_purposes=allowed_purposes,
+            note=note,
+            overwrite=overwrite,
+            length=length,
+            include_uppercase=include_uppercase,
+            include_lowercase=include_lowercase,
+            include_digits=include_digits,
+            include_symbols=include_symbols,
+            symbols=symbols,
+            exclude_ambiguous=exclude_ambiguous,
+            issue_fill_handle=issue_fill_handle,
+            expires_in=expires_in,
+            fill_mode=fill_mode,
+            dual_save_chrome=dual_save_chrome,
+            provenance=provenance,
+            local_admin=False,
+        )
+
+    def generate_credential_local(
+        self,
+        origin: str,
+        username: str,
+        *,
+        agent_id: str = "local-admin",
+        name: str | None = None,
+        record_id: str | None = None,
+        credential_id: str | None = None,
+        target_origin: str | None = None,
+        purpose: str = "signup",
+        allowed_origins: list[str] | None = None,
+        allowed_purposes: list[str] | None = None,
+        note: str = "",
+        overwrite: bool = False,
+        length: int = _PASSWORD_DEFAULT_LENGTH,
+        include_uppercase: bool = True,
+        include_lowercase: bool = True,
+        include_digits: bool = True,
+        include_symbols: bool = True,
+        symbols: str | None = None,
+        exclude_ambiguous: bool = False,
+        issue_fill_handle: bool = False,
+        expires_in: int = 120,
+        fill_mode: str | None = None,
+        dual_save_chrome: bool = True,
+        provenance: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """CLI-only local-admin wrapper for generating and storing a strong credential."""
+
+        return self._generate_and_store_password_impl(
+            agent_id,
+            origin,
+            username,
+            confirmed=True,
+            name=name,
+            record_id=record_id,
+            credential_id=credential_id,
+            target_origin=target_origin,
+            purpose=purpose,
+            allowed_origins=allowed_origins,
+            allowed_purposes=allowed_purposes,
+            note=note,
+            overwrite=overwrite,
+            length=length,
+            include_uppercase=include_uppercase,
+            include_lowercase=include_lowercase,
+            include_digits=include_digits,
+            include_symbols=include_symbols,
+            symbols=symbols,
+            exclude_ambiguous=exclude_ambiguous,
+            issue_fill_handle=issue_fill_handle,
+            expires_in=expires_in,
+            fill_mode=fill_mode,
+            dual_save_chrome=dual_save_chrome,
+            provenance=provenance,
+            local_admin=True,
+        )
+
+    def _generate_and_store_password_impl(
+        self,
+        agent_id: str,
+        origin: str,
+        username: str,
+        *,
+        confirmed: Any = False,
+        name: str | None = None,
+        record_id: str | None = None,
+        credential_id: str | None = None,
+        target_origin: str | None = None,
+        purpose: str = "signup",
+        allowed_origins: list[str] | None = None,
+        allowed_purposes: list[str] | None = None,
+        note: str = "",
+        overwrite: bool = False,
+        length: int = _PASSWORD_DEFAULT_LENGTH,
+        include_uppercase: bool = True,
+        include_lowercase: bool = True,
+        include_digits: bool = True,
+        include_symbols: bool = True,
+        symbols: str | None = None,
+        exclude_ambiguous: bool = False,
+        issue_fill_handle: bool = True,
+        expires_in: int = 120,
+        fill_mode: str | None = None,
+        dual_save_chrome: bool = True,
+        provenance: dict[str, Any] | None = None,
+        local_admin: bool = False,
+    ) -> dict[str, Any]:
+
+        if confirmed is not True:
+            raise BrokerError("confirmed must be true")
+        if not isinstance(overwrite, bool):
+            raise BrokerError("overwrite must be a boolean")
+        if not isinstance(issue_fill_handle, bool):
+            raise BrokerError("issue_fill_handle must be a boolean")
+        if not isinstance(dual_save_chrome, bool):
+            raise BrokerError("dual_save_chrome must be a boolean")
+        if isinstance(expires_in, bool) or not isinstance(expires_in, int):
+            raise BrokerError("expires_in must be an integer")
+        if expires_in < 1 or expires_in > 300:
+            raise BrokerError(
+                "credential handle lifetime must be between 1 and 300 seconds"
+            )
+
+        stored_origin = _normal_text(origin, "origin")
+        normalized_origin = _normalize_origin(stored_origin, "origin")
+        origin_host = _origin_hostname(normalized_origin)
+        normalized_target = (
+            _normalize_origin(target_origin, "target_origin")
+            if target_origin is not None
+            else normalized_origin
+        )
+        normalized_purpose = _normal_text(purpose, "purpose")
+        normalized_username = _normal_text(username, "username", strip=True)
+        display_name = (
+            _normal_text(name, "name") if name is not None and str(name).strip() else origin_host
+        )
+        normalized_note = _normal_text(note, "note", required=False, strip=False)
+
+        resolved_fill_mode = (
+            fill_mode.strip().lower()
+            if isinstance(fill_mode, str) and fill_mode.strip()
+            else ("password_change" if overwrite else "signup")
+        )
+        if fill_mode is not None and not isinstance(fill_mode, str):
+            raise BrokerError("fill_mode must be a string")
+        if resolved_fill_mode not in _CREDENTIAL_FILL_MODES:
+            raise BrokerError("fill_mode must be signup, password_change, or login")
+
+        if record_id is not None or credential_id is not None:
+            resolved_id = _entry_record_id(
+                {"record_id": record_id, "credential_id": credential_id},
+                "credential",
+            )
+        else:
+            resolved_id = self._derive_generated_credential_id(
+                origin_host, normalized_username
+            )
+
+        current_raw = self.store.get("credential", resolved_id)
+        current = (
+            self._credential_defaults(resolved_id, current_raw)
+            if current_raw is not None
+            else None
+        )
+        if current is not None and not overwrite:
+            raise BrokerError(
+                "credential already exists; pass overwrite=true to rotate its password"
+            )
+
+        if allowed_origins is not None:
+            effective_origins = _scope_origins(allowed_origins, "allowed_origins")
+        elif current is not None:
+            effective_origins = list(current["allowed_origins"])
+            for candidate_origin in (normalized_origin, normalized_target):
+                if effective_origins and not any(
+                    _origin_matches(existing, candidate_origin)
+                    for existing in effective_origins
+                ):
+                    effective_origins.append(candidate_origin)
+        else:
+            effective_origins = [normalized_origin]
+            if normalized_target != normalized_origin:
+                effective_origins.append(normalized_target)
+
+        if allowed_purposes is not None:
+            effective_purposes = _scope_purposes(allowed_purposes, "allowed_purposes")
+        elif current is not None:
+            effective_purposes = list(current["allowed_purposes"])
+        else:
+            effective_purposes = []
+
+        trusted_local = local_admin or self._is_trusted_local(agent_id)
+        if not trusted_local:
+            self._authorized(
+                agent_id,
+                "credential.write",
+                resolved_id,
+                normalized_target,
+                normalized_purpose,
+            )
+            _record_scope_allowed(
+                effective_origins,
+                effective_purposes,
+                normalized_target,
+                normalized_purpose,
+            )
+            if issue_fill_handle:
+                self._authorized(
+                    agent_id,
+                    "credential.use",
+                    resolved_id,
+                    normalized_target,
+                    normalized_purpose,
+                )
+
+        if issue_fill_handle:
+            target_host = _origin_hostname(normalized_target)
+            if (
+                target_host != origin_host
+                and not any(
+                    _origin_matches(allowed, normalized_target)
+                    for allowed in effective_origins
+                )
+                and not _registrable_domains_match(origin_host, target_host)
+            ):
+                raise CredentialUseError(
+                    "target origin does not match credential origin"
+                )
+
+        password, char_classes = generate_strong_password(
+            length=length,
+            include_uppercase=include_uppercase,
+            include_lowercase=include_lowercase,
+            include_digits=include_digits,
+            include_symbols=include_symbols,
+            symbols=symbols,
+            exclude_ambiguous=exclude_ambiguous,
+        )
+
+        safe_prov = _safe_provenance(
+            provenance, default_source="local-password-generator"
+        )
+        normalized = self._prepare_credential_record(
+            {
+                "record_type": "credential",
+                "record_id": resolved_id,
+                "name": display_name,
+                "origin": stored_origin,
+                "username": normalized_username,
+                "password": password,
+                "note": normalized_note,
+                "allowed_origins": effective_origins,
+                "allowed_purposes": effective_purposes,
+                "sensitivity": "credential",
+                "provenance": safe_prov,
+            }
+        )
+        if current is not None and "created_at" in current:
+            normalized["created_at"] = current["created_at"]
+        status = "updated" if current is not None else "created"
+
+        writes: list[tuple[str, str, dict[str, Any]]] = [
+            ("credential", resolved_id, normalized)
+        ]
+        deletes: list[tuple[str, str]] = []
+        if current is not None:
+            for row in self.store.db.execute(
+                "select key,value from kv where namespace='credential-handle'"
+            ).fetchall():
+                existing_handle = self.store._open(row["value"])
+                if existing_handle.get("credential_id") == resolved_id:
+                    deletes.append(("credential-handle", row["key"]))
+
+        fill_handoff: dict[str, Any] | None = None
+        if issue_fill_handle:
+            handle = secrets.token_urlsafe(32)
+            expires_at = (
+                datetime.now(UTC) + timedelta(seconds=expires_in)
+            ).isoformat()
+            writes.append(
+                (
+                    "credential-handle",
+                    hashlib.sha256(handle.encode()).hexdigest(),
+                    {
+                        "agent_id": agent_id,
+                        "credential_id": resolved_id,
+                        "purpose": normalized_purpose,
+                        "target_origin": normalized_target,
+                        "expires_at": expires_at,
+                        "consumed": False,
+                        "credential_handle": handle,
+                        "fill_mode": resolved_fill_mode,
+                        "dual_save_chrome": dual_save_chrome,
+                    },
+                )
+            )
+            fill_handoff = {
+                "delivery": "extension",
+                "handle": handle,
+                "target_origin": normalized_target,
+                "purpose": normalized_purpose,
+                "fill_mode": resolved_fill_mode,
+                "expires_in": expires_in,
+                "expires_at": expires_at,
+                "dual_save_chrome": dual_save_chrome,
+            }
+
+        self.store.apply_changes(
+            writes,
+            deletes,
+            audits=[
+                (
+                    agent_id,
+                    "credential.generate",
+                    resolved_id,
+                    now_iso(),
+                    {
+                        "origin": normalized_origin,
+                        "target_origin": normalized_target,
+                        "purpose": normalized_purpose,
+                        "status": status,
+                        "password_length": len(password),
+                        "character_classes": char_classes,
+                        "fill_handle_issued": issue_fill_handle,
+                        "fill_mode": resolved_fill_mode,
+                        "dual_save_chrome": dual_save_chrome,
+                    },
+                )
+            ],
+        )
+
+        chrome_dual_save: dict[str, Any] = {
+            "enabled": dual_save_chrome,
+            "mode": (
+                "extension_credential_store_and_native_prompt"
+                if issue_fill_handle and dual_save_chrome
+                else "native_prompt_or_password_manager"
+                if dual_save_chrome
+                else "disabled"
+            ),
+            "next_action": (
+                "Open the paired Agent Autofill Chrome extension on the signup/password-change page "
+                "and click Fill to inject the generated password from the one-time handle without "
+                "exposing plaintext to chat; confirm Chrome's Save Password prompt when offered."
+                if issue_fill_handle and dual_save_chrome
+                else "Request an extension handle via request_credential(delivery='extension') to "
+                "fill without exposing plaintext, then confirm Chrome's native Save Password prompt."
+                if dual_save_chrome
+                else "Credential stored in Agent Autofill only; Chrome dual-save was not requested."
+            ),
+        }
+
+        return {
+            "status": status,
+            "credential_id": resolved_id,
+            "record_type": "credential",
+            "name": normalized["name"],
+            "origin": normalized["origin"],
+            "username": normalized["username"],
+            "allowed_origins": normalized["allowed_origins"],
+            "password_generated": True,
+            "password_policy": {
+                "length": len(password),
+                "character_classes": char_classes,
+                "chrome_compatible": True,
+            },
+            "fill_handoff": fill_handoff,
+            "chrome_dual_save": chrome_dual_save,
+            "provenance": {
+                "source": "local-credential-vault",
+                "credential_id": resolved_id,
+                "origin": normalized["origin"],
+            },
+        }
+
     def request_credential_use(
         self,
         agent_id: str,
@@ -3053,11 +3562,17 @@ class Broker:
             raise CredentialUseError(
                 "credential handle is invalid, expired, or already consumed"
             )
-        return {
+        result: dict[str, Any] = {
             "username": credential["username"],
             "password": credential["password"],
             "origin": credential["origin"],
         }
+        if item.get("fill_mode") in _CREDENTIAL_FILL_MODES:
+            result["fill_mode"] = item["fill_mode"]
+        if item.get("dual_save_chrome") is True:
+            result["dual_save_chrome"] = True
+            result["label"] = credential.get("name", item["credential_id"])
+        return result
 
     def grant(
         self,
@@ -4572,6 +5087,11 @@ class Broker:
         }
 
     def search_messages(self, agent_id, conversation_scope, query, limit=20):
+        if not isinstance(conversation_scope, str) or not conversation_scope.strip():
+            raise BrokerError("conversation_scope must be a non-empty string")
+        if not isinstance(query, str):
+            raise BrokerError("query must be a string")
+        conversation_scope = conversation_scope.strip()
         limit = _bounded_limit(limit)
         self._authorized(agent_id, "messages.search", conversation_scope)
         q = query.lower()
@@ -4613,9 +5133,14 @@ class Broker:
         ]
 
     def list_conversations(self, agent_id, source_id="*"):
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise BrokerError("source_id must be a non-empty string")
+        source_id = source_id.strip()
         self._authorized(agent_id, "messages.list", source_id)
         result = []
-        for adapter in self.message_adapters.values():
+        for adapter_source_id, adapter in self.message_adapters.items():
+            if source_id != "*" and adapter_source_id != source_id:
+                continue
             if hasattr(adapter, "list_conversations"):
                 result.extend(adapter.list_conversations())
         result.extend(
@@ -4629,6 +5154,9 @@ class Broker:
         return result
 
     def get_message(self, agent_id, message_id):
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise BrokerError("message_id must be a non-empty string")
+        message_id = message_id.strip()
         for adapter in self.message_adapters.values():
             try:
                 m = adapter.get(message_id)

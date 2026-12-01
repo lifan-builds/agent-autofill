@@ -1272,6 +1272,36 @@ def _parser() -> argparse.ArgumentParser:
     creds.add_argument("--username-hint")
     creds.add_argument("--limit", type=int, default=100)
     creds.add_argument("--offset", type=int, default=0)
+    pw_gen = sub.add_parser(
+        "password-generate",
+        aliases=["generate-password"],
+        help="generate a Chrome-compatible strong password and store it in the encrypted vault without printing plaintext",
+    )
+    pw_gen.add_argument("origin", help="website origin (for example https://example.test)")
+    pw_gen.add_argument("username", help="account username or email")
+    pw_gen.add_argument("--record-id", help="optional canonical credential record ID")
+    pw_gen.add_argument("--name", help="optional display name")
+    pw_gen.add_argument("--target-origin", help="optional signup/change-password origin")
+    pw_gen.add_argument("--purpose", default="signup")
+    pw_gen.add_argument("--origin", dest="allowed_origins", action="append", default=[])
+    pw_gen.add_argument("--allowed-purpose", dest="allowed_purposes", action="append", default=[])
+    pw_gen.add_argument("--note", default="")
+    pw_gen.add_argument("--overwrite", action="store_true", help="rotate password for an existing credential ID")
+    pw_gen.add_argument("--length", type=int, default=20)
+    pw_gen.add_argument("--no-uppercase", action="store_true")
+    pw_gen.add_argument("--no-lowercase", action="store_true")
+    pw_gen.add_argument("--no-digits", action="store_true")
+    pw_gen.add_argument("--no-symbols", action="store_true")
+    pw_gen.add_argument("--symbols", default=None)
+    pw_gen.add_argument("--exclude-ambiguous", action="store_true")
+    pw_gen.add_argument("--agent-id", help="optional active agent identity to bind a one-time extension fill handle")
+    pw_gen.add_argument("--expires-in", type=int, default=120)
+    pw_gen.add_argument(
+        "--fill-mode",
+        choices=["signup", "password_change", "login"],
+        default=None,
+    )
+    pw_gen.add_argument("--no-chrome-dual-save", action="store_true")
     financial = sub.add_parser(
         "financial-records",
         aliases=["financial"],
@@ -2167,6 +2197,50 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
+    elif args.command in {"password-generate", "generate-password"}:
+        from .service import BrokerError
+
+        issue_handle = bool(args.agent_id)
+        if args.agent_id:
+            _setup_validate_agent(broker, args.agent_id)
+        try:
+            generated = broker.generate_credential_local(
+                args.origin,
+                args.username,
+                agent_id=args.agent_id or "local-admin",
+                name=args.name,
+                record_id=args.record_id,
+                target_origin=args.target_origin,
+                purpose=args.purpose,
+                allowed_origins=args.allowed_origins or None,
+                allowed_purposes=args.allowed_purposes or None,
+                note=args.note,
+                overwrite=args.overwrite,
+                length=args.length,
+                include_uppercase=not args.no_uppercase,
+                include_lowercase=not args.no_lowercase,
+                include_digits=not args.no_digits,
+                include_symbols=not args.no_symbols,
+                symbols=args.symbols,
+                exclude_ambiguous=args.exclude_ambiguous,
+                issue_fill_handle=issue_handle,
+                expires_in=args.expires_in,
+                fill_mode=args.fill_mode,
+                dual_save_chrome=not args.no_chrome_dual_save,
+            )
+        except BrokerError as exc:
+            raise SystemExit(str(exc)) from exc
+        if args.agent_id and not broker._is_trusted_local(args.agent_id):
+            handoff = generated.get("fill_handoff") or {}
+            broker.grant(
+                args.agent_id,
+                "credential.use",
+                generated["credential_id"],
+                handoff.get("target_origin") or generated["origin"],
+                handoff.get("purpose") or args.purpose,
+                args.expires_in,
+            )
+        print(json.dumps(generated, indent=2))
     elif args.command in {"financial-records", "financial"}:
         hints = {
             key: value

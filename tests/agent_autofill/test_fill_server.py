@@ -396,3 +396,59 @@ def test_bridge_validates_authority_and_media_type_before_reading_body():
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_fill_server_delivers_generated_signup_handle_with_chrome_dual_save_metadata():
+    broker = Broker(Store(":memory:", key=b"g" * 32))
+    broker.create_agent("service:antigravity")
+    broker.enable_trusted_local("service:antigravity")
+    pair_browser(broker, "service:antigravity", _EXTENSION_ID, _PAIRING_TOKEN)
+
+    generated = broker.generate_and_store_password(
+        "service:antigravity",
+        "https://signup.example.test",
+        "ada@example.test",
+        confirmed=True,
+        name="Example Signup",
+        length=20,
+    )
+    handle = generated["fill_handoff"]["handle"]
+
+    status, pending = pending_payload(
+        broker,
+        json.dumps(
+            {
+                "pairing_token": _PAIRING_TOKEN,
+                "target_origin": "https://signup.example.test",
+            }
+        ).encode(),
+        _ORIGIN,
+    )
+    assert status == 200
+    assert len(pending["requests"]) == 1
+    req_meta = pending["requests"][0]
+    assert req_meta["handle"] == handle
+    assert req_meta["fill_mode"] == "signup"
+    assert req_meta["dual_save_chrome"] is True
+    assert "password" not in req_meta
+
+    status, consumed = consume_payload(
+        broker,
+        json.dumps(
+            {
+                "pairing_token": _PAIRING_TOKEN,
+                "handle": handle,
+                "agent_id": "service:antigravity",
+                "target_origin": "https://signup.example.test",
+            }
+        ).encode(),
+        _ORIGIN,
+    )
+    assert status == 200
+    assert consumed["username"] == "ada@example.test"
+    assert len(consumed["password"]) == 20
+    assert consumed["fill_mode"] == "signup"
+    assert consumed["dual_save_chrome"] is True
+    assert consumed["label"] == "Example Signup"
+    assert consumed["password"] not in json.dumps(pending)
+    assert consumed["password"] not in json.dumps(generated)

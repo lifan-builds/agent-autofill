@@ -96,6 +96,7 @@ def test_mcp_tool_catalog_has_information_only_surface():
         "request_credential",
         "request_financial_fields",
         "record_form_mapping_feedback",
+        "generate_and_store_password",
     } <= names
     assert not {"get_password", "send_message", "submit_form"} & names
     for name in ("request_credential_fields", "request_financial_fields"):
@@ -587,3 +588,166 @@ def test_transport_dispatches_messages_auth_code_and_surfaces_fda_errors(
     assert reply["error"]["reason"] == "messages_permission_denied"
     assert "Full Disk Access" in reply["error"]["message"]
     assert "messages-test" in reply["error"]["next_action"]
+
+
+def test_server_surfaces_messages_list_and_search_errors_and_reloads_connections(
+    tmp_path, monkeypatch, capsys
+):
+    import sqlite3
+
+    from agent_autofill.messages_adapter import MacMessagesAdapter
+
+    bad_db = tmp_path / "broken-chat.db"
+    conn = sqlite3.connect(bad_db)
+    conn.execute("create table dummy (id integer)")
+    conn.commit()
+    conn.close()
+
+    good_db = tmp_path / "good-chat.db"
+    gconn = sqlite3.connect(good_db)
+    gconn.executescript(
+        """
+        create table message (ROWID integer primary key, text text, handle_id integer, date integer);
+        create table handle (ROWID integer primary key, id text);
+        create table chat_message_join (chat_id integer, message_id integer);
+        create table chat (ROWID integer primary key, guid text, display_name text);
+        insert into chat values (1, 'SMS;-;22395', 'Alerts');
+        insert into handle values (1, '22395');
+        insert into message values (1, 'Synthetic status ping', 1, 0);
+        insert into chat_message_join values (1, 1);
+        """
+    )
+    gconn.commit()
+    gconn.close()
+
+    broker = Broker(Store(":memory:", key=b"m" * 32))
+    token = broker.create_agent("service:local")
+    broker.enable_trusted_local("service:local")
+    broker.store.put(
+        "connection",
+        "messages",
+        {
+            "source_id": "messages",
+            "kind": "messages",
+            "label": "Mac Messages",
+            "database": str(bad_db),
+            "backend": "db",
+        },
+    )
+
+    class _DynamicStdin:
+        def __init__(self):
+            self._step = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self._step += 1
+            if self._step == 1:
+                return json.dumps({"id": 1, "method": "list_conversations", "params": {}}) + "\n"
+            if self._step == 2:
+                return (
+                    json.dumps(
+                        {
+                            "id": 2,
+                            "method": "search_messages",
+                            "params": {"conversation_scope": "*", "query": "ping"},
+                        }
+                    )
+                    + "\n"
+                )
+            if self._step == 3:
+                # Update stored messages connection mid-process; server must hot-reload it.
+                broker.store.put(
+                    "connection",
+                    "messages",
+                    {
+                        "source_id": "messages",
+                        "kind": "messages",
+                        "label": "Mac Messages",
+                        "database": str(good_db),
+                        "backend": "db",
+                    },
+                )
+                return json.dumps({"id": 3, "method": "list_conversations", "params": {}}) + "\n"
+            if self._step == 4:
+                return (
+                    json.dumps(
+                        {
+                            "id": 4,
+                            "method": "list_conversations",
+                            "params": {"unexpected_flag": True},
+                        }
+                    )
+                    + "\n"
+                )
+            raise StopIteration
+
+    connection = SimpleNamespace(
+        broker=broker,
+        keyring=None,
+        agent_id="service:local",
+        token=token,
+        close=broker.store.db.close,
+    )
+    monkeypatch.setattr(server, "connect_service", lambda *_args: connection)
+    monkeypatch.setattr(server.sys, "stdin", _DynamicStdin())
+    assert isinstance(MacMessagesAdapter(good_db, backend="db"), MacMessagesAdapter)
+
+    server.main(["--service", "local"])
+    replies = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(replies) == 4
+    # Broken SQLite query returns actionable MessagesUnavailable (NOT "backend details were withheld").
+    assert replies[0]["error"]["reason"] == "messages_unavailable"
+    assert "backend details were withheld" not in replies[0]["error"]["message"]
+    assert replies[1]["error"]["reason"] == "messages_unavailable"
+    # After hot-reloading connection, list_conversations succeeds in the same server process.
+    assert replies[2]["result"] == [
+        {"conversation_id": "SMS;-;22395", "title": "Alerts", "source": "mac-messages"}
+    ]
+    # Unexpected tool kwarg returns clean BrokerError, never generic withheld error.
+    assert replies[3]["error"]["type"] == "BrokerError"
+    assert "invalid arguments for list_conversations" in replies[3]["error"]["message"]
+
+
+def test_transport_dispatches_generate_and_store_password_without_plaintext():
+    broker = Broker(Store(":memory:", key=b"p" * 32))
+    token = broker.create_agent("service:antigravity")
+    broker.enable_trusted_local("service:antigravity")
+
+    with pytest.raises(BrokerError, match="authentication"):
+        _call(
+            broker,
+            "generate_and_store_password",
+            {
+                "agent_id": "service:antigravity",
+                "origin": "https://signup.example.test",
+                "username": "ada@example.test",
+                "confirmed": True,
+            },
+        )
+
+    out = _call(
+        broker,
+        "generate_and_store_password",
+        {
+            "origin": "https://signup.example.test",
+            "username": "ada@example.test",
+            "confirmed": True,
+            "length": 18,
+        },
+        SimpleNamespace(agent_id="service:antigravity", token=token),
+    )
+    assert out["status"] == "created"
+    assert out["password_policy"]["length"] == 18
+    assert out["fill_handoff"]["fill_mode"] == "signup"
+    assert out["fill_handoff"]["dual_save_chrome"] is True
+
+    consumed = broker.consume_credential_handle(
+        out["fill_handoff"]["handle"],
+        "service:antigravity",
+        "https://signup.example.test",
+    )
+    assert len(consumed["password"]) == 18
+    assert consumed["password"] not in json.dumps(out)

@@ -304,10 +304,58 @@ def _default_fmu_command() -> str | None:
         found = shutil.which(candidate)
         if found:
             return found
+    extra_dirs = (
+        Path.home() / ".local" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    )
+    for directory in extra_dirs:
+        for candidate in ("agy-cua", "fmu"):
+            path = directory / candidate
+            if path.is_file() and os.access(path, os.X_OK):
+                return str(path)
     local_script = Path.home() / "Project" / "agent" / "scripts" / "agy-cua"
     if local_script.is_file() and os.access(local_script, os.X_OK):
         return str(local_script)
     return None
+
+
+def _translate_db_error(exc: Exception) -> MessagesUnavailable:
+    """Translate SQLite/OS failures into value-free MessagesUnavailable errors."""
+
+    if isinstance(exc, PermissionError):
+        return MessagesUnavailable(
+            "Messages database could not be read directly",
+            reason="messages_permission_denied",
+            next_action=_DB_DENIED_NEXT_ACTION,
+        )
+    detail = str(exc).lower()
+    if any(
+        token in detail
+        for token in (
+            "unable to open",
+            "authorization denied",
+            "permission",
+            "not permitted",
+            "access is denied",
+        )
+    ):
+        return MessagesUnavailable(
+            "Messages database could not be read directly",
+            reason="messages_permission_denied",
+            next_action=_DB_DENIED_NEXT_ACTION,
+        )
+    if any(token in detail for token in ("locked", "busy")):
+        return MessagesUnavailable(
+            "Messages database is temporarily busy",
+            reason="messages_busy",
+            next_action="Retry in a moment or use the default faster-mac-use AX backend with Messages.app open",
+        )
+    return MessagesUnavailable(
+        "Messages database could not be read",
+        reason="messages_unavailable",
+        next_action="Verify Messages is synced on this Mac and rerun 'agent-autofill messages-test'",
+    )
 
 
 class MacMessagesAdapter:
@@ -334,7 +382,12 @@ class MacMessagesAdapter:
 
     def _query_fmu_socket(self, payload: bytes) -> str | None:
         af_unix = getattr(socket, "AF_UNIX", None)
-        if af_unix is None or not self.fmu_socket.exists():
+        if af_unix is None:
+            return None
+        try:
+            if not self.fmu_socket.exists():
+                return None
+        except OSError:
             return None
         sock = socket.socket(af_unix, socket.SOCK_STREAM)
         try:
@@ -351,7 +404,8 @@ class MacMessagesAdapter:
                 if not buf:
                     break
                 chunks.append(buf)
-            return b"".join(chunks).decode("utf-8", errors="replace").strip()
+            decoded = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            return decoded or None
         except OSError:
             return None
         finally:
@@ -376,7 +430,7 @@ class MacMessagesAdapter:
     def _ax_snapshot(self) -> str:
         req = json.dumps({"app": "Messages", "steps": [{"op": "snapshot"}]})
         raw = self._query_fmu_socket((req + "\n").encode("utf-8"))
-        if raw is None:
+        if not raw:
             raw = self._query_fmu_cli(req)
         if not raw:
             raise MessagesUnavailable(
@@ -423,12 +477,8 @@ class MacMessagesAdapter:
     def _open_readonly(self) -> sqlite3.Connection:
         try:
             exists = self.database.exists()
-        except PermissionError as exc:
-            raise MessagesUnavailable(
-                "Messages database could not be read directly",
-                reason="messages_permission_denied",
-                next_action=_DB_DENIED_NEXT_ACTION,
-            ) from exc
+        except (PermissionError, OSError) as exc:
+            raise _translate_db_error(exc) from exc
         if not exists:
             raise MessagesUnavailable(
                 f"Messages database not found: {self.database}",
@@ -436,33 +486,12 @@ class MacMessagesAdapter:
                 next_action=_DB_NOT_FOUND_NEXT_ACTION,
             )
         try:
-            db = sqlite3.connect(
-                f"file:{self.database}?mode=ro", uri=True, timeout=5.0
-            )
+            uri = f"{self.database.expanduser().resolve().as_uri()}?mode=ro"
+            db = sqlite3.connect(uri, uri=True, timeout=5.0)
             db.execute("PRAGMA query_only = ON")
             return db
-        except PermissionError as exc:
-            raise MessagesUnavailable(
-                "Messages database could not be read directly",
-                reason="messages_permission_denied",
-                next_action=_DB_DENIED_NEXT_ACTION,
-            ) from exc
-        except sqlite3.OperationalError as exc:
-            detail = str(exc).lower()
-            if any(
-                token in detail
-                for token in ("unable to open", "authorization denied", "permission", "not permitted")
-            ):
-                raise MessagesUnavailable(
-                    "Messages database could not be read directly",
-                    reason="messages_permission_denied",
-                    next_action=_DB_DENIED_NEXT_ACTION,
-                ) from exc
-            raise MessagesUnavailable(
-                "Messages database could not be opened read-only",
-                reason="messages_unavailable",
-                next_action="Verify Messages is synced on this Mac and rerun 'agent-autofill messages-test'",
-            ) from exc
+        except (PermissionError, sqlite3.Error, OSError) as exc:
+            raise _translate_db_error(exc) from exc
 
     def _db(self) -> sqlite3.Connection:
         return self._open_readonly()
@@ -472,18 +501,8 @@ class MacMessagesAdapter:
         try:
             db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             return {"status": "ready", "backend": "db"}
-        except PermissionError as exc:
-            raise MessagesUnavailable(
-                "Messages database could not be read directly",
-                reason="messages_permission_denied",
-                next_action=_DB_DENIED_NEXT_ACTION,
-            ) from exc
-        except sqlite3.Error as exc:
-            raise MessagesUnavailable(
-                "Messages database could not be read",
-                reason="messages_unavailable",
-                next_action="Verify Messages is synced on this Mac and rerun 'agent-autofill messages-test'",
-            ) from exc
+        except (PermissionError, sqlite3.Error, OSError) as exc:
+            raise _translate_db_error(exc) from exc
         finally:
             db.close()
 
@@ -744,6 +763,8 @@ class MacMessagesAdapter:
                     if len(matches) >= bounded:
                         break
             return matches
+        except (PermissionError, sqlite3.Error, OSError) as exc:
+            raise _translate_db_error(exc) from exc
         finally:
             db.close()
 
@@ -815,6 +836,8 @@ class MacMessagesAdapter:
                     if len(matches) >= limit:
                         break
             return matches
+        except (PermissionError, sqlite3.Error, OSError) as exc:
+            raise _translate_db_error(exc) from exc
         finally:
             db.close()
 
@@ -833,6 +856,10 @@ class MacMessagesAdapter:
         raise KeyError(message_id)
 
     def _db_get(self, message_id: str) -> TextMessage:
+        try:
+            row_id = int(message_id)
+        except (TypeError, ValueError):
+            raise KeyError(message_id) from None
         db = self._db()
         try:
             cols, _, _ = self._select_clause(db)
@@ -841,11 +868,13 @@ class MacMessagesAdapter:
                 from message m left join handle h on h.ROWID=m.handle_id
                 left join chat_message_join cmj on cmj.message_id=m.ROWID
                 left join chat c on c.ROWID=cmj.chat_id where m.ROWID=? limit 1""",
-                (int(message_id),),
+                (row_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(message_id)
             return self._row(row)
+        except (PermissionError, sqlite3.Error, OSError) as exc:
+            raise _translate_db_error(exc) from exc
         finally:
             db.close()
 
@@ -886,6 +915,8 @@ class MacMessagesAdapter:
                     "select c.guid,c.ROWID,c.display_name from chat c order by c.ROWID"
                 )
             ]
+        except (PermissionError, sqlite3.Error, OSError) as exc:
+            raise _translate_db_error(exc) from exc
         finally:
             db.close()
 

@@ -68,3 +68,62 @@ test('a page that clears the password does not receive a false success', () => {
   f.pass[0].dispatchEvent = () => { f.pass[0].value = ''; };
   assert.equal(f.run('fill', 'https://example.test', 'synthetic-user', 'synthetic-secret').state, 'changed');
 });
+
+test('signup mode fills new-password and confirm fields and requests Chrome Password Manager dual-save', () => {
+  const f = fixture({users: 1, passwords: 2, newPassword: true});
+  const stored = [];
+  f.sandbox.PasswordCredential = class {
+    constructor(init) { Object.assign(this, init); }
+  };
+  f.sandbox.navigator = {
+    credentials: {
+      store(cred) {
+        stored.push(cred);
+        return Promise.resolve(cred);
+      },
+    },
+  };
+  assert.equal(
+    f.run('check', 'https://example.test', null, null, {fillMode: 'signup'}).state,
+    'signup_password',
+  );
+  const res = f.run(
+    'fill',
+    'https://example.test',
+    'ada@example.test',
+    'Synthetic!Strong99',
+    {fillMode: 'signup', dualSaveChrome: true, label: 'Example Cloud'},
+  );
+  assert.equal(res.state, 'filled');
+  assert.equal(res.chromeSaveRequested, true);
+  assert.equal(f.user[0].value, 'ada@example.test');
+  assert.equal(f.pass[0].value, 'Synthetic!Strong99');
+  assert.equal(f.pass[1].value, 'Synthetic!Strong99');
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].id, 'ada@example.test');
+  assert.equal(stored[0].password, 'Synthetic!Strong99');
+  assert.equal(stored[0].name, 'Example Cloud');
+});
+
+test('password_change mode skips current-password input and fills only new/confirm fields', () => {
+  const f = fixture({users: 1, passwords: 3, newPassword: true});
+  f.pass[0].autocomplete = 'current-password';
+  f.pass[1].autocomplete = 'new-password';
+  f.pass[2].autocomplete = 'new-password';
+  assert.equal(
+    f.run('check', 'https://example.test', null, null, {fillMode: 'password_change'}).state,
+    'signup_password',
+  );
+  const res = f.run(
+    'fill',
+    'https://example.test',
+    'ada@example.test',
+    'Synthetic!Rotated99',
+    {fillMode: 'password_change', dualSaveChrome: false},
+  );
+  assert.equal(res.state, 'filled');
+  assert.equal(f.user[0].value, '');
+  assert.equal(f.pass[0].value, '');
+  assert.equal(f.pass[1].value, 'Synthetic!Rotated99');
+  assert.equal(f.pass[2].value, 'Synthetic!Rotated99');
+});

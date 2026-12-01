@@ -205,9 +205,11 @@ async function refreshState() {
   }
 }
 
-async function pageCheck(tabId, origin, action = "check", username, password) {
+async function pageCheck(tabId, origin, action = "check", username, password, options) {
+  const args = [action, origin, username ?? null, password ?? null];
+  if (options) args.push(options);
   const result = await chrome.scripting.executeScript({
-    target: {tabId}, func: loginPage, args: [action, origin, username ?? null, password ?? null],
+    target: {tabId}, func: loginPage, args,
   });
   return {state: result?.[0]?.result?.state, documentId: result?.[0]?.documentId};
 }
@@ -229,7 +231,12 @@ async function refreshRequests() {
     if (!response.ok) throw new Error(body.error || "Could not load approved requests.");
     pendingRequests = body.requests || [];
     pendingRequests.forEach((request, index) => {
-      requestsInput.add(new Option(`${request.label} · ${request.agent_id} · ${request.purpose}`, String(index)));
+      const modeTag = request.fill_mode === "signup"
+        ? " · new password"
+        : request.fill_mode === "password_change"
+          ? " · password change"
+          : "";
+      requestsInput.add(new Option(`${request.label} · ${request.agent_id} · ${request.purpose}${modeTag}`, String(index)));
     });
     detail.textContent = pendingRequests.length ? "Choose the account and purpose you approved." : "No current requests for this site. Ask your agent to request extension delivery, then refresh.";
   } catch (error) { setStatus(recoveryMessage(error, "Refresh requests failed."), "error"); }
@@ -298,7 +305,16 @@ fillButton.addEventListener("click", async () => {
       throw new Error("The loopback bridge is unavailable; no handle was consumed.");
     }
     const bridgeUrl = normalizeBridgeUrl(bridgeInput.value);
-    const preflight = await pageCheck(checkedPage.tabId, targetOrigin);
+    const requestedFillMode = selected?.fill_mode || "login";
+    const isNewPasswordMode = requestedFillMode === "signup" || requestedFillMode === "password_change";
+    const preflight = await pageCheck(
+      checkedPage.tabId,
+      targetOrigin,
+      "check",
+      null,
+      null,
+      isNewPasswordMode ? {fillMode: requestedFillMode} : undefined,
+    );
     if (!preflight.documentId) {
       throw new Error("The browser could not identify this document. Update Chrome and retry. No handle was consumed.");
     }
@@ -306,7 +322,10 @@ fillButton.addEventListener("click", async () => {
       if (selected?.username) {
         const result = await chrome.scripting.executeScript({
           target: {tabId: checkedPage.tabId, documentIds: [preflight.documentId]},
-          func: loginPage, args: ["username", targetOrigin, selected.username, null],
+          func: loginPage,
+          args: isNewPasswordMode
+            ? ["username", targetOrigin, selected.username, null, {fillMode: requestedFillMode}]
+            : ["username", targetOrigin, selected.username, null],
         });
         if (result?.[0]?.result?.state !== "username_filled") throw new Error("The page changed. Refresh before trying again.");
         setStatus("Username filled. Continue on the site, then refresh here for the password step. No handle was consumed.", "ok");
@@ -315,8 +334,13 @@ fillButton.addEventListener("click", async () => {
       }
       return;
     }
-    if (preflight.state !== "password") {
-      throw new Error(`Login fields are ${preflight.state || "unavailable"}. Open a single existing-account login form and retry. No handle was consumed.`);
+    const expectedPasswordState = isNewPasswordMode ? "signup_password" : "password";
+    if (preflight.state !== expectedPasswordState) {
+      throw new Error(
+        isNewPasswordMode
+          ? `New-password fields are ${preflight.state || "unavailable"}. Open the signup or password-change form and retry. No handle was consumed.`
+          : `Login fields are ${preflight.state || "unavailable"}. Open a single existing-account login form and retry. No handle was consumed.`,
+      );
     }
     const currentPage = await activeTabState();
     if (currentPage.tabId !== checkedPage.tabId || currentPage.origin !== targetOrigin) {
@@ -350,15 +374,35 @@ fillButton.addEventListener("click", async () => {
     if (typeof body?.username !== "string" || typeof body?.password !== "string") {
       throw new Error("The bridge response did not contain fill data; request a fresh handle.");
     }
+    const activeFillMode = body.fill_mode || requestedFillMode;
+    const dualSaveChrome = Boolean(body.dual_save_chrome ?? selected?.dual_save_chrome);
+    const fillArgs = activeFillMode !== "login" || dualSaveChrome
+      ? [
+          "fill",
+          targetOrigin,
+          body.username,
+          body.password,
+          {
+            fillMode: activeFillMode,
+            dualSaveChrome,
+            label: body.label || selected?.label || "",
+          },
+        ]
+      : ["fill", targetOrigin, body.username, body.password];
     const result = await chrome.scripting.executeScript({
       target: {tabId: checkedPage.tabId, documentIds: [preflight.documentId]},
       func: loginPage,
-      args: ["fill", targetOrigin, body.username, body.password],
+      args: fillArgs,
     });
     const filled = result?.[0]?.result;
+    const okMessage = activeFillMode !== "login"
+      ? filled?.chromeSaveRequested
+        ? "New password filled and Chrome Password Manager save requested. Review the page before submitting."
+        : "New password filled. Review the page before submitting and confirm Chrome's Save Password prompt if offered."
+      : "Login filled. Review the page before submitting.";
     setStatus(
       filled?.state === "filled"
-        ? "Login filled. Review the page before submitting."
+        ? okMessage
         : "The page changed after delivery. Request a fresh handoff and retry; nothing was submitted.",
       filled?.state === "filled" ? "ok" : "warn",
     );

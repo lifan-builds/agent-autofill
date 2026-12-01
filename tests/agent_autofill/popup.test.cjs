@@ -201,3 +201,46 @@ test('refresh during pairing lookup preserves the checked origin for consumption
   await f.click();
   assert.equal(f.calls.find(call => call.consume)?.body.target_origin, 'https://example.test');
 });
+
+test('signup handoff passes fillMode and dualSaveChrome to loginPage without leaking password', async () => {
+  const f = await fixture('signup_password');
+  f.sandbox.fetch = async (url, options) => {
+    if (options.method === 'OPTIONS') return {status: 204, ok: true};
+    if (url.endsWith('/v1/pending')) return {ok: true, json: async () => ({requests: []})};
+    f.calls.push({consume: true, body: JSON.parse(options.body)});
+    return {
+      ok: true,
+      json: async () => ({
+        username: 'ada@example.test',
+        password: 'Synthetic!Strong99',
+        fill_mode: 'signup',
+        dual_save_chrome: true,
+        label: 'Example Cloud',
+      }),
+    };
+  };
+  const execute = f.sandbox.chrome.scripting.executeScript;
+  f.sandbox.chrome.scripting.executeScript = async request => {
+    f.calls.push(request);
+    if (request.args[0] === 'check') {
+      return [{documentId: 'doc-1', result: {state: 'signup_password'}}];
+    }
+    return [{documentId: 'doc-1', result: {state: 'filled', chromeSaveRequested: true}}];
+  };
+  void execute;
+  vm.runInContext(`pendingRequests = [{handle: 'synthetic-signup-handle', agent_id: 'service:antigravity',
+    target_origin: 'https://example.test', username: 'ada@example.test',
+    label: 'Example Cloud', purpose: 'signup', fill_mode: 'signup', dual_save_chrome: true,
+    expires_at: new Date(Date.now() + 60000).toISOString()}]`, f.sandbox);
+  f.node('requests').value = '0';
+  f.node('requests').listeners.change();
+  await f.click();
+  const fillCall = f.calls.find(call => call.args?.[0] === 'fill');
+  assert.deepEqual({...fillCall.args[4]}, {
+    fillMode: 'signup',
+    dualSaveChrome: true,
+    label: 'Example Cloud',
+  });
+  assert.match(f.node('status').textContent, /Chrome Password Manager save requested/);
+  assert.doesNotMatch(f.node('status').textContent, /Synthetic!Strong99/);
+});
