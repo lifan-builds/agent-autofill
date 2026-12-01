@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_autofill import cli, server
+from agent_autofill.local import database_key_name
 from agent_autofill.models import EmailMessage
 from agent_autofill.service import Broker
 from agent_autofill.storage import Store
@@ -269,7 +270,9 @@ def test_setup_to_json_lines_reads_and_persisted_otp_consumption(
     assert replay["error"]["reason"] == "otp_consumed"
     assert state.recent_calls[-1] == (2, 900)
 
-    store = Store(state.path, key_provider=state.keyring, key_name=str(state.path))
+    store = Store(
+        state.path, key_provider=state.keyring, key_name=database_key_name(state.path)
+    )
     try:
         grants = Broker(store).list_grants()
         assert len(grants) == 3
@@ -373,7 +376,9 @@ def test_first_run_refuses_unapproved_requests(
 def test_first_run_otp_refusals(first_run, monkeypatch, capsys, mode):
     state = first_run
     if mode in {"expired", "revoked"}:
-        store = Store(state.path, key_provider=state.keyring, key_name=str(state.path))
+        store = Store(
+        state.path, key_provider=state.keyring, key_name=database_key_name(state.path)
+    )
         try:
             if mode == "revoked":
                 Broker(store).revoke_agent("fixture-agent")

@@ -22,10 +22,13 @@ try:
 except ImportError:  # pragma: no cover - Windows uses msvcrt.
     fcntl = None  # type: ignore[assignment]
 
+msvcrt: Any
 if sys.platform == "win32":
-    import msvcrt
+    import msvcrt as _msvcrt
+
+    msvcrt = _msvcrt
 else:
-    msvcrt = None  # type: ignore[assignment]
+    msvcrt = None
 
 
 def _ensure_private_dir(path: Path) -> Path:
@@ -311,7 +314,7 @@ class KeyringProvider(KeyProvider):
                     yield
                 finally:
                     fcntl.flock(fd, fcntl.LOCK_UN)
-            elif sys.platform == "win32" and msvcrt is not None:
+            elif msvcrt is not None:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
                 try:
