@@ -96,7 +96,7 @@ def _prepare_private_sqlite_file(db_path: Path) -> None:
             raise ValueError("database path must be a regular file")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
             raise ValueError("database file is not owned by the current user")
-        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
+        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
             os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
@@ -122,7 +122,7 @@ def _tighten_existing_private_file(path: Path) -> None:
             raise ValueError("database sidecar path must be a regular file")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
             raise ValueError("database sidecar file is not owned by the current user")
-        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
+        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
             os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
@@ -306,7 +306,7 @@ class KeyringProvider(KeyProvider):
                 raise RuntimeError("vault lock path is not a regular file")
             if hasattr(os, "getuid") and st.st_uid != os.getuid():
                 raise RuntimeError("vault lock file is not owned by the current user")
-            if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
+            if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
                 os.fchmod(fd, 0o600)
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
