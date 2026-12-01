@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.2
+
+- Added `generate_and_store_password` MCP tool and `agent-autofill password-generate`
+  (`generate-password`) CLI command to generate Chrome-compatible strong passwords
+  locally via `secrets`, persist directly to the encrypted vault without returning
+  or logging plaintext passwords, and issue short-lived origin-bound extension fill
+  handles (`signup` / `password_change`) with Chrome Password Manager dual-save
+  metadata.
+- Extended the local Chrome extension (`login_fields.js`, `popup.js`) and
+  `fill-server` (`/v1/pending`, `/v1/consume`) to fill `new-password` / confirm
+  signup and password-change forms and request Chrome Password Manager dual-save
+  via `navigator.credentials.store(new PasswordCredential(...))` while keeping
+  ordinary login handles strictly single-field.
+- Fixed MCP Messages backend error handling so SQLite query errors, non-numeric
+  message IDs, empty `fmu-ax` socket replies, and minimal-`PATH` CLI discovery
+  translate into actionable `MessagesUnavailable` errors instead of generic
+  `"backend details were withheld"` responses, and hot-reloaded updated `connection`
+  entries in long-lived MCP server processes.
+- Added cached GitHub release update checks, `agent-autofill update` self-update
+  CLI, and non-blocking MCP `initialize` update hints.
+- Hardened cross-platform Windows Python 3.11–3.13 storage locking/permissions
+  and Ruff 0.17 lint compatibility across the 9-job CI matrix.
+
 ## 0.2.1
 
 - Added `agent-autofill plugin-setup` (`--antigravity`, `--dsh`, `--claude`,

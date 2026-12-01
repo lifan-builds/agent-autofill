@@ -1,6 +1,6 @@
 {
   "name": "@lifan-builds/dsh-plugin-agent-autofill",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Local-first Keychain-encrypted autofill and form-memory MCP broker for DeepSeek Harness (dsh), launched via uvx.",
   "license": "AGPL-3.0-only",
   "author": "lifan-builds",
