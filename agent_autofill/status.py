@@ -19,6 +19,7 @@ from .form_policy import get_form_submission_policy
 from .messages_adapter import MacMessagesAdapter, MessagesUnavailable
 from .service import Broker
 from .storage import CredentialStoreError
+from .update import get_update_status
 
 
 def _installation_status() -> dict[str, str]:
@@ -98,6 +99,7 @@ def _startup_failure_snapshot(error: RuntimeError) -> dict[str, object]:
     return {
         "status": "needs-attention",
         "installation": _installation_status(),
+        "update": get_update_status(cached_only=True).to_dict(),
         "broker": {
             "status": "unavailable",
             "summary": "The encrypted local broker could not be opened",
@@ -357,6 +359,7 @@ def _status_snapshot(broker: Broker, task: str = "profile") -> dict[str, object]
     return {
         "task": task,
         "installation": _installation_status(),
+        "update": get_update_status().to_dict(),
         "readiness_scope": "Local prerequisites only; the task still needs authorized access",
         "status": status,
         "next_action": attention[0]
@@ -406,6 +409,13 @@ def _print_status(
         print(f"Installation: {installation['version']} build {installation['build']}")
         print(f"Package: {installation['package_path']}")
         print(f"Python: {installation['python_executable']} -> {installation['resolved_python']}")
+    update = snapshot.get("update")
+    if isinstance(update, dict) and update.get("update_available") and update.get("latest_version"):
+        print(
+            "Update: "
+            f"{update['current_version']} -> {update['latest_version']} available "
+            f"({update['upgrade_command']})"
+        )
     print(f"Next action: {snapshot['next_action']}")
     print("Summary is metadata-only; stored values and secrets are omitted.")
     broker = cast(dict[str, Any], snapshot["broker"])

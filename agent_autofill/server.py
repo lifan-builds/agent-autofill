@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 from importlib.metadata import version
 
 from . import ATTRIBUTION
@@ -18,6 +19,19 @@ from .local import LocalConnection, connect_service, default_database_path
 from .messages_adapter import MacMessagesAdapter, MessagesUnavailable
 from .service import AuthCodeError, Broker, BrokerError
 from .storage import KeyringProvider, Store
+from .update import get_update_status, is_update_check_disabled
+
+
+def _initialize_update_instructions() -> str | None:
+    upd = get_update_status(cached_only=True)
+    if not is_update_check_disabled():
+        threading.Thread(target=get_update_status, daemon=True).start()
+    if upd.update_available and upd.latest_version:
+        return (
+            f"Update available for agent-autofill: {upd.current_version} -> {upd.latest_version}. "
+            f"Upgrade with `{upd.upgrade_command}`. {upd.mcp_reload_hint}"
+        )
+    return None
 
 
 def _call(
@@ -204,7 +218,7 @@ def main(argv=None):
                 if name.startswith("notifications/"):
                     continue
                 if name == "initialize":
-                    result = {
+                    init_result = {
                         "protocolVersion": "2025-06-18",
                         "capabilities": {
                             "tools": {"listChanged": False},
@@ -217,6 +231,10 @@ def main(argv=None):
                             "version": version("agent-autofill"),
                         },
                     }
+                    update_instructions = _initialize_update_instructions()
+                    if update_instructions:
+                        init_result["instructions"] = update_instructions
+                    result = init_result
                 elif name == "ping":
                     result = {}
                 elif name == "tools/list":

@@ -7,6 +7,7 @@ import getpass
 import json
 import re
 import sys
+import threading
 import tomllib
 from datetime import date, time
 from importlib.metadata import version
@@ -90,6 +91,62 @@ def _print_tty_star_hint(stream: Any = None) -> None:
     target = sys.stdout if stream is None else stream
     if getattr(target, "isatty", lambda: False)():
         print("Star on GitHub: https://github.com/lifan-builds/agent-autofill", file=target)
+
+
+def _maybe_print_tty_update_notice(stream: Any = None) -> bool:
+    target = sys.stderr if stream is None else stream
+    if not getattr(target, "isatty", lambda: False)():
+        return False
+    from .update import get_update_status, mark_update_notified
+
+    upd = get_update_status(cached_only=True)
+    if not (upd.should_notify and upd.latest_version):
+        return False
+    print(
+        f"Update available: agent-autofill {upd.current_version} -> {upd.latest_version} "
+        f"· {upd.upgrade_command}",
+        file=target,
+    )
+    mark_update_notified(upd.latest_version)
+    return True
+
+
+def _print_update_result(result: dict[str, Any]) -> None:
+    if result.get("check_only"):
+        current = result.get("current_version", "unknown")
+        latest = result.get("latest_version")
+        kind = result.get("install_kind", "unknown")
+        if result.get("update_available") and latest:
+            print(f"Update available: agent-autofill {current} -> {latest} ({kind})")
+            print(f"Upgrade: {result['upgrade_command']}")
+        elif latest:
+            print(f"agent-autofill {current} is up to date (latest: {latest}, install: {kind}).")
+        else:
+            print(f"agent-autofill {current} (install: {kind}); could not reach release metadata.")
+        return
+
+    if result.get("action_required"):
+        print(result.get("message", f"Upgrade with: {result['upgrade_command']}"))
+        print(f"Upgrade: {result['upgrade_command']}")
+    elif result.get("ok"):
+        print(f"agent-autofill updated ({result.get('install_kind', 'unknown')}).")
+    else:
+        print(f"Update failed: {result.get('error', 'unknown error')}")
+
+    for step in result.get("steps", []):
+        if step.get("skipped"):
+            state = "SKIPPED"
+        elif step.get("ok"):
+            state = "OK"
+        else:
+            state = "FAILED"
+        print(f"- {step.get('step', 'step')}: {state}")
+
+    if result.get("ok"):
+        if result.get("mcp_reload_hint"):
+            print(f"Next: {result['mcp_reload_hint']}")
+        if result.get("chrome_extension_hint"):
+            print(f"Extension: {result['chrome_extension_hint']}")
 
 
 def _print_fix(message: str) -> None:
@@ -1081,7 +1138,8 @@ def _parser() -> argparse.ArgumentParser:
             "  %(prog)s status                value-free readiness summary\n"
             "  %(prog)s demo                  try the UI with synthetic data\n"
             "  %(prog)s data                  see what is stored (metadata only)\n"
-            "  %(prog)s access                review agent access and grants\n\n"
+            "  %(prog)s access                review agent access and grants\n"
+            "  %(prog)s update                check for updates or upgrade\n\n"
             "Chrome seed:\n"
             "  %(prog)s chrome profiles       show the Default profile only\n"
             "  %(prog)s chrome import         review/import Default profile data\n\n"
@@ -1585,6 +1643,25 @@ def _parser() -> argparse.ArgumentParser:
         help="install the bundled Agent Autofill skills, native Antigravity plugin, or DeepSeek Harness config",
     )
     configure_plugin_setup_parser(plugin_setup)
+    update_cmd = sub.add_parser(
+        "update",
+        help="check for updates or upgrade Agent Autofill and resync installed plugins/skills",
+    )
+    update_cmd.add_argument(
+        "--check",
+        action="store_true",
+        help="check for a newer release without installing",
+    )
+    update_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="print structured update status as JSON",
+    )
+    update_cmd.add_argument(
+        "--no-setup",
+        action="store_true",
+        help="skip resyncing installed Antigravity/DSH plugins and skills after upgrading",
+    )
     serve = sub.add_parser("serve", help="run the local JSON-lines MCP transport")
     serve.add_argument(
         "--service",
@@ -1673,6 +1750,34 @@ def _codex_config(source: str, command: str, args: list[str]) -> str:
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    suppress_notice = (
+        args.command in {"update", "serve", "fill-server", "inbox-web", "review"}
+        or bool(getattr(args, "json", False))
+    )
+    if not suppress_notice and getattr(sys.stderr, "isatty", lambda: False)():
+        from .update import get_update_status, is_update_check_disabled
+
+        if not is_update_check_disabled():
+            threading.Thread(target=get_update_status, daemon=True).start()
+    rc = _dispatch(parser, args)
+    if rc == 0 and not suppress_notice:
+        _maybe_print_tty_update_notice()
+    return rc
+
+
+def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if args.command == "update":
+        from .update import run_update
+
+        result = run_update(
+            check_only=args.check,
+            resync_setup=not args.no_setup,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            _print_update_result(result)
+        return 0 if result.get("ok") else 1
     if args.command == "plugin-setup":
         from .plugin_setup import run_plugin_setup_args
 
