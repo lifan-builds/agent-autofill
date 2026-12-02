@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.3
+
+- Detected live vault context-revision drift in isolated profile review trials
+  (`review.py`): `create_trial` now snapshots `bundle:*` context revisions and
+  `apply_trial_to_live` refuses promotion if the live vault's bundle revisions
+  changed since the snapshot, while closing read-only SQLite connections cleanly.
+- Tolerated Gmail HTTP 404 and out-of-scope label changes during `list()`
+  pagination (`gmail_adapter.py`) so messages deleted or relabeled between list
+  and raw fetch are skipped instead of failing the whole batch.
+- Hardened Messages, local service initialization, and MCP server connection
+  handling (`messages_adapter.py`, `local.py`, `storage.py`, `server.py`,
+  `service.py`):
+  - Separated non-AX diagnostic lines from AX snapshot trees, surfaced non-zero
+    `faster-mac-use` exit status, and respected explicit `backend="db"` for
+    `ax:` IDs.
+  - Serialized first-run `Store` initialization and local service pairing under
+    a shared private `0600` file lock (`_acquire_lock_file`), closed handles on
+    failure, and fixed Windows `mypy` typing for `fcntl`.
+  - Validated malformed `connection` config entries in the MCP server and
+    evicted stale email adapters when marking an email source unavailable.
+- Refreshed `README.md` above-the-fold copy with a concise 4-column feature
+  summary, unified 1-command client setup block, and `agent-autofill update`
+  quickstart entry.
+
 ## 0.2.2
 
 - Added `generate_and_store_password` MCP tool and `agent-autofill password-generate`
