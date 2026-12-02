@@ -95,14 +95,15 @@ def connect_service(
     service = normalize_service_name(service_name)
     path = default_database_path(database_path)
     provider = keyring or KeyringProvider()
-    broker = Broker(
-        Store(path, key_provider=provider, key_name=database_key_name(path))
-    )
     agent_id = f"service:{service}"
     secret_name = _token_secret_name(path, service)
     lock_filename = f"service-{secret_name.rsplit(':', 1)[-1]}.lock"
+    broker: Broker | None = None
     try:
         with _acquire_lock_file(lock_filename):
+            broker = Broker(
+                Store(path, key_provider=provider, key_name=database_key_name(path))
+            )
             raw = provider.get_secret(secret_name)
             try:
                 token = raw.decode("utf-8") if raw else ""
@@ -132,6 +133,7 @@ def connect_service(
                 broker.store.delete("agent", agent_id)
                 raise
     except Exception:
-        broker.store.db.close()
+        if broker is not None:
+            broker.store.db.close()
         raise
     return LocalConnection(service, agent_id, token, path, broker, provider)

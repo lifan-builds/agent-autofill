@@ -17,10 +17,13 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+fcntl: Any
 try:
-    import fcntl
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
 except ImportError:  # pragma: no cover - Windows uses msvcrt.
-    fcntl = None  # type: ignore[assignment]
+    fcntl = None
 
 msvcrt: Any
 if sys.platform == "win32":
