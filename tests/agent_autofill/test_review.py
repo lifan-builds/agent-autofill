@@ -186,6 +186,80 @@ def test_apply_trial_to_live_promotes_confirmed_bundles_and_checks_live_drift(tm
     reopened_live.db.close()
 
 
+def test_apply_trial_to_live_rejects_stale_trial_when_live_context_drifts(tmp_path):
+    source = tmp_path / "live.db"
+    live_store = Store(source, key=b"s" * 32)
+    Broker(live_store).put_profile(
+        "home_street",
+        "profile",
+        "Street",
+        "12 Cedar Lane",
+        provenance={
+            "source": "chrome-structured-address",
+            "source_profile_id": "p1",
+            "source_guid": "g1",
+            "field_type": "street",
+        },
+    )
+    live_store.db.close()
+
+    provider = MemoryKeys(source)
+    trial_a, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-a.db")
+    trial_b, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-b.db")
+
+    session_a = ReviewSession(trial_a)
+    group_a = session_a.state()["groups"][0]
+    session_a.confirm({"confirmed": True, "changes": [change(group_a, who="self", role="home", currentness="current")]})
+
+    session_b = ReviewSession(trial_b)
+    group_b = session_b.state()["groups"][0]
+    session_b.confirm({"confirmed": True, "changes": [change(group_b, who="self", role="work", currentness="current")]})
+
+    reopened_live = Store(source, key=b"s" * 32)
+    try:
+        # Trial B applies first cleanly.
+        assert apply_trial_to_live(trial_b, reopened_live) == {
+            "applied_groups": 1,
+            "live_vault_changed": True,
+        }
+        assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "work"
+
+        # Stale Trial A must be rejected rather than silently overwriting Trial B's live meaning.
+        with pytest.raises(BrokerError, match="Live vault changed"):
+            apply_trial_to_live(trial_a, reopened_live)
+        assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "work"
+
+        # A fresh trial snapshotted after Trial B sees revision 1 and can advance it to revision 2.
+        trial_c, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-c.db")
+        trial_d, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-d.db")
+        try:
+            session_c = ReviewSession(trial_c)
+            group_c = session_c.state()["groups"][0]
+            session_c.confirm({"confirmed": True, "changes": [change(group_c, who="self", role="home", currentness="historical")]})
+
+            session_d = ReviewSession(trial_d)
+            group_d = session_d.state()["groups"][0]
+            session_d.confirm({"confirmed": True, "changes": [change(group_d, who="self", role="other", currentness="current")]})
+
+            assert apply_trial_to_live(trial_c, reopened_live) == {
+                "applied_groups": 1,
+                "live_vault_changed": True,
+            }
+            assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "home"
+
+            # Trial D saw baseline revision 1, which has now drifted to 2.
+            with pytest.raises(BrokerError, match="Live vault changed"):
+                apply_trial_to_live(trial_d, reopened_live)
+            assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "home"
+        finally:
+            trial_c.db.close()
+            trial_d.db.close()
+    finally:
+        trial_a.db.close()
+        trial_b.db.close()
+        reopened_live.db.close()
+
+
 def test_http_requires_capability_and_same_origin_and_disallows_rebinding():
     ready = queue.Queue()
 

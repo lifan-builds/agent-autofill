@@ -127,20 +127,26 @@ def _connection_fingerprint(broker: Broker) -> tuple[tuple[str, str], ...]:
 
 
 def _register_connections(broker: Broker, keyring: KeyringProvider | None) -> None:
-    for row in broker.store.db.execute(
+    rows = broker.store.db.execute(
         "select key from kv where namespace='connection'"
-    ):
+    ).fetchall()
+    for row in rows:
         config = broker.store.get("connection", row["key"])
-        if not config:
+        if not isinstance(config, dict):
             continue
+        raw_source_id = config.get("source_id")
+        source_id = (
+            raw_source_id
+            if isinstance(raw_source_id, str) and raw_source_id
+            else row["key"]
+        )
+        raw_label = config.get("label")
+        label = raw_label if isinstance(raw_label, str) and raw_label else None
         if config.get("kind") in {"imap", "gmail"}:
-            source_id = config.get("source_id", row["key"])
             if source_id not in broker.sources:
-                broker.add_source(
-                    source_id, "email", config.get("label") or source_id
-                )
+                broker.add_source(source_id, "email", label or source_id)
             secret_name = config.get("secret_name")
-            if not secret_name or keyring is None:
+            if not isinstance(secret_name, str) or not secret_name or keyring is None:
                 broker.mark_email_unavailable(source_id)
                 continue
             try:
@@ -164,23 +170,27 @@ def _register_connections(broker: Broker, keyring: KeyringProvider | None) -> No
             ):
                 broker.mark_email_unavailable(source_id)
                 continue
-            broker.register_email_adapter(
-                source_id, adapter, config.get("label")
-            )
+            broker.register_email_adapter(source_id, adapter, label)
         elif config.get("kind") == "messages":
-            source_id = config.get("source_id") or row["key"]
-            backend = config.get("backend") or "auto"
+            raw_database = config.get("database")
+            database = raw_database if isinstance(raw_database, str) else None
+            raw_backend = config.get("backend")
+            backend = (
+                raw_backend
+                if isinstance(raw_backend, str) and raw_backend.strip()
+                else "auto"
+            )
             try:
                 msg_adapter = MacMessagesAdapter(
-                    config.get("database"),
+                    database,
                     backend=backend,
                 )
             except ValueError:
-                msg_adapter = MacMessagesAdapter(config.get("database"), backend="auto")
+                msg_adapter = MacMessagesAdapter(database, backend="auto")
             broker.register_message_adapter(
                 source_id,
                 msg_adapter,
-                config.get("label"),
+                label,
             )
 
 
@@ -205,9 +215,14 @@ def main(argv=None):
             "select key from kv where namespace='connection'"
         ).fetchall():
             config = active_broker.store.get("connection", row["key"])
-            if not config:
+            if not isinstance(config, dict):
                 continue
-            source_id = config.get("source_id") or row["key"]
+            raw_source_id = config.get("source_id")
+            source_id = (
+                raw_source_id
+                if isinstance(raw_source_id, str) and raw_source_id
+                else row["key"]
+            )
             if config.get("kind") in {"imap", "gmail"}:
                 ids["email"].add(source_id)
             elif config.get("kind") == "messages":
@@ -217,11 +232,16 @@ def main(argv=None):
     def _sync_connections(active_broker: Broker) -> None:
         nonlocal connection_fingerprint, managed_connection_ids
         current_fp = _connection_fingerprint(active_broker)
-        if connection_fingerprint is not None and current_fp == connection_fingerprint:
+        if (
+            connection_fingerprint is not None
+            and current_fp == connection_fingerprint
+            and not active_broker.unavailable_email_sources
+        ):
             return
         next_ids = _connection_ids_in_store(active_broker)
         for stale_email in managed_connection_ids["email"] - next_ids["email"]:
             active_broker.email_adapters.pop(stale_email, None)
+            active_broker.unavailable_email_sources.discard(stale_email)
         for stale_msg in managed_connection_ids["messages"] - next_ids["messages"]:
             active_broker.message_adapters.pop(stale_msg, None)
         _register_connections(active_broker, keyring_provider)
@@ -245,7 +265,7 @@ def main(argv=None):
                 broker = Broker(
                     Store(db_path, key_provider=keyring_provider, key_name=key_name)
                 )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             raise SystemExit(str(exc)) from exc
         _sync_connections(broker)
         return broker, connection

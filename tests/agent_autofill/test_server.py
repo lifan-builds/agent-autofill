@@ -122,3 +122,46 @@ def test_server_persists_rotated_microsoft_refresh_in_the_correct_keychain_item(
     assert b"fixture-access" not in updated
     assert keyring.values["imap:fixture:gmail"] == original_gmail
     assert connection.select_calls == [("INBOX", True)]
+
+
+def test_register_connections_clears_stale_email_adapter_and_handles_malformed_entries(
+    monkeypatch,
+):
+    store = Store(":memory:", key=b"e" * 32)
+    keyring = MemoryKeyring({"imap:v1:personal": b"synthetic-app-password"})
+    store.put(
+        "connection",
+        "personal",
+        {
+            "source_id": "personal",
+            "kind": "imap",
+            "host": "imap.example.test",
+            "username": "owner@example.test",
+            "secret_name": "imap:v1:personal",
+            "label": "Personal",
+        },
+    )
+    store.put(
+        "connection",
+        "bad-messages",
+        {
+            "source_id": "bad-messages",
+            "kind": "messages",
+            "database": 12345,
+            "backend": ["invalid"],
+            "label": 999,
+        },
+    )
+    store.put("connection", "corrupt", ["not-a-dict"])
+    broker = Broker(store)
+
+    _register_connections(broker, keyring)
+    assert "personal" in broker.email_adapters
+    assert "bad-messages" in broker.message_adapters
+    assert broker.message_adapters["bad-messages"].backend == "auto"
+
+    # Removing the secret and re-registering must evict the stale email adapter.
+    keyring.values.pop("imap:v1:personal")
+    _register_connections(broker, keyring)
+    assert "personal" not in broker.email_adapters
+    assert "personal" in broker.unavailable_email_sources

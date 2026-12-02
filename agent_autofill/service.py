@@ -1250,6 +1250,7 @@ class Broker:
     def mark_email_unavailable(self, account_id: str) -> None:
         """Keep a saved source visible while refusing unbacked reads."""
 
+        self.email_adapters.pop(account_id, None)
         self.unavailable_email_sources.add(account_id)
 
     def register_message_adapter(

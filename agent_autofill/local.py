@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .service import Broker
-from .storage import KeyringProvider, Store
+from .storage import KeyringProvider, Store, _acquire_lock_file
 
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*$")
 
@@ -100,29 +100,38 @@ def connect_service(
     )
     agent_id = f"service:{service}"
     secret_name = _token_secret_name(path, service)
-    raw = provider.get_secret(secret_name)
-    token = raw.decode("utf-8") if raw else ""
-    identity = broker.store.get("agent", agent_id)
-    if token and broker.authenticate_agent(agent_id, token):
-        broker.enable_trusted_local(agent_id)
-        return LocalConnection(service, agent_id, token, path, broker, provider)
-    if identity is not None:
+    lock_filename = f"service-{secret_name.rsplit(':', 1)[-1]}.lock"
+    try:
+        with _acquire_lock_file(lock_filename):
+            raw = provider.get_secret(secret_name)
+            try:
+                token = raw.decode("utf-8") if raw else ""
+            except UnicodeDecodeError:
+                raise RuntimeError("local service pairing is invalid") from None
+            identity = broker.store.get("agent", agent_id)
+            if token and broker.authenticate_agent(agent_id, token):
+                broker.enable_trusted_local(agent_id)
+                return LocalConnection(service, agent_id, token, path, broker, provider)
+            if identity is not None:
+                if identity.get("revoked", False):
+                    raise RuntimeError("local service identity is revoked")
+                if token:
+                    raise RuntimeError("local service pairing is invalid")
+                raise RuntimeError(
+                    "local service pairing is missing from the OS credential store"
+                )
+            if token:
+                raise RuntimeError("local service pairing is invalid")
+            token = broker.create_agent(agent_id)
+            broker.enable_trusted_local(agent_id)
+            try:
+                provider.set_secret(secret_name, token.encode("utf-8"))
+            except Exception:
+                # Do not leave an unusable identity in SQLite when Keychain pairing
+                # fails halfway through the first-run handshake.
+                broker.store.delete("agent", agent_id)
+                raise
+    except Exception:
         broker.store.db.close()
-        if identity.get("revoked", False):
-            raise RuntimeError("local service identity is revoked")
-        raise RuntimeError("local service pairing is missing from the OS credential store")
-    if not token:
-        token = broker.create_agent(agent_id)
-        broker.enable_trusted_local(agent_id)
-        try:
-            provider.set_secret(secret_name, token.encode("utf-8"))
-        except Exception:
-            # Do not leave an unusable identity in SQLite when Keychain pairing
-            # fails halfway through the first-run handshake.
-            broker.store.delete("agent", agent_id)
-            broker.store.db.close()
-            raise
-    else:
-        broker.store.db.close()
-        raise RuntimeError("local service pairing is invalid")
+        raise
     return LocalConnection(service, agent_id, token, path, broker, provider)

@@ -24,6 +24,14 @@ class GmailAdapterError(IMAPAdapterError):
     """A value-free Gmail failure, compatible with existing email error handling."""
 
 
+class _GmailNotFoundError(GmailAdapterError):
+    """Raised when a Gmail resource returns HTTP 404."""
+
+
+class _GmailOutOfScopeError(GmailAdapterError):
+    """Raised when a Gmail message is outside the configured mailbox label."""
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, _req, _fp, _code, _msg, _headers, _newurl):
         # Never forward a bearer token to a provider-selected redirect target.
@@ -59,7 +67,7 @@ class GmailEmailAdapter:
             return result
         except HTTPError as exc:
             if exc.code == 404:
-                raise GmailAdapterError("Gmail resource is unavailable") from None
+                raise _GmailNotFoundError("Gmail resource is unavailable") from None
             if exc.code in {401, 403}:
                 raise GmailAdapterError(
                     "Gmail access denied; enable the Gmail API and reconnect with read-only access"
@@ -99,7 +107,7 @@ class GmailEmailAdapter:
         label = self._label()
         data = self._request("messages/" + message_id, format="raw")
         if not isinstance(data.get("labelIds"), list) or label not in data["labelIds"]:
-            raise GmailAdapterError("Message is outside the configured Gmail mailbox")
+            raise _GmailOutOfScopeError("Message is outside the configured Gmail mailbox")
         try:
             raw = data["raw"]
             if not isinstance(raw, str):
@@ -128,7 +136,10 @@ class GmailEmailAdapter:
             for message in messages[:remaining]:
                 if not isinstance(message, dict) or not isinstance(message.get("id"), str):
                     raise GmailAdapterError("Gmail message list is invalid")
-                result.append(self.get(message["id"]))
+                try:
+                    result.append(self.get(message["id"]))
+                except (_GmailNotFoundError, _GmailOutOfScopeError):
+                    continue
             remaining -= len(messages[:remaining])
             page = data.get("nextPageToken")
             if not page:

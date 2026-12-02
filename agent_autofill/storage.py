@@ -77,6 +77,49 @@ def _vault_lock_dir() -> Path:
     return _ensure_private_dir(app_dir / "locks")
 
 
+@contextmanager
+def _acquire_lock_file(filename: str):
+    """Acquire a private user-owned 0600 file lock without following symlinks."""
+
+    lock_dir = _vault_lock_dir()
+    lock_path = lock_dir / filename
+    if not hasattr(os, "O_NOFOLLOW") and lock_path.is_symlink():
+        raise OSError(errno.ELOOP, "refusing to follow symlink", str(lock_path))
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("vault lock path is not a regular file")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise RuntimeError("vault lock file is not owned by the current user")
+        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
+            os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            raise RuntimeError("vault file locking is unavailable on this platform")
+    finally:
+        os.close(fd)
+
+
 def _prepare_private_sqlite_file(db_path: Path) -> None:
     """Pre-create or validate a user-owned 0600 SQLite file before sqlite3.connect."""
 
@@ -288,44 +331,9 @@ class KeyringProvider(KeyProvider):
     def _vault_lock(self):
         """Serialize vault read-modify-write operations across local processes."""
 
-        lock_dir = _vault_lock_dir()
         lock_name = hashlib.sha256(self.service.encode("utf-8")).hexdigest()[:24]
-        lock_path = lock_dir / f"keyring-{lock_name}.lock"
-        if not hasattr(os, "O_NOFOLLOW") and lock_path.is_symlink():
-            raise OSError(errno.ELOOP, "refusing to follow symlink", str(lock_path))
-        flags = (
-            os.O_RDWR
-            | os.O_CREAT
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        fd = os.open(lock_path, flags, 0o600)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise RuntimeError("vault lock path is not a regular file")
-            if hasattr(os, "getuid") and st.st_uid != os.getuid():
-                raise RuntimeError("vault lock file is not owned by the current user")
-            if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
-                os.fchmod(fd, 0o600)
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                raise RuntimeError("vault file locking is unavailable on this platform")
-        finally:
-            os.close(fd)
+        with _acquire_lock_file(f"keyring-{lock_name}.lock"):
+            yield
 
     def _keyring(self):
         if self._backend is not None:

@@ -119,6 +119,52 @@ def test_pagination_is_bounded(monkeypatch):
     assert pages[1]["pageToken"] == "next"
 
 
+def test_search_skips_mid_batch_404_and_moved_message_without_aborting_scan(monkeypatch):
+    item = adapter()
+    item._label_id = "INBOX"
+    otp_payload = message(label="INBOX")
+    moved_payload = message(label="TRASH")
+
+    class Opener:
+        def open(self, request, timeout):
+            assert timeout == 30
+            path = urlsplit(request.full_url).path
+            if path.endswith("/messages"):
+                body = {"messages": [{"id": "deleted1"}, {"id": "moved1"}, {"id": "otp1"}]}
+                return io.BytesIO(json.dumps(body).encode())
+            if path.endswith("/messages/deleted1"):
+                raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+            if path.endswith("/messages/moved1"):
+                return io.BytesIO(json.dumps(moved_payload).encode())
+            if path.endswith("/messages/otp1"):
+                return io.BytesIO(json.dumps(otp_payload).encode())
+            raise AssertionError(f"unexpected path: {path}")
+
+    monkeypatch.setattr(gmail_adapter, "build_opener", lambda _handler: Opener())
+
+    results = item.search("after:0", limit=10)
+    assert [msg.message_id for msg in results] == ["otp1"]
+    assert results[0].body == "Fixture body"
+
+    # Direct gets still fail explicitly for deleted or out-of-scope messages.
+    with pytest.raises(GmailAdapterError, match="unavailable"):
+        item.get("deleted1")
+    with pytest.raises(GmailAdapterError, match="outside"):
+        item.get("moved1")
+
+    # Auth/server failures during search must still abort rather than silently skipping.
+    class AuthFailOpener:
+        def open(self, request, timeout):
+            path = urlsplit(request.full_url).path
+            if path.endswith("/messages"):
+                return io.BytesIO(json.dumps({"messages": [{"id": "denied1"}]}).encode())
+            raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(gmail_adapter, "build_opener", lambda _handler: AuthFailOpener())
+    with pytest.raises(GmailAdapterError, match="access denied"):
+        item.search("after:0", limit=10)
+
+
 def test_saved_api_source_registers_and_matches_exact_recipient(monkeypatch):
     from agent_autofill import cli_connectors, server
     from agent_autofill.service import Broker

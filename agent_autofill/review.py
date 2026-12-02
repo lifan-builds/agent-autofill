@@ -13,6 +13,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -45,16 +46,40 @@ def create_trial(source=None, *, provider=None, destination=None):
     destination = Path(destination).resolve()
     if destination.exists() or destination == source:
         raise ValueError("trial destination must be a new file")
-    with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("pragma query_only=on")
         rows = connection.execute("select key,value from kv where namespace='profile'").fetchall()
+        context_rows = connection.execute(
+            "select key,value from kv where namespace='context' and key like 'bundle:%'"
+        ).fetchall()
     decoder = Store(key=key)
     try:
         records = [("profile", fid, decoder._open(value)) for fid, value in rows]
+        context_revisions = {}
+        for cid, value in context_rows:
+            decoded = decoder._open(value)
+            if isinstance(decoded, dict):
+                revision = decoded.get("revision", 0)
+                if isinstance(revision, int) and not isinstance(revision, bool):
+                    context_revisions[cid] = revision
     finally:
         decoder.db.close()
     trial = Store(destination, key_provider=provider, key_name=database_key_name(destination))
-    trial.put_many(records + [("review-meta", "trial", {"kind": MARKER, "created_at": now_iso(), "source": "profile snapshot"})])
+    trial.put_many(
+        records
+        + [
+            (
+                "review-meta",
+                "trial",
+                {
+                    "kind": MARKER,
+                    "created_at": now_iso(),
+                    "source": "profile snapshot",
+                    "context_revisions": context_revisions,
+                },
+            )
+        ]
+    )
     return trial, destination
 
 
@@ -65,7 +90,7 @@ def resume_trial(path, *, provider=None):
     key = provider.load_existing(database_key_name(path))
     decoder = Store(key=key)
     try:
-        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
             row = connection.execute("select value from kv where namespace='review-meta' and key='trial'").fetchone()
         if not row or decoder._open(row[0]).get("kind") != MARKER:
             raise ValueError("this file is not a profile review trial")
@@ -93,10 +118,13 @@ def sample_trial():
 
 def apply_trial_to_live(trial_store: Store, live_store: Store) -> dict:
     """Promote confirmed shared bundle meanings from an isolated trial to a live vault."""
-    if (trial_store.get("review-meta", "trial") or {}).get("kind") != MARKER:
+    trial_meta = trial_store.get("review-meta", "trial") or {}
+    if trial_meta.get("kind") != MARKER:
         raise ValueError("apply_trial_to_live requires an isolated trial")
     if (live_store.get("review-meta", "trial") or {}).get("kind") == MARKER:
         raise ValueError("destination cannot be an isolated trial")
+    raw_baseline = trial_meta.get("context_revisions")
+    baseline_revisions = raw_baseline if isinstance(raw_baseline, dict) else {}
     session = ReviewSession(trial_store)
     bundles = [
         row
@@ -128,6 +156,21 @@ def apply_trial_to_live(trial_store: Store, live_store: Store) -> dict:
                 expected.append(("profile", fid, live_profile))
         key = f"bundle:{row['id']}"
         live_current = live_store.get("context", key)
+        if key in baseline_revisions:
+            expected_baseline = baseline_revisions[key]
+            if (
+                live_current is None
+                or not isinstance(expected_baseline, int)
+                or isinstance(expected_baseline, bool)
+                or live_current.get("revision") != expected_baseline
+            ):
+                raise BrokerError(
+                    "Live vault changed since the trial snapshot. Create a new snapshot and review again."
+                )
+        elif live_current is not None:
+            raise BrokerError(
+                "Live vault changed since the trial snapshot. Create a new snapshot and review again."
+            )
         expected.append(("context", key, live_current))
         next_revision = ((live_current or {}).get("revision", 0)) + 1
         timestamp = now_iso()

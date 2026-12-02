@@ -1,8 +1,8 @@
 # Agent Autofill
 
 <p align="center">
-  <strong>Chrome-seeded, local-encrypted autofill and form memory for AI agents.</strong><br>
-  Your Chrome already knows your Home vs. Work addresses, contact details, logins, and cards — while every AI agent starts blank. Agent Autofill seeds from Chrome locally, stores values in a macOS Keychain-encrypted SQLite vault, matches form fields by metadata before reading values, and pauses for your confirmation before external submit or payment.
+  <strong>Zero-plaintext, Chrome-seeded autofill, 2FA, and password memory for AI agents.</strong><br>
+  Seed your addresses, contacts, and opt-in logins from Chrome into an OS Keychain-encrypted SQLite vault. Agents match form fields by metadata first, fetch one-time Messages or email OTPs, generate strong passwords with Chrome Password Manager dual-save, and pause for your confirmation before external submit or payment.
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://clifan.com/agent-autofill/">Website</a> ·
-  <a href="#try-it-in-10-seconds">1-command quickstart</a> ·
+  <a href="#try-it-in-10-seconds">1-command setup</a> ·
   <a href="docs/chrome-seed-onboarding.md">Chrome seed intake</a> ·
   <a href="#llm-guided-record-matching">Form memory</a> ·
   <a href="#watch-the-33-second-product-tour">Product tour</a> ·
@@ -30,9 +30,18 @@
   <img src="docs/assets/agent-autofill-hero.png" alt="A local encrypted information vault connecting a user, an autonomous agent, and secure form data" width="100%">
 </p>
 
+<table>
+<tr>
+<td width="25%"><strong>Zero-plaintext vault + Chrome seed</strong><br>Keychain-encrypted SQLite vault seeded locally from Chrome autofill and opt-in logins.</td>
+<td width="25%"><strong>Password gen + Chrome dual-save</strong><br><code>generate_and_store_password</code> creates strong logins into the vault + Chrome Password Manager without plaintext in agent context.</td>
+<td width="25%"><strong>Zero-FDA 2FA retrieval</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no Full Disk Access), plus read-only Gmail and IMAP.</td>
+<td width="25%"><strong>1-command setup &amp; self-update</strong><br>Pair MCP + 3 skills via <code>uvx ... plugin-setup</code> and stay current with <code>agent-autofill update</code>.</td>
+</tr>
+</table>
+
 ## Try it in 10 seconds
 
-Run the memory-only synthetic tour with a single command. It touches no database, Keychain, browser, mailbox, or Messages data:
+Run the memory-only synthetic tour with one command (touches no database, Keychain, browser, mailbox, or Messages data):
 
 ```bash
 uvx agent-autofill demo
@@ -45,43 +54,43 @@ Passed: Deliver a login through a one-time browser handoff
 Passed: Revoke the agent and verify the next read is denied
 ```
 
-### 1. Antigravity (1-command native plugin + 3 skills)
-
-Installs the native Antigravity plugin to `~/.gemini/config/plugins/agent-autofill/` (MCP server + `agent-autofill`, `agent-autofill-chrome-intake`, and `agent-autofill-form-memory` skills + routing rule) and pairs the local Keychain vault:
+### 1-command install across AI clients
 
 ```bash
+# Antigravity (native plugin + 3 skills + local Keychain-paired MCP server):
 uvx --from agent-autofill agent-autofill plugin-setup --antigravity
+
+# Claude Code, Codex, Cursor, or all detected harnesses (--claude, --codex, --cursor, --all):
+uvx --from agent-autofill agent-autofill plugin-setup --all
+npx skills add lifan-builds/agent-autofill   # skills-only alternative via skills.sh
+
+# DeepSeek Harness (dsh) desktop:
+uvx --from agent-autofill agent-autofill plugin-setup --dsh
 ```
 
-### 2. Claude Code, Codex, Cursor, or `skills.sh`
+Install the persistent CLI tool for local vault commands, MCP registration, and built-in upgrades:
 
 ```bash
-# Install the 3 bundled skills across detected harnesses (--claude, --codex, --cursor, --all) or via skills.sh:
-uvx --from agent-autofill agent-autofill plugin-setup --all
-npx skills add lifan-builds/agent-autofill
-
-# Initialize the Keychain-backed local vault and register the MCP server:
 uv tool install agent-autofill
 agent-autofill start
 agent-autofill mcp-install --client claude --write   # or cursor, codex, antigravity
+agent-autofill update                                # upgrade CLI + resync installed plugins/skills (--check to inspect)
 ```
 
-### 3. DeepSeek Harness (`dsh`) desktop users
-
-```bash
-uvx --from agent-autofill agent-autofill plugin-setup --dsh
-# Or via dsh CLI:
-dsh plugin --profile desktop add github:lifan-builds/agent-autofill#path:integrations/dsh-plugin
-```
-
-> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA). Linux and Windows support are coming soon. Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) for `0.0 px`-drift background Chrome and macOS execution.
+> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); cross-platform storage and tests run on Linux and Windows CI. Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) for background Chrome and macOS execution.
 > Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).
 
-Tired of copy-pasting addresses, logins, and cards into agent sessions? [Star this repo](https://github.com/lifan-builds/agent-autofill) so other builders can find it.
+## Zero-plaintext password generation + Chrome dual-save
+
+When an agent signs up or rotates a password, `generate_and_store_password` generates a Chrome-compatible strong password locally, encrypts it directly into your vault, and issues a one-time, origin-bound browser extension handle (`fill_mode="signup"` or `"password_change"` with `dual_save_chrome=True`).
+
+- **Zero plaintext exposure:** the generated password never enters MCP responses, agent transcripts, or audit logs.
+- **Chrome Password Manager dual-save:** the optional browser extension fills `new-password` / confirmation fields on the target origin and invokes Chrome's native credential save prompt so both Agent Autofill and Chrome stay in sync.
+- **Safe overwrite & rotation:** existing logins refuse silent clobbering (`overwrite=true` rotates and immediately invalidates any prior unconsumed fill handle).
 
 ## Zero-Full-Disk-Access Mac Messages 2FA
 
-Most macOS Messages tools ask you to grant **Full Disk Access** to your terminal or AI client — exposing `~/Library/Messages/chat.db` and other protected data. Agent Autofill reads incoming SMS and iMessage verification codes in the background using read-only [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu-ax`) Accessibility snapshots of `Messages.app` with **zero Full Disk Access, zero focus theft, and no `chat.db` copies**.
+Most macOS Messages tools ask for **Full Disk Access** on your terminal or AI client, exposing `~/Library/Messages/chat.db` and other protected files. Agent Autofill reads incoming SMS and iMessage verification codes in the background using read-only [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu-ax`) Accessibility snapshots of `Messages.app` with **zero Full Disk Access, zero focus theft, and no `chat.db` copies**.
 
 ```bash
 agent-autofill messages-add
@@ -98,15 +107,6 @@ agent-autofill messages-test
 
 **Chrome remembers your details. Your agent can reuse the ones you approve.**
 [Watch or download the MP4](https://github.com/lifan-builds/agent-autofill/raw/refs/heads/main/docs/assets/agent-autofill-tour.mp4), try the [interactive web demo](https://clifan.com/agent-autofill/demo/), or read [what each scene shows](docs/product-tour.md). *(Illustrated tour with synthetic data, AI narration, and original music; not a live browser recording.)*
-
-<table>
-<tr>
-<td width="25%"><strong>✦ Encrypted local vault</strong><br>SQLite encrypted at rest; keys and connector secrets stay in OS Keychain.</td>
-<td width="25%"><strong>✦ Selectable exposure</strong><br>Metadata-first matching, narrow fields, or one-time extension handles.</td>
-<td width="25%"><strong>✦ Live 2FA codes</strong><br>Zero-FDA Mac Messages AX, plus read-only Gmail and IMAP OTP retrieval.</td>
-<td width="25%"><strong>✦ Confirmation gate</strong><br>Agents fill forms; external submits and financial actions stay user-confirmed.</td>
-</tr>
-</table>
 
 > [!IMPORTANT]
 > Agent Autofill is information-only and local-first. The broker never drives a browser, sends outbound messages, or submits forms. Selected values returned to a cloud agent enter that provider's context; the acting agent must pause for fresh user confirmation immediately before any external submit, and financial information always requires confirmation.
@@ -248,6 +248,7 @@ agent-autofill --db ~/.agent-autofill.sqlite3 quickstart   # value-free readines
 agent-autofill --db ~/.agent-autofill.sqlite3 inbox-web    # loopback read-only review page
 agent-autofill --db ~/.agent-autofill.sqlite3 setup        # guided identity & connector setup
 agent-autofill --db ~/.agent-autofill.sqlite3 doctor       # Keychain, source, Messages & grant checks
+agent-autofill update                                      # upgrade package and resync installed plugins/skills
 ```
 
 Preview the MCP config before writing (`mcp-install` pairs a local service identity in Keychain):

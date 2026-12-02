@@ -385,3 +385,95 @@ def test_messages_adapter_empty_socket_falls_back_to_cli_and_discovers_user_bin(
     assert convs == [
         {"conversation_id": "ax:22395", "title": "22395", "source": "mac-messages-ax"}
     ]
+
+
+def test_messages_adapter_fmu_cli_checks_returncode_and_ignores_body_error_phrases(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    adapter = MacMessagesAdapter(
+        backend="ax",
+        fmu_socket=tmp_path / "missing.sock",
+        fmu_command="fake-fmu",
+    )
+
+    # Non-zero exit code with stdout snapshot text must fail rather than return empty/partial data.
+    monkeypatch.setattr(
+        "agent_autofill.messages_adapter.subprocess.run",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=1,
+            stdout='# app="Messages" pid=1 win="Messages" els=1 ms=1.0\n@a1 statictext "22395, Your code is 123456, Now"',
+            stderr="",
+        ),
+    )
+    with pytest.raises(MessagesUnavailable) as rc_exc:
+        adapter.check_connection()
+    assert rc_exc.value.reason == "messages_unavailable"
+
+    # Non-zero exit code with unprefixed stderr still classifies actionable AX permission errors.
+    monkeypatch.setattr(
+        "agent_autofill.messages_adapter.subprocess.run",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="AXIsProcessTrusted=false",
+        ),
+    )
+    with pytest.raises(MessagesUnavailable) as denied_exc:
+        adapter.check_connection()
+    assert denied_exc.value.reason == "messages_accessibility_denied"
+
+    # Non-zero exit code with generic stderr must not pass as an empty snapshot.
+    monkeypatch.setattr(
+        "agent_autofill.messages_adapter.subprocess.run",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=2,
+            stdout="",
+            stderr="socket transport crashed",
+        ),
+    )
+    with pytest.raises(MessagesUnavailable) as crash_exc:
+        adapter.list_conversations()
+    assert crash_exc.value.reason == "messages_unavailable"
+    assert "socket transport crashed" not in str(crash_exc.value)
+
+    # Message bodies containing error-like phrases must NOT trigger false-positive AX failures.
+    snapshot = (
+        '# app="Messages" pid=1488 win="Messages" els=4 ms=8.0\n'
+        '@a1 statictext "Alice, My car is not running and the office has no window, Now"\n'
+        '@a2 statictext "Bob, Check accessibility permission and AXIsProcessTrusted=false and user_stopped, Now"\n'
+        '@a3 statictext "22395, Error: use 482910 to verify your GitHub login, Now"'
+    )
+    monkeypatch.setattr(
+        "agent_autofill.messages_adapter.subprocess.run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=snapshot, stderr=""),
+    )
+    assert adapter.check_connection() == {"status": "ready", "backend": "ax"}
+    recent = adapter.recent(max_age_seconds=300)
+    assert len(recent) == 3
+    assert any("482910" in m.body for m in recent)
+
+
+def test_messages_adapter_db_backend_does_not_bypass_to_ax_for_ax_message_id(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "chat.db"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      create table message (ROWID integer primary key, text text, handle_id integer, date integer);
+      create table handle (ROWID integer primary key, id text);
+      create table chat_message_join (chat_id integer, message_id integer);
+      create table chat (ROWID integer primary key, guid text, display_name text);
+    """)
+    db.commit()
+    db.close()
+
+    adapter = MacMessagesAdapter(path, backend="db")
+
+    def fail_ax(_message_id):
+        raise AssertionError("db backend must never bypass to AX")
+
+    monkeypatch.setattr(adapter, "_ax_get", fail_ax)
+    with pytest.raises(KeyError):
+        adapter.get("ax:deadbeef1234567890ab")

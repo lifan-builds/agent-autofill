@@ -425,7 +425,22 @@ class MacMessagesAdapter:
             )
         except (OSError, subprocess.SubprocessError):
             return None
-        return (proc.stdout or proc.stderr or "").strip()
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            detail = stderr or "\n".join(
+                stripped
+                for line in stdout.splitlines()
+                if (stripped := line.strip()) and not stripped.startswith(("@", "#"))
+            )
+            if not detail:
+                return f"Error: faster-mac-use exited with status {proc.returncode}"
+            return detail if detail.startswith("Error:") else f"Error: {detail}"
+        if stdout:
+            return stdout
+        if stderr:
+            return stderr if stderr.startswith("Error:") else f"Error: {stderr}"
+        return None
 
     def _ax_snapshot(self) -> str:
         req = json.dumps({"app": "Messages", "steps": [{"op": "snapshot"}]})
@@ -438,31 +453,51 @@ class MacMessagesAdapter:
                 reason="messages_fmu_unavailable",
                 next_action=_AX_FMU_NEXT_ACTION,
             )
-        lowered = raw.lower()
-        if "user_stopped" in lowered:
-            raise MessagesUnavailable(
-                "faster-mac-use is currently paused by the user",
-                reason="messages_paused",
-                next_action="Click Resume in the faster-mac-use menu bar item, then retry",
-            )
-        if "axisprocesstrusted=false" in lowered or "accessibility permission" in lowered:
-            raise MessagesUnavailable(
-                "macOS Accessibility permission is required for faster-mac-use to read Messages.app",
-                reason="messages_accessibility_denied",
-                next_action=_AX_PERMISSION_NEXT_ACTION,
-            )
-        if raw.startswith("Error:") or "not running" in lowered or "no window" in lowered:
-            if any(tok in lowered for tok in ("not running", "not found", "no window", "cannot find", "could not find")):
+        non_ax_lines = [
+            stripped
+            for line in raw.splitlines()
+            if (stripped := line.strip()) and not stripped.startswith(("@", "#"))
+        ]
+        if non_ax_lines:
+            diagnostic = "\n".join(non_ax_lines)
+            lowered = diagnostic.lower()
+            if "user_stopped" in lowered:
                 raise MessagesUnavailable(
-                    "Messages.app is not open with an accessible window",
-                    reason="messages_app_not_running",
+                    "faster-mac-use is currently paused by the user",
+                    reason="messages_paused",
+                    next_action="Click Resume in the faster-mac-use menu bar item, then retry",
+                )
+            if "axisprocesstrusted=false" in lowered or "accessibility permission" in lowered:
+                raise MessagesUnavailable(
+                    "macOS Accessibility permission is required for faster-mac-use to read Messages.app",
+                    reason="messages_accessibility_denied",
+                    next_action=_AX_PERMISSION_NEXT_ACTION,
+                )
+            if (
+                any(line.startswith("Error:") for line in non_ax_lines)
+                or "not running" in lowered
+                or "no window" in lowered
+            ):
+                if any(
+                    tok in lowered
+                    for tok in (
+                        "not running",
+                        "not found",
+                        "no window",
+                        "cannot find",
+                        "could not find",
+                    )
+                ):
+                    raise MessagesUnavailable(
+                        "Messages.app is not open with an accessible window",
+                        reason="messages_app_not_running",
+                        next_action=_AX_APP_NEXT_ACTION,
+                    )
+                raise MessagesUnavailable(
+                    "Messages.app could not be read through faster-mac-use Accessibility",
+                    reason="messages_unavailable",
                     next_action=_AX_APP_NEXT_ACTION,
                 )
-            raise MessagesUnavailable(
-                "Messages.app could not be read through faster-mac-use Accessibility",
-                reason="messages_unavailable",
-                next_action=_AX_APP_NEXT_ACTION,
-            )
         return raw
 
     def _ax_messages(self, *, now: datetime | None = None) -> list[TextMessage]:
@@ -879,7 +914,11 @@ class MacMessagesAdapter:
             db.close()
 
     def get(self, message_id: str) -> TextMessage:
-        if isinstance(message_id, str) and message_id.startswith("ax:"):
+        if (
+            self.backend != "db"
+            and isinstance(message_id, str)
+            and message_id.startswith("ax:")
+        ):
             return self._ax_get(message_id)
         return self._dispatch(
             lambda: self._ax_get(message_id),
