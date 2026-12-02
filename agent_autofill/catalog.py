@@ -135,6 +135,7 @@ TOOLS = [
                         "type": "object",
                         "properties": {
                             "field_id": {"type": "string"},
+                            "uid": {"type": "string"},
                             "label": {"type": "string"},
                             "display_name": {"type": "string"},
                             "required": {"type": "boolean"},

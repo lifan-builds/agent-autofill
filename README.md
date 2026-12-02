@@ -60,6 +60,9 @@ Passed: Revoke the agent and verify the next read is denied
 # Antigravity (native plugin + 3 skills + local Keychain-paired MCP server):
 uvx --from agent-autofill agent-autofill plugin-setup --antigravity
 
+# Unified 'Agent Hands + Vault' bundle (faster-mac-use background Chrome/AX + Agent Autofill):
+uvx --from faster-mac-use fmu setup --antigravity --with-autofill
+
 # Claude Code, Codex, Cursor, or all detected harnesses (--claude, --codex, --cursor, --all):
 uvx --from agent-autofill agent-autofill plugin-setup --all
 npx skills add lifan-builds/agent-autofill   # skills-only alternative via skills.sh
@@ -77,7 +80,7 @@ agent-autofill mcp-install --client claude --write   # or cursor, codex, antigra
 agent-autofill update                                # upgrade CLI + resync installed plugins/skills (--check to inspect)
 ```
 
-> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); cross-platform storage and tests run on Linux and Windows CI. Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) for background Chrome and macOS execution.
+> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); cross-platform storage and tests run on Linux and Windows CI. Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu setup --antigravity --with-autofill`) for 1-turn `tab.prepareAutofill()` form metadata extraction, `@uid` pass-through in `match_form_fields`, and background Chrome/macOS execution that still pauses at Agent Autofill's external submission gate.
 > Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).
 
 ## Zero-plaintext password generation + Chrome dual-save

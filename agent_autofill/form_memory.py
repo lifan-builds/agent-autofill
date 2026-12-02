@@ -18,6 +18,8 @@ _REQUIRED_MARKERS = re.compile(r"(?:\s*[✱*†‡]+)+\s*$")
 _PARENTHETICAL_RE = re.compile(r"\([^)]*\)")
 _SPACE = re.compile(r"\s+")
 _PUNCTUATION = re.compile(r"[^a-z0-9]+")
+_LOCATOR_UID_RE = re.compile(r"^@(?:u|a|e|ocr)\d{1,8}$", re.IGNORECASE)
+_BARE_LOCATOR_UID_RE = re.compile(r"^(?:u|a|e|ocr)\d{1,8}$", re.IGNORECASE)
 _MAX_CANDIDATE_ROWS = 25
 
 _ALIASES: dict[str, tuple[str, ...]] = {
@@ -556,6 +558,22 @@ def _resolve_semantic(raw: dict[str, Any], label: str) -> str | None:
     _, ac_token = _parse_autocomplete(raw)
     if ac_token in _AUTOCOMPLETE_TO_SEMANTIC:
         return _AUTOCOMPLETE_TO_SEMANTIC[ac_token]
+    if _LOCATOR_UID_RE.fullmatch(label.strip()) or label.strip().lower() in {
+        "input",
+        "textbox",
+        "select",
+    }:
+        for key in ("aria_label", "placeholder", "name"):
+            candidate = raw.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                fallback_sem = _semantic_label(candidate)
+                if fallback_sem:
+                    return fallback_sem
+        input_type = str(raw.get("type") or "").strip().lower()
+        if input_type == "email":
+            return "email"
+        if input_type == "tel":
+            return "phone"
     return None
 
 
@@ -595,10 +613,56 @@ def profile_group_id(field: dict[str, Any]) -> str:
     )
 
 
+def normalize_locator_uid(raw: Any, *, allow_bare: bool = True) -> str | None:
+    """Validate and normalize a bounded CUA @uid token without echoing arbitrary text."""
+
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if _LOCATOR_UID_RE.fullmatch(cleaned):
+        prefix, digits = cleaned.split(next(ch for ch in cleaned if ch.isdigit()), 1)
+        first_digit = cleaned[len(prefix)]
+        return f"{prefix.lower()}{first_digit}{digits}"
+    if allow_bare and _BARE_LOCATOR_UID_RE.fullmatch(cleaned):
+        return f"@{cleaned.lower()}"
+    return None
+
+
+def _extract_locator_uid(field: dict[str, Any]) -> str | None:
+    explicit = normalize_locator_uid(field.get("uid"), allow_bare=True)
+    if explicit is not None:
+        return explicit
+    return normalize_locator_uid(field.get("field_id"), allow_bare=False)
+
+
+def effective_form_field_label(raw: dict[str, Any]) -> str:
+    """Resolve the visible or accessible label from a structured form descriptor."""
+
+    for key in (
+        "label",
+        "display_name",
+        "aria_label",
+        "placeholder",
+        "name",
+        "autocomplete",
+        "field_id",
+    ):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    uid = _extract_locator_uid(raw)
+    return uid or ""
+
+
 def _locator_hints(field: dict[str, Any]) -> dict[str, str]:
     """Keep only stable, value-free attributes useful for browser targeting."""
 
     hints: dict[str, str] = {}
+    uid = _extract_locator_uid(field)
+    if uid is not None:
+        hints["uid"] = uid
     for key in ("name", "autocomplete", "type", "role"):
         value = field.get(key)
         if isinstance(value, str) and value.strip() and len(value) <= 256:
@@ -951,8 +1015,8 @@ def match_form_fields(
     form_address_semantics: set[str] = set()
     shared_preferred_by_section: dict[str | None, str] = {}
     for raw in fields:
-        label = raw.get("label", raw.get("display_name", raw.get("field_id", "")))
-        if not isinstance(label, str) or not label.strip():
+        label = effective_form_field_label(raw)
+        if not label:
             continue
         if (
             raw.get("obscured")
@@ -1008,8 +1072,8 @@ def match_form_fields(
     address_rows_by_section: dict[str | None, list[tuple[int, str, bool]]] = {}
 
     for raw in fields:
-        label = raw.get("label", raw.get("display_name", raw.get("field_id", "")))
-        if not isinstance(label, str) or not label.strip():
+        label = effective_form_field_label(raw)
+        if not label:
             raise ValueError("each form field needs a label")
         normalized = normalize_form_label(label)
         label_semantic = _semantic_label(label)
@@ -1017,8 +1081,10 @@ def match_form_fields(
         section = _infer_section(raw, label)
         _, ac_token = _parse_autocomplete(raw)
         input_type = str(raw.get("type") or "").strip().lower()
+        uid = _extract_locator_uid(raw)
         base: dict[str, Any] = {
             "field_id": raw.get("field_id"),
+            **({"uid": uid} if uid is not None else {}),
             "label": label,
             "normalized_label": normalized,
             "required": bool(raw.get("required", False)),

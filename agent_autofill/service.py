@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from .form_memory import (
     _CHROME_FIELD_SEMANTICS,
     build_group_summary,
+    effective_form_field_label,
     masked_recipient_initials,
     normalize_form_label,
     profile_group_id,
@@ -4247,7 +4248,7 @@ class Broker:
             target = _normalize_origin(target_origin, "target_origin")
             normalized_purpose = _normal_text(purpose, "purpose")
             for raw in fields[:bounded]:
-                label = raw.get("label", raw.get("display_name", raw.get("field_id", "")))
+                label = effective_form_field_label(raw)
                 normalized_label = normalize_form_label(label)
                 if not normalized_label:
                     continue
