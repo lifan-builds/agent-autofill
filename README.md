@@ -35,7 +35,7 @@
 <td width="25%"><strong>Zero-plaintext vault + Chrome seed</strong><br>Keychain-encrypted SQLite vault seeded locally from Chrome autofill and opt-in logins.</td>
 <td width="25%"><strong>Password gen + Chrome dual-save</strong><br><code>generate_and_store_password</code> creates strong logins into the vault + Chrome Password Manager without plaintext in agent context.</td>
 <td width="25%"><strong>Zero-FDA 2FA retrieval</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no Full Disk Access), plus read-only Gmail and IMAP.</td>
-<td width="25%"><strong>1-command setup &amp; self-update</strong><br>Pair MCP + 3 skills via <code>uvx ... plugin-setup</code> and stay current with <code>agent-autofill update</code>.</td>
+<td width="25%"><strong>1-command setup &amp; self-update</strong><br>Pair MCP + skill via <code>uvx ... plugin-setup</code> and stay current with <code>agent-autofill update</code>.</td>
 </tr>
 </table>
 
@@ -57,7 +57,7 @@ Passed: Revoke the agent and verify the next read is denied
 ### 1-command install across AI clients
 
 ```bash
-# Antigravity (native plugin + 3 skills + local Keychain-paired MCP server):
+# Antigravity (native plugin + skill + local Keychain-paired MCP server):
 uvx --from agent-autofill agent-autofill plugin-setup --antigravity
 
 # Unified 'Agent Hands + Vault' bundle (faster-mac-use background Chrome/AX + Agent Autofill):
@@ -148,7 +148,7 @@ No profile value is sent merely to rank candidates, and matching never approves 
 
 ## Three safe agent workflows
 
-Start with the [three-part Agent Autofill skill](.agents/skills/agent-autofill/SKILL.md) (plus [form memory](.agents/skills/agent-autofill-form-memory/SKILL.md), [Chrome intake](.agents/skills/agent-autofill-chrome-intake/SKILL.md), and the [Chrome seed onboarding guide](docs/chrome-seed-onboarding.md)).
+Start with the [Agent Autofill skill](.agents/skills/agent-autofill/SKILL.md) (with on-demand references for [form memory](.agents/skills/agent-autofill/references/form-memory.md), [Chrome intake](.agents/skills/agent-autofill/references/chrome-intake.md), and the [Chrome seed onboarding guide](docs/chrome-seed-onboarding.md)).
 
 | Workflow | What the agent does | User control and boundary |
 | --- | --- | --- |

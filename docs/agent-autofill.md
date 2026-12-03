@@ -52,11 +52,11 @@ narrower policy.
 ## Agent-led Chrome intake
 
 For the complete user path, see [Chrome seed onboarding](chrome-seed-onboarding.md).
-The agent also uses the focused [classification guide](../.agents/skills/agent-autofill-chrome-intake/references/classification-guide.md)
+The agent also uses the focused [classification guide](../.agents/skills/agent-autofill/references/classification-guide.md)
 when Chrome columns, address groups, or currentness are unclear.
 
-For reviewed cold-start autofill data, ask your local agent to use
-[`agent-autofill-chrome-intake`](../.agents/skills/agent-autofill-chrome-intake/SKILL.md):
+For reviewed cold-start autofill data, ask your local agent to use the
+[Chrome intake reference](../.agents/skills/agent-autofill/references/chrome-intake.md) in `agent-autofill`:
 
 > Help me bootstrap Agent Autofill from my selected Chrome profile. Organize
 > the saved autofill names, contact details, and addresses, ask me about

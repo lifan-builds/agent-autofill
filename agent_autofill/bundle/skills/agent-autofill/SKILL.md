@@ -7,10 +7,11 @@ description: "Use the installed local Agent Autofill broker as the agent's sourc
 
 Agent Autofill is a local-first information and policy broker. It returns scoped records/fields and never drives a browser, clicks external submit controls, sends outbound messages, or executes purchases.
 
-Focused companion skills & references:
-- [Form memory](../agent-autofill-form-memory/SKILL.md): form preflight (`match_form_fields`), missing-field capture, proposal table contract, and submission confirmation gate.
-- [Chrome intake](../agent-autofill-chrome-intake/SKILL.md): review-first local import of Chrome addresses, passwords, and payment cards.
-- [Conversation onboarding](references/conversation-onboarding.md) & `references/local-trial.md` (when present): isolated encrypted trial review of ordinary profile group meanings (never silently copy trial data to or fall back to the live vault).
+Focused references (load on demand):
+- [Form memory](references/form-memory.md): form preflight (`match_form_fields`), missing-field capture, learned mappings, and submission gate specifics.
+- [Record contracts](references/record-contracts.md): behavioral deltas for `write_records`, `update_record_scope`, `request_credential`, and `generate_and_store_password`.
+- [Chrome intake](references/chrome-intake.md): review-first local import of Chrome addresses ([scripts/local_intake.py](scripts/local_intake.py)), passwords ([references/password-intake.md](references/password-intake.md)), and payment cards.
+- [Conversation onboarding](references/conversation-onboarding.md): isolated encrypted trial review of ordinary profile group meanings (never silently copy trial data to or fall back to the live vault).
 
 ## Core invariants
 
@@ -23,7 +24,7 @@ Focused companion skills & references:
 
 ## 1. Use saved data
 
-- **Ordinary profile & Chrome groups:** Choose a single `group_id` from `list_profile_groups` (disambiguating via `summary`, `group_label`, `is_primary`, `matches_self_profile`, `recipient_initials`, `state`, `country`) and call `request_profile_fields(field_ids=..., target_origin=..., purpose=..., group_id=...)`. For multi-field forms, run `match_form_fields` first per [Form memory](../agent-autofill-form-memory/SKILL.md).
+- **Ordinary profile & Chrome groups:** Choose a single `group_id` from `list_profile_groups` (disambiguating via `summary`, `group_label`, `is_primary`, `matches_self_profile`, `recipient_initials`, `state`, `country`) and call `request_profile_fields(field_ids=..., target_origin=..., purpose=..., group_id=...)`. For multi-field forms, run `match_form_fields` first per [Form memory](references/form-memory.md).
 - **Website credentials (`match_credentials` -> `request_credential`):** `match_credentials` ranks `exact-host` first, then `registrable-domain` SSO hosts (`auth.*`, `login.*`, `id.*`, `sso.*`). Always pass explicit `delivery`:
   - `delivery="extension"` (omit `field_ids`) when requested or scoped to `credential.use` so the paired browser extension fills without exposing the password to agent context.
   - `delivery="direct"` with `target_origin`, `purpose`, and `field_ids` (`["username", "password"]`) otherwise; ask only if multiple accounts remain ambiguous or missing.
@@ -32,7 +33,7 @@ Focused companion skills & references:
   - **Email OTP:** Call `request_auth_code_for_recipient` (or `request_auth_code`) with exact `target_origin`, `purpose`, mailbox, and freshness window.
   - **Mac text message (SMS/RCS/iMessage) OTP:** Call `request_messages_auth_code` with exact `target_origin`, `purpose`, and `max_age_seconds` (defaults to `origin_policy="target-origin"` matching Apple WebOTP `@domain #code`, domain, or service brand; returns only the transient code without exposing full text bodies). Uses `faster-mac-use` read-only Accessibility snapshots of `Messages.app` by default (no Full Disk Access required, no focus theft). Use `origin_policy="messages-read"`, `sender`, or `conversation_scope` only when explicitly needed (for generic short-code texts that omit the service name) — never silently widen `otp_service_mismatch` without verifying the expected sender/flow. If Messages is unavailable (`messages_app_not_running` / `messages_accessibility_denied`), guide the user to keep `Messages.app` open and run `agent-autofill messages-test`.
 - **Mailbox search (`search_email`):** `IMAPEmailAdapter` runs `UID SEARCH TEXT "<query>"` (literal substring match, not Gmail boolean syntax on standard IMAP); use short single-term queries (e.g. `"failed"`, `"error"`, `"github.com"`) rather than `OR`/parenthesized expressions.
-- **Missing required field:** Follow the single-prompt check-in (**use once** | **save to Agent Autofill** | **skip**) in [Form memory](../agent-autofill-form-memory/SKILL.md).
+- **Missing required field:** Follow the single-prompt check-in (**use once** | **save to Agent Autofill** | **skip**) in [Form memory](references/form-memory.md).
 
 ## 2. Propose & write saved entries
 
@@ -51,6 +52,6 @@ For all other new or updated records, only propose stable values supplied or exp
 
 Cold-start local import from a user-selected Chrome profile (requires local CLI/Python execution; never auto-pick the first profile or force-close a locked Chrome DB):
 
-- **Structured names/contacts/addresses:** Follow [Chrome intake](../agent-autofill-chrome-intake/SKILL.md) (`organize_structured_candidates(read_structured_addresses(profile_dir))` -> resolve ambiguities -> approve exact rows -> save).
-- **Passwords (separate explicit yes/no consent):** Seals Chrome Password Manager entries directly into the encrypted local vault without exposing plaintext to agent context (`../agent-autofill-chrome-intake/references/password-intake.md`).
+- **Structured names/contacts/addresses:** Follow [Chrome intake](references/chrome-intake.md) (`scripts/local_intake.py`: `organize_structured_candidates(read_structured_addresses(profile_dir))` -> resolve ambiguities -> approve exact rows -> save).
+- **Passwords (separate explicit yes/no consent):** Seals Chrome Password Manager entries directly into the encrypted local vault without exposing plaintext to agent context ([references/password-intake.md](references/password-intake.md)).
 - **Local payment cards (separate explicit consent):** Run `agent-autofill chrome payment-cards --preview`, then `--confirm-import` (`--record-id`, `--default`, `--hint`, `--institution`, `--display-name`, `--default-card`) after approval; cloud-masked Google Pay rows (`masked_credit_cards`) require `payment-card-add`.

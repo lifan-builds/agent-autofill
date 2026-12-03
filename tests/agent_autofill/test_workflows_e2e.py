@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import hashlib
-import re
+import runpy
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -394,19 +394,15 @@ def test_missing_field_promotion_rejects_transient_values() -> None:
 
 
 def _recipe_namespace() -> dict[str, object]:
-    reference = (
+    script = (
         Path(__file__).parents[2]
         / ".agents"
         / "skills"
-        / "agent-autofill-chrome-intake"
-        / "references"
-        / "local-intake.md"
+        / "agent-autofill"
+        / "scripts"
+        / "local_intake.py"
     )
-    blocks = re.findall(r"```python\n(.*?)```", reference.read_text(), re.DOTALL)
-    assert len(blocks) == 1
-    namespace: dict[str, object] = {}
-    exec(compile(blocks[0], str(reference), "exec"), namespace)  # noqa: S102 - exercise the repository's documented recipe
-    return namespace
+    return runpy.run_path(str(script))
 
 
 def test_import_from_chrome_is_review_first_and_supports_partial_approval(

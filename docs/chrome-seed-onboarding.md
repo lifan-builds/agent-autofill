@@ -82,7 +82,7 @@ Autofill database on this device only. A general autofill approval does not
 count. If the user says no or is unclear, skip the password path.
 
 After a clear yes, the agent runs the `chrome password-manager --preview`
-command described in the [password intake reference](../.agents/skills/agent-autofill-chrome-intake/references/password-intake.md),
+command described in the [password intake reference](../.agents/skills/agent-autofill/references/password-intake.md),
 shows the value-free reconciliation preview, and asks for approval of that
 exact local sync. Password plaintext stays in the importer process and is
 sealed immediately by the broker. It never enters the agent prompt, a proposal,
@@ -91,7 +91,7 @@ an unavailable Safe Storage key fail closed without writes.
 
 ## How ambiguity is handled
 
-The agent uses the [classification guide](../.agents/skills/agent-autofill-chrome-intake/references/classification-guide.md):
+The agent uses the [classification guide](../.agents/skills/agent-autofill/references/classification-guide.md):
 
 - clear fields can become eligible proposals, but still appear in final review;
 - unsplit `name`, conflicting `street`/`street_line1`, unknown columns, and

@@ -13,11 +13,7 @@ from pathlib import Path
 BUNDLE_ROOT = Path(__file__).resolve().parent / "bundle"
 SKILLS_SOURCE_DIR = BUNDLE_ROOT / "skills"
 ANTIGRAVITY_SOURCE = BUNDLE_ROOT / "antigravity"
-SKILL_NAMES = (
-    "agent-autofill",
-    "agent-autofill-chrome-intake",
-    "agent-autofill-form-memory",
-)
+SKILL_NAMES = ("agent-autofill",)
 
 
 def _copy_file(src: Path, dst: Path, dry_run: bool) -> str:
@@ -135,32 +131,32 @@ def configure_plugin_setup_parser(parser: argparse.ArgumentParser) -> argparse.A
     parser.add_argument(
         "--antigravity",
         action="store_true",
-        help="Install the native Antigravity plugin (MCP + 3 skills + routing rule)",
+        help="Install the native Antigravity plugin (MCP + bundled skill + routing rule)",
     )
     parser.add_argument(
         "--claude",
         action="store_true",
-        help="Install all 3 Agent Autofill skills into ~/.claude/skills/",
+        help="Install the Agent Autofill skill into ~/.claude/skills/",
     )
     parser.add_argument(
         "--codex",
         action="store_true",
-        help="Install all 3 Agent Autofill skills into ~/.codex/skills/",
+        help="Install the Agent Autofill skill into ~/.codex/skills/",
     )
     parser.add_argument(
         "--cursor",
         action="store_true",
-        help="Install all 3 Agent Autofill skills into ~/.cursor/skills/",
+        help="Install the Agent Autofill skill into ~/.cursor/skills/",
     )
     parser.add_argument(
         "--dsh",
         action="store_true",
-        help="Install shared skills and register MCP in ~/.dsh/profiles/desktop/cordis.patch.yml",
+        help="Install shared skill and register MCP in ~/.dsh/profiles/desktop/cordis.patch.yml",
     )
     parser.add_argument(
         "--skill-only",
         action="store_true",
-        help="Install only the 3 shared skills into ~/.agents/skills/",
+        help="Install only the shared Agent Autofill skill into ~/.agents/skills/",
     )
     parser.add_argument(
         "--all",

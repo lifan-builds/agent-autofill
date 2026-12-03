@@ -59,38 +59,25 @@ this conversation over sending the user to a classification page.
    before asking. Distinguish a recorded user answer from a successfully saved
    meaning; never claim persistence based only on conversation acknowledgment.
 
-## Reuse a trial in daily tasks
+## Reuse an explicitly selected trial in daily tasks
 
-If this installation includes `references/local-trial.md`, read it before
-retrieving ordinary profile data. It identifies the user's selected trial and
-runtime without putting personal facts into the skill. Otherwise use the trial
-explicitly selected in the conversation; never pick an arbitrary trial file.
+Use only an encrypted trial explicitly selected in the conversation; never pick
+an arbitrary trial file or fall back to unreviewed records or the live vault.
 
-Use `agent-autofill review-agent --resume /absolute/trial.sqlite3 --query` with
-JSON on stdin: `target_origin`, `purpose`, `requested_fields`, `subject`, `role`
-and optionally `read_values: true`. Default output is context metadata only.
-Values are returned only when the context is ready and the bundle remains
-fresh. No automatic fallback to unreviewed records or the live vault occurs.
-The host must use the real target and purpose, not the example origins from tests.
+Query via `agent-autofill review-agent --resume /absolute/trial.sqlite3 --query`
+with JSON on stdin (`target_origin`, `purpose`, `requested_fields`, `subject`,
+`role`, optional `read_values: true`). Default output is metadata only; values
+return only when context is ready and the bundle is fresh. Use the real target
+origin and purpose (never test origins).
 
-For role discovery omit `role` and inspect authorized candidate metadata.
-Use only meanings supported by confirmed records. Read name, address, and
-contact components separately when their usage differs: a shopping name must
-not be replaced by the name bundled with a delivery address. Address components
-must come from one address bundle. A virtual-shopping address is not a delivery
-address or proof of residency, billing correctness, or tax eligibility. Exact
-website requirements may still require clarification. A family relationship
-does not confirm that person's contact details or current address.
+For role discovery omit `role` and inspect authorized candidate metadata. Use
+only meanings supported by confirmed records: read name, contact, and address
+components separately when roles differ, keep each address within one bundle,
+never use a virtual-shopping address for physical shipping, and treat a family
+relationship as distinct from confirmed contact details or current address.
 
-Role names beyond the page's fixed choices are supported by contextual memory,
-but not by the page's meaning editor or `--propose`. Do not use those controls
-to overwrite richer relationships or usage rules. Read them via `--query` and
-make changes only through the scoped `write_context` workflow after confirmation;
+Richer roles beyond the review page's fixed choices are read via `--query` and
+updated only via confirmed `write_context` (never overwritten via `--propose`);
 if that write path is unavailable, report that the correction is not yet saved.
-
-The page remains an optional inspection/correction surface. The host agent
-owns the conversation and interpretation, and the broker checks scope and
-revisions. Trial changes persist encrypted, but do not update the live vault.
-Do not claim the live agent is now configured or that a deterministic replay
-demonstrates real user conversion. Track questions, corrections, abstentions,
-saved meanings, task readiness, and repeated questions separately.
+Trial changes stay isolated in the encrypted trial and do not update the live
+vault.

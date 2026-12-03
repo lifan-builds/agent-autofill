@@ -2,6 +2,7 @@
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import hashlib
 import re
+import runpy
 import sqlite3
 from pathlib import Path
 
@@ -10,23 +11,18 @@ import pytest
 from agent_autofill.service import Broker
 from agent_autofill.storage import Store
 
-_REFERENCE = (
+_SCRIPT = (
     Path(__file__).parents[2]
     / ".agents"
     / "skills"
-    / "agent-autofill-chrome-intake"
-    / "references"
-    / "local-intake.md"
+    / "agent-autofill"
+    / "scripts"
+    / "local_intake.py"
 )
 
 
 def _recipe_namespace():
-    text = _REFERENCE.read_text(encoding="utf-8")
-    blocks = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
-    assert len(blocks) == 1
-    namespace = {}
-    exec(compile(blocks[0], str(_REFERENCE), "exec"), namespace)  # noqa: S102 - exercise the repository's documented recipe
-    return namespace
+    return runpy.run_path(str(_SCRIPT))
 
 
 def _web_data(

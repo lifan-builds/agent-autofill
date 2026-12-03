@@ -93,7 +93,7 @@ For a selected Chrome profile, keep the intake review-first:
 > anything. Separately ask whether I want saved passwords imported to the local
 > encrypted vault only.
 
-The [Chrome intake skill](../.agents/skills/agent-autofill-chrome-intake/SKILL.md)
+The [Chrome intake workflow](../.agents/skills/agent-autofill/references/chrome-intake.md)
 keeps password import separate and opt-in. It never handles payments, OTPs, or
 arbitrary autocomplete history.
 
