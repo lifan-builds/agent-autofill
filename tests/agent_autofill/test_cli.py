@@ -1489,3 +1489,12 @@ def test_cli_password_generate_stores_encrypted_credential_without_printing_plai
     assert len(stored_pw) == 22
     assert stored_pw != consumed["password"]
     assert stored_pw not in json.dumps(rotated)
+
+
+def test_top_level_help_lists_credentials_subcommand(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "credentials" in help_text
+    assert "list saved credential metadata without secrets" in help_text

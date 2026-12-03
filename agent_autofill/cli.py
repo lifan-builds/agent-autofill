@@ -1265,7 +1265,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     agent.add_argument("agent_id")
     sub.add_parser("agents", help="list agent identities without tokens")
-    creds = sub.add_parser("credentials")
+    creds = sub.add_parser("credentials", help="list saved credential metadata without secrets")
     creds.add_argument("action", choices=["list"])
     creds.add_argument("--query")
     creds.add_argument("--target-origin")
