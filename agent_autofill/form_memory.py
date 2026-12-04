@@ -9,590 +9,50 @@ form metadata into safe matching guidance; it never reads or returns values.
 from __future__ import annotations
 
 import hashlib
-import re
-import unicodedata
 from typing import Any
 from urllib.parse import urlparse
 
-_REQUIRED_MARKERS = re.compile(r"(?:\s*[✱*†‡]+)+\s*$")
-_PARENTHETICAL_RE = re.compile(r"\([^)]*\)")
-_SPACE = re.compile(r"\s+")
-_PUNCTUATION = re.compile(r"[^a-z0-9]+")
-_LOCATOR_UID_RE = re.compile(r"^@(?:u|a|e|ocr)\d{1,8}$", re.IGNORECASE)
-_BARE_LOCATOR_UID_RE = re.compile(r"^(?:u|a|e|ocr)\d{1,8}$", re.IGNORECASE)
-_MAX_CANDIDATE_ROWS = 25
+from .form_classify import (
+    FormFieldClassification,
+    _extract_locator_uid,
+    _field_semantics,
+    _is_address_line2_field,
+    _is_split_phone_field,
+    _locator_hints,
+    build_group_summary,
+    classify_form_field,
+    effective_form_field_label,
+    is_ephemeral_locator_uid,
+    masked_recipient_initials,
+    normalize_form_label,
+    normalize_locator_uid,
+    safe_country_code,
+    safe_state_code,
+)
+from .form_dictionaries import (
+    _ADDRESS_COMPONENT_SEMANTICS,
+    _ADDRESS_GROUP_LABELS,
+    _CHROME_FIELD_SEMANTICS,
+    _COMPOSITE_SEMANTICS,
+    _MAX_CANDIDATE_ROWS,
+)
 
-_ALIASES: dict[str, tuple[str, ...]] = {
-    "email": (
-        "email",
-        "email address",
-        "work email",
-        "business email",
-        "company email",
-    ),
-    "first_name": ("first name", "given name", "forename"),
-    "last_name": ("last name", "family name", "surname"),
-    "full_name": ("full name", "name", "your name"),
-    "phone": (
-        "phone",
-        "phone number",
-        "mobile",
-        "mobile number",
-        "telephone",
-        "backup phone",
-        "phone ext",
-    ),
-    "company": ("company", "company name", "organization", "organisation"),
-    "street": (
-        "street",
-        "street address",
-        "address line 1",
-        "address 1",
-        "street address line 1",
-        "address",
-    ),
-    "city": ("city", "town", "locality", "city town"),
-    "state": (
-        "state",
-        "province",
-        "region",
-        "state province",
-        "state or province",
-        "state province region",
-    ),
-    "postcode": (
-        "postal code",
-        "zip",
-        "zip code",
-        "postcode",
-        "zip postal code",
-        "zip or postal code",
-    ),
-    "country": (
-        "country",
-        "country or region",
-        "country territory",
-        "country region",
-    ),
-}
-
-_AUTOCOMPLETE_TO_SEMANTIC: dict[str, str] = {
-    "email": "email",
-    "given-name": "first_name",
-    "family-name": "last_name",
-    "name": "full_name",
-    "tel": "phone",
-    "tel-national": "phone",
-    "organization": "company",
-    "street-address": "street",
-    "address-line1": "street",
-    "address-level2": "city",
-    "address-level1": "state",
-    "postal-code": "postcode",
-    "country": "country",
-    "country-name": "country",
-}
-_SPLIT_PHONE_AUTOCOMPLETE = {
-    "tel-country-code",
-    "tel-area-code",
-    "tel-local",
-    "tel-local-prefix",
-    "tel-local-suffix",
-    "tel-extension",
-}
-_SPLIT_PHONE_TERMS = {
-    "area code",
-    "phone prefix",
-    "phone line number",
-    "country dialing code",
-    "dialing code",
-    "country code",
-    "phone part 1",
-    "phone part 2",
-    "phone part 3",
-    "phone part 4",
-}
-_ADDRESS_LINE2_TERMS = {
-    "address line 2",
-    "address 2",
-    "apt",
-    "apartment",
-    "suite",
-    "unit",
-    "building",
-    "floor",
-}
-_FINANCIAL_AUTOCOMPLETE = {
-    "cc-name",
-    "cc-given-name",
-    "cc-additional-name",
-    "cc-family-name",
-    "cc-number",
-    "cc-exp",
-    "cc-exp-month",
-    "cc-exp-year",
-    "cc-csc",
-    "cc-type",
-    "transaction-currency",
-    "transaction-amount",
-}
-_FINANCIAL_TERMS = {
-    "card number",
-    "credit card",
-    "debit card",
-    "card digits",
-    "cardholder",
-    "card holder",
-    "name on card",
-    "cvv",
-    "cvc",
-    "cid",
-    "card security code",
-    "expiration date",
-    "expiration month",
-    "expiration year",
-    "exp month",
-    "exp year",
-    "expiry",
-    "mm yy",
-    "routing number",
-    "bank routing",
-    "iban",
-    "bank account",
-    "swift code",
-    "sort code",
-}
-_CREDENTIAL_AUTOCOMPLETE = {"username", "current-password", "new-password"}
-_SECTION_PREFIXES: dict[str, str] = {
-    "shipping": "shipping",
-    "delivery": "shipping",
-    "billing": "billing",
-}
-_STRIPPABLE_LABEL_QUALIFIERS = ("optional", "required", "line 1")
-
-_CHROME_FIELD_SEMANTICS = {
-    "name": "full_name",
-    "full_name": "full_name",
-    "first_name": "first_name",
-    "givenName": "first_name",
-    "last_name": "last_name",
-    "familyName": "last_name",
-    "email": "email",
-    "phone": "phone",
-    "street": "street",
-    "street_line1": "street",
-    "street_address": "street",
-    "streetAddress": "street",
-    "city": "city",
-    "addressLevel2": "city",
-    "state": "state",
-    "addressLevel1": "state",
-    "postcode": "postcode",
-    "postal_code": "postcode",
-    "postalCode": "postcode",
-    "country": "country",
-    "countryCode": "country",
-}
-_ADDRESS_COMPONENT_SEMANTICS = {"street", "city", "state", "postcode", "country"}
-_ADDRESS_GROUP_LABELS = {"delivery address", "shipping address", "billing address"}
-
-_COUNTRY_NAME_TO_ISO2 = {
-    "united states": "US",
-    "united states of america": "US",
-    "usa": "US",
-    "u s": "US",
-    "u s a": "US",
-    "canada": "CA",
-    "can": "CA",
-    "united kingdom": "GB",
-    "great britain": "GB",
-    "england": "GB",
-    "uk": "GB",
-    "gbr": "GB",
-    "australia": "AU",
-    "aus": "AU",
-    "china": "CN",
-    "chn": "CN",
-    "japan": "JP",
-    "jpn": "JP",
-    "germany": "DE",
-    "deu": "DE",
-    "france": "FR",
-    "fra": "FR",
-    "mexico": "MX",
-    "mex": "MX",
-    "india": "IN",
-    "ind": "IN",
-    "singapore": "SG",
-    "sgp": "SG",
-    "south korea": "KR",
-    "korea": "KR",
-    "kor": "KR",
-    "taiwan": "TW",
-    "twn": "TW",
-    "hong kong": "HK",
-    "hkg": "HK",
-    "italy": "IT",
-    "ita": "IT",
-    "spain": "ES",
-    "esp": "ES",
-    "netherlands": "NL",
-    "nld": "NL",
-    "switzerland": "CH",
-    "che": "CH",
-    "brazil": "BR",
-    "bra": "BR",
-    "new zealand": "NZ",
-    "nzl": "NZ",
-    "ireland": "IE",
-    "irl": "IE",
-}
-
-_STATE_NAME_TO_CODE = {
-    "alabama": "AL",
-    "alaska": "AK",
-    "arizona": "AZ",
-    "arkansas": "AR",
-    "california": "CA",
-    "colorado": "CO",
-    "connecticut": "CT",
-    "delaware": "DE",
-    "district of columbia": "DC",
-    "florida": "FL",
-    "georgia": "GA",
-    "hawaii": "HI",
-    "idaho": "ID",
-    "illinois": "IL",
-    "indiana": "IN",
-    "iowa": "IA",
-    "kansas": "KS",
-    "kentucky": "KY",
-    "louisiana": "LA",
-    "maine": "ME",
-    "maryland": "MD",
-    "massachusetts": "MA",
-    "michigan": "MI",
-    "minnesota": "MN",
-    "mississippi": "MS",
-    "missouri": "MO",
-    "montana": "MT",
-    "nebraska": "NE",
-    "nevada": "NV",
-    "new hampshire": "NH",
-    "new jersey": "NJ",
-    "new mexico": "NM",
-    "new york": "NY",
-    "north carolina": "NC",
-    "north dakota": "ND",
-    "ohio": "OH",
-    "oklahoma": "OK",
-    "oregon": "OR",
-    "pennsylvania": "PA",
-    "puerto rico": "PR",
-    "rhode island": "RI",
-    "south carolina": "SC",
-    "south dakota": "SD",
-    "tennessee": "TN",
-    "texas": "TX",
-    "utah": "UT",
-    "vermont": "VT",
-    "virginia": "VA",
-    "washington": "WA",
-    "west virginia": "WV",
-    "wisconsin": "WI",
-    "wyoming": "WY",
-    "alberta": "AB",
-    "british columbia": "BC",
-    "manitoba": "MB",
-    "new brunswick": "NB",
-    "newfoundland and labrador": "NL",
-    "nova scotia": "NS",
-    "ontario": "ON",
-    "prince edward island": "PE",
-    "quebec": "QC",
-    "saskatchewan": "SK",
-    "new south wales": "NSW",
-    "victoria": "VIC",
-    "queensland": "QLD",
-}
-_THREE_LETTER_STATE_CODES = {"NSW", "VIC", "QLD", "ACT", "TAS"}
-_COMPOSITE_SEMANTICS = {
-    "phone number or email": {"phone", "email"},
-    "email or phone": {"phone", "email"},
-    "legal name": {"full_name", "first_name", "last_name"},
-    "current location": {"street", "city", "state", "postcode", "country"},
-    "delivery address": {"street", "city", "state", "postcode", "country"},
-    "shipping address": {"street", "city", "state", "postcode", "country"},
-    "billing address": {"street", "city", "state", "postcode", "country"},
-}
-
-_TRANSIENT_TERMS = {
-    "captcha",
-    "challenge",
-    "one time password",
-    "one time code",
-    "otp",
-    "security code",
-    "verification code",
-    "confirmation code",
-    "authenticator code",
-    "2fa code",
-    "mfa code",
-    "sms code",
-}
-_CREDENTIAL_TERMS = {
-    "password",
-    "passphrase",
-    "username",
-    "user name",
-    "login",
-}
-_TASK_SPECIFIC_TERMS = {
-    "account number",
-    "declared value",
-    "destination",
-    "shipment",
-    "ship date",
-    "package",
-    "quantity",
-    "comments",
-    "message",
-    "job description",
-    "cover letter",
-    "account",
-    "origin",
-    "usage",
-    "job level",
-    "job function",
-    "mailing from",
-    "mailing to",
-    "mailing date",
-    "mailing time",
-    "date you plan to mail",
-    "time you plan to mail",
-    "shipping date",
-    "shipping time",
-    "mailpiece",
-    "ground transportation",
-    "what are you sending",
-    "what zip code are you mailing",
-    "package type",
-    "promo code",
-    "coupon code",
-    "discount code",
-    "coupon",
-    "gift message",
-    "gift recipient",
-    "delivery instructions",
-    "same as shipping",
-    "same as billing",
-    "access notes",
-    "order reference",
-    "order number",
-}
-_CONSENT_TERMS = {
-    "consent",
-    "marketing",
-    "opt in",
-    "terms of service",
-    "agree and continue",
-    "privacy policy",
-}
-
-
-def normalize_form_label(label: Any) -> str:
-    """Normalize visible labels, including required-marker glyphs."""
-
-    if not isinstance(label, str):
-        return ""
-    text = unicodedata.normalize("NFKC", label).casefold().strip()
-    text = _REQUIRED_MARKERS.sub("", text)
-    text = text.replace("/", " ").replace("&", " and ")
-    text = _PUNCTUATION.sub(" ", text)
-    return _SPACE.sub(" ", text).strip()
-
-
-_NORMALIZED_ALIAS_TO_SEMANTIC: dict[str, str] = {
-    normalize_form_label(alias): semantic
-    for semantic, aliases in _ALIASES.items()
-    for alias in aliases
-}
-
-
-def _parse_autocomplete(raw: dict[str, Any]) -> tuple[str | None, str | None]:
-    """Return (section, field_token) parsed from an HTML autocomplete attribute."""
-
-    ac = raw.get("autocomplete")
-    if not isinstance(ac, str) or not ac.strip():
-        return (None, None)
-    tokens = [tok.strip().lower() for tok in ac.split() if tok.strip()]
-    if not tokens:
-        return (None, None)
-    section: str | None = None
-    filtered: list[str] = []
-    for tok in tokens:
-        if tok in {"shipping", "billing"}:
-            section = tok
-        elif tok.startswith("section-") or tok in {
-            "home",
-            "work",
-            "mobile",
-            "fax",
-            "pager",
-            "webauthn",
-        }:
-            continue
-        else:
-            filtered.append(tok)
-    field_token = filtered[-1] if filtered else None
-    return (section, field_token)
-
-
-def _contains_term(label: str, terms: set[str]) -> bool:
-    normalized = normalize_form_label(label)
-    if not normalized:
-        return False
-    padded = f" {normalized} "
-    return any(f" {term} " in padded for term in terms)
-
-
-def _strip_label_hints(label: str) -> str:
-    without_parens = _PARENTHETICAL_RE.sub(" ", label)
-    cleaned = normalize_form_label(without_parens)
-    for qualifier in _STRIPPABLE_LABEL_QUALIFIERS:
-        if cleaned.endswith(f" {qualifier}"):
-            cleaned = cleaned[: -(len(qualifier) + 1)].strip()
-    return cleaned
-
-
-def _semantic_label(label: str) -> str | None:
-    if _contains_term(label, _ADDRESS_LINE2_TERMS):
-        return None
-    candidates = [normalize_form_label(label)]
-    stripped = _strip_label_hints(label)
-    if stripped and stripped not in candidates:
-        candidates.append(stripped)
-    for cand in list(candidates):
-        parts = cand.split(" ", 1)
-        if len(parts) == 2 and parts[0] in _SECTION_PREFIXES:
-            rest = parts[1].strip()
-            if rest and cand not in _ADDRESS_GROUP_LABELS and rest not in candidates:
-                candidates.append(rest)
-    for cand in candidates:
-        semantic = _NORMALIZED_ALIAS_TO_SEMANTIC.get(cand)
-        if semantic:
-            return semantic
-    return None
-
-
-def _infer_section(raw: dict[str, Any], label: str) -> str | None:
-    explicit = raw.get("section")
-    if isinstance(explicit, str) and explicit.strip().lower() in {"shipping", "billing"}:
-        return explicit.strip().lower()
-    ac_section, _ = _parse_autocomplete(raw)
-    if ac_section:
-        return ac_section
-    normalized = normalize_form_label(label)
-    first_word = normalized.split(" ", 1)[0] if normalized else ""
-    if first_word in _SECTION_PREFIXES and normalized not in _ADDRESS_GROUP_LABELS:
-        return _SECTION_PREFIXES[first_word]
-    name_norm = normalize_form_label(raw.get("name", ""))
-    name_first = name_norm.split(" ", 1)[0] if name_norm else ""
-    if name_first in _SECTION_PREFIXES:
-        return _SECTION_PREFIXES[name_first]
-    legend = raw.get("group_legend")
-    if isinstance(legend, str) and legend.strip():
-        legend_norm = normalize_form_label(legend)
-        has_ship = "shipping" in legend_norm or "delivery" in legend_norm
-        has_bill = "billing" in legend_norm
-        if has_ship and not has_bill:
-            return "shipping"
-        if has_bill and not has_ship:
-            return "billing"
-    return None
-
-
-def _is_address_line2_field(raw: dict[str, Any], label: str) -> bool:
-    _, ac_token = _parse_autocomplete(raw)
-    if ac_token == "address-line2":
-        return True
-    return _contains_term(label, _ADDRESS_LINE2_TERMS)
-
-
-def _is_financial_field(raw: dict[str, Any], label: str) -> bool:
-    _, ac_token = _parse_autocomplete(raw)
-    if ac_token in _FINANCIAL_AUTOCOMPLETE:
-        return True
-    if _contains_term(label, _FINANCIAL_TERMS):
-        return True
-    legend = raw.get("group_legend")
-    return isinstance(legend, str) and _contains_term(legend, _FINANCIAL_TERMS)
-
-
-def _is_split_phone_field(raw: dict[str, Any], label: str, semantic: str | None) -> bool:
-    _, ac_token = _parse_autocomplete(raw)
-    if ac_token in _SPLIT_PHONE_AUTOCOMPLETE:
-        return True
-    if _contains_term(label, _SPLIT_PHONE_TERMS):
-        return True
-    maxlength = raw.get("maxlength")
-    if isinstance(maxlength, int) and 1 <= maxlength <= 4:
-        legend = str(raw.get("group_legend") or "")
-        if (
-            semantic == "phone"
-            or _contains_term(label, {"phone", "telephone", "mobile"})
-            or _contains_term(legend, {"phone", "telephone", "mobile"})
-        ):
-            return True
-    return False
-
-
-def _resolve_semantic(raw: dict[str, Any], label: str) -> str | None:
-    if _is_address_line2_field(raw, label):
-        return None
-    semantic = _semantic_label(label)
-    if semantic:
-        return semantic
-    if _is_split_phone_field(raw, label, None):
-        return "phone"
-    _, ac_token = _parse_autocomplete(raw)
-    if ac_token in _AUTOCOMPLETE_TO_SEMANTIC:
-        return _AUTOCOMPLETE_TO_SEMANTIC[ac_token]
-    if _LOCATOR_UID_RE.fullmatch(label.strip()) or label.strip().lower() in {
-        "input",
-        "textbox",
-        "select",
-    }:
-        for key in ("aria_label", "placeholder", "name"):
-            candidate = raw.get(key)
-            if isinstance(candidate, str) and candidate.strip():
-                fallback_sem = _semantic_label(candidate)
-                if fallback_sem:
-                    return fallback_sem
-        input_type = str(raw.get("type") or "").strip().lower()
-        if input_type == "email":
-            return "email"
-        if input_type == "tel":
-            return "phone"
-    return None
-
-
-def _field_semantics(field: dict[str, Any]) -> set[str]:
-    """Return semantic types from profile metadata, including Chrome provenance."""
-
-    semantics: set[str] = set()
-    provenance = field.get("provenance")
-    if isinstance(provenance, dict):
-        field_type = provenance.get("field_type")
-        if isinstance(field_type, str):
-            semantic = _CHROME_FIELD_SEMANTICS.get(field_type)
-            if semantic:
-                semantics.add(semantic)
-    for key in ("field_id", "display_name"):
-        semantic = _semantic_label(field.get(key, ""))
-        if semantic:
-            semantics.add(semantic)
-    return semantics
+__all__ = [
+    "FormFieldClassification",
+    "_CHROME_FIELD_SEMANTICS",
+    "_field_semantics",
+    "build_group_summary",
+    "classify_form_field",
+    "effective_form_field_label",
+    "is_ephemeral_locator_uid",
+    "masked_recipient_initials",
+    "match_form_fields",
+    "normalize_form_label",
+    "normalize_locator_uid",
+    "profile_group_id",
+    "safe_country_code",
+    "safe_state_code",
+]
 
 
 def profile_group_id(field: dict[str, Any]) -> str:
@@ -611,174 +71,6 @@ def profile_group_id(field: dict[str, Any]) -> str:
     return "profile_group_" + "_".join(
         digest[index : index + 4] for index in range(0, 24, 4)
     )
-
-
-def normalize_locator_uid(raw: Any, *, allow_bare: bool = True) -> str | None:
-    """Validate and normalize a bounded CUA @uid token without echoing arbitrary text."""
-
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if _LOCATOR_UID_RE.fullmatch(cleaned):
-        prefix, digits = cleaned.split(next(ch for ch in cleaned if ch.isdigit()), 1)
-        first_digit = cleaned[len(prefix)]
-        return f"{prefix.lower()}{first_digit}{digits}"
-    if allow_bare and _BARE_LOCATOR_UID_RE.fullmatch(cleaned):
-        return f"@{cleaned.lower()}"
-    return None
-
-
-def _extract_locator_uid(field: dict[str, Any]) -> str | None:
-    explicit = normalize_locator_uid(field.get("uid"), allow_bare=True)
-    if explicit is not None:
-        return explicit
-    return normalize_locator_uid(field.get("field_id"), allow_bare=False)
-
-
-def effective_form_field_label(raw: dict[str, Any]) -> str:
-    """Resolve the visible or accessible label from a structured form descriptor."""
-
-    for key in (
-        "label",
-        "display_name",
-        "aria_label",
-        "placeholder",
-        "name",
-        "autocomplete",
-        "field_id",
-    ):
-        value = raw.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    uid = _extract_locator_uid(raw)
-    return uid or ""
-
-
-def _locator_hints(field: dict[str, Any]) -> dict[str, str]:
-    """Keep only stable, value-free attributes useful for browser targeting."""
-
-    hints: dict[str, str] = {}
-    uid = _extract_locator_uid(field)
-    if uid is not None:
-        hints["uid"] = uid
-    for key in ("name", "autocomplete", "type", "role"):
-        value = field.get(key)
-        if isinstance(value, str) and value.strip() and len(value) <= 256:
-            hints[key] = value.strip()
-    return hints
-
-
-def safe_country_code(raw: Any) -> str | None:
-    """Return a bounded ISO-3166 alpha-2 country code without echoing arbitrary strings."""
-
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if len(cleaned) == 2 and cleaned.isascii() and cleaned.isalpha():
-        return cleaned.upper()
-    normalized = normalize_form_label(cleaned)
-    return _COUNTRY_NAME_TO_ISO2.get(normalized)
-
-
-def safe_state_code(raw: Any) -> str | None:
-    """Return a bounded 2-3 letter state/province code without echoing arbitrary text."""
-
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if len(cleaned) == 2 and cleaned.isascii() and cleaned.isalpha():
-        return cleaned.upper()
-    if len(cleaned) == 3 and cleaned.isascii() and cleaned.isalpha():
-        upper = cleaned.upper()
-        if upper in _THREE_LETTER_STATE_CODES:
-            return upper
-    normalized = normalize_form_label(cleaned)
-    return _STATE_NAME_TO_CODE.get(normalized)
-
-
-def masked_recipient_initials(
-    *,
-    first_name: Any = None,
-    last_name: Any = None,
-    full_name: Any = None,
-) -> str | None:
-    """Return masked single-letter initials (e.g. 'A. L.') without exposing raw names."""
-
-    def _clean_tokens(raw: Any) -> list[str]:
-        if not isinstance(raw, str) or not raw.strip():
-            return []
-        tokens = [
-            token
-            for token in re.split(r"[\s,._-]+", raw.strip())
-            if token and any(ch.isalpha() for ch in token)
-        ]
-        if any(token.casefold() == "synthetic" for token in tokens):
-            return []
-        return tokens
-
-    first_tokens = _clean_tokens(first_name)
-    last_tokens = _clean_tokens(last_name)
-    if not first_tokens and not last_tokens:
-        full_tokens = _clean_tokens(full_name)
-        if len(full_tokens) >= 2:
-            first_tokens = [full_tokens[0]]
-            last_tokens = [full_tokens[-1]]
-        elif len(full_tokens) == 1 and len(full_tokens[0]) >= 2:
-            first_tokens = [full_tokens[0]]
-
-    def _initial(token: str) -> str | None:
-        for ch in token:
-            if ch.isascii() and ch.isalpha():
-                return f"{ch.upper()}."
-        return None
-
-    parts: list[str] = []
-    if first_tokens and (len(first_tokens[0]) >= 2 or last_tokens):
-        init = _initial(first_tokens[0])
-        if init:
-            parts.append(init)
-    if last_tokens and (len(last_tokens[-1]) >= 2 or parts):
-        init = _initial(last_tokens[-1])
-        if init:
-            parts.append(init)
-    return " ".join(parts) if parts else None
-
-
-def build_group_summary(
-    *,
-    group_label: str | None = None,
-    is_primary: bool = False,
-    matches_self_profile: bool = False,
-    confirmed_meaning: dict[str, Any] | None = None,
-    recipient_initials: str | None = None,
-    state: str | None = None,
-    country: str | None = None,
-) -> str | None:
-    """Build a bounded value-free disambiguation string for multi-group selection."""
-
-    parts: list[str] = []
-    if is_primary:
-        parts.append("Primary")
-    elif matches_self_profile:
-        parts.append("Self match")
-    label = (group_label or "").strip()
-    if not label and isinstance(confirmed_meaning, dict):
-        title = str(confirmed_meaning.get("title") or "").strip()
-        role = str(confirmed_meaning.get("role") or "").strip()
-        if title:
-            label = title
-        elif role and role != "unknown":
-            label = role.title()
-    if label:
-        parts.append(label)
-    if recipient_initials:
-        parts.append(recipient_initials)
-    region = ", ".join(item for item in (state, country) if item)
-    if region:
-        parts.append(region)
-    return " · ".join(parts) if parts else None
 
 
 def _origin_tuple(raw: str) -> tuple[str, str, int | None] | None:
@@ -1012,35 +304,23 @@ def match_form_fields(
         else:
             excluded_fields.append(field)
 
+    classified = [classify_form_field(raw) for raw in fields]
+
     form_address_semantics: set[str] = set()
     shared_preferred_by_section: dict[str | None, str] = {}
-    for raw in fields:
-        label = effective_form_field_label(raw)
-        if not label:
+    for item in classified:
+        if item.routed_status is not None:
             continue
+        if item.semantic in _ADDRESS_COMPONENT_SEMANTICS:
+            form_address_semantics.add(item.semantic)
         if (
-            raw.get("obscured")
-            or raw.get("blocked")
-            or raw.get("validation_error")
-            or raw.get("task_specific") is True
-            or raw.get("consent") is True
-            or _is_financial_field(raw, label)
-            or _contains_term(label, _CREDENTIAL_TERMS)
-            or _contains_term(label, _CONSENT_TERMS)
-            or _contains_term(label, _TASK_SPECIFIC_TERMS)
-            or _contains_term(label, _TRANSIENT_TERMS)
-        ):
-            continue
-        sem = _resolve_semantic(raw, label)
-        norm = normalize_form_label(label)
-        sec = _infer_section(raw, label)
-        if sem in _ADDRESS_COMPONENT_SEMANTICS:
-            form_address_semantics.add(sem)
-        if sem in _ADDRESS_COMPONENT_SEMANTICS or norm in _ADDRESS_GROUP_LABELS:
-            pref = (preferences or {}).get(norm, {})
+            item.semantic in _ADDRESS_COMPONENT_SEMANTICS
+            or item.normalized_label in _ADDRESS_GROUP_LABELS
+        ) and not is_ephemeral_locator_uid(item.normalized_label):
+            pref = (preferences or {}).get(item.normalized_label, {})
             pref_gid = pref.get("group_id")
             if isinstance(pref_gid, str) and pref_gid:
-                shared_preferred_by_section[sec] = pref_gid
+                shared_preferred_by_section[item.section] = pref_gid
 
     multi_component_address_form = len(form_address_semantics) >= 2
     group_semantics: dict[str, set[str]] = {}
@@ -1071,16 +351,9 @@ def match_form_fields(
     result: list[dict[str, Any]] = []
     address_rows_by_section: dict[str | None, list[tuple[int, str, bool]]] = {}
 
-    for raw in fields:
-        label = effective_form_field_label(raw)
-        if not label:
-            raise ValueError("each form field needs a label")
-        normalized = normalize_form_label(label)
-        label_semantic = _semantic_label(label)
-        semantic = _resolve_semantic(raw, label)
-        section = _infer_section(raw, label)
-        _, ac_token = _parse_autocomplete(raw)
-        input_type = str(raw.get("type") or "").strip().lower()
+    for raw, item in zip(fields, classified, strict=True):
+        label = item.label
+        normalized = item.normalized_label
         uid = _extract_locator_uid(raw)
         base: dict[str, Any] = {
             "field_id": raw.get("field_id"),
@@ -1094,127 +367,38 @@ def match_form_fields(
             base["locator_hints"] = locator_hints
         if raw.get("page_default") is True or raw.get("value_state") == "page_default":
             base["value_state"] = "page_default"
-        if raw.get("obscured") or raw.get("blocked"):
-            result.append(
+
+        if item.routed_status is not None:
+            routed_row = (
                 base
                 | {
-                    "status": "obstructed",
+                    "status": item.routed_status,
                     "candidates": [],
-                    "reason": "page UI is obscured or blocked; do not dismiss or consent automatically",
+                    "reason": item.reason,
+                    **(
+                        {"classification_basis": item.classification_basis}
+                        if item.classification_basis
+                        else {}
+                    ),
                 }
-                | _decision_fields("obstructed", label)
+                | _decision_fields(item.routed_status, label)
             )
-            continue
-        if raw.get("validation_error"):
-            result.append(
-                base
-                | {
-                    "status": "validation_error",
-                    "candidates": [],
-                    "reason": "the site rejected the current value; ask the user before transforming or replacing it",
-                }
-                | _decision_fields("validation_error", label)
-            )
-            continue
-        if raw.get("task_specific") is True:
-            result.append(
-                base
-                | {
-                    "status": "task_specific",
-                    "candidates": [],
-                    "reason": "value belongs to the current task and needs acting-agent input",
-                    "classification_basis": "explicit_hint",
-                }
-                | _decision_fields("task_specific", label)
-            )
-            continue
-        if raw.get("consent") is True:
-            result.append(
-                base
-                | {
-                    "status": "consent",
-                    "candidates": [],
-                    "reason": "consent and legal controls are decisions, not profile memory",
-                    "classification_basis": "explicit_hint",
-                }
-                | _decision_fields("consent", label)
-            )
-            continue
-        if _is_financial_field(raw, label):
-            result.append(
-                base
-                | {
-                    "status": "financial",
-                    "candidates": [],
-                    "reason": "payment and financial fields use the financial workflow and are never saved as profile memory",
-                }
-                | _decision_fields("financial", label)
-            )
-            continue
-        if (
-            _contains_term(label, _CREDENTIAL_TERMS)
-            or input_type == "password"
-            or (
-                ac_token in _CREDENTIAL_AUTOCOMPLETE
-                and label_semantic is None
-                and not _contains_term(label, _CONSENT_TERMS)
-                and not _contains_term(label, _TASK_SPECIFIC_TERMS)
-                and not _contains_term(label, _TRANSIENT_TERMS)
-            )
-        ):
-            result.append(
-                base
-                | {
-                    "status": "credential",
-                    "candidates": [],
-                    "reason": "credential fields use the credential workflow and are not profile memory",
-                }
-                | _decision_fields("credential", label)
-            )
-            continue
-        if _contains_term(label, _CONSENT_TERMS):
-            result.append(
-                base
-                | {
-                    "status": "consent",
-                    "candidates": [],
-                    "reason": "consent and legal controls are decisions, not profile memory",
-                }
-                | _decision_fields("consent", label)
-            )
-            continue
-        if _contains_term(label, _TASK_SPECIFIC_TERMS):
-            result.append(
-                base
-                | {
-                    "status": "task_specific",
-                    "candidates": [],
-                    "reason": "value belongs to the current task and needs acting-agent input",
-                }
-                | _decision_fields("task_specific", label)
-            )
-            continue
-        if _contains_term(label, _TRANSIENT_TERMS) or (
-            ac_token == "one-time-code" and label_semantic is None
-        ):
-            result.append(
-                base
-                | {
-                    "status": "transient",
-                    "candidates": [],
-                    "reason": "one-time or challenge values are never saved as profile memory",
-                }
-                | _decision_fields("transient", label)
-            )
+            result.append(routed_row)
             continue
 
+        semantic = item.semantic
+        section = item.section
         if section:
             base["section"] = section
 
         split_phone = _is_split_phone_field(raw, label, semantic)
         is_address_line2 = _is_address_line2_field(raw, label)
         composite_semantics = _COMPOSITE_SEMANTICS.get(normalized)
-        preference = (preferences or {}).get(normalized, {})
+        preference = (
+            {}
+            if is_ephemeral_locator_uid(label) or is_ephemeral_locator_uid(normalized)
+            else (preferences or {}).get(normalized, {})
+        )
         preferred_field_ids = set(preference.get("field_ids", []))
         preferred_group_id = preference.get("group_id") or (
             shared_preferred_by_section.get(section)
