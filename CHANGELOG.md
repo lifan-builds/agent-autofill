@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.4
+
+- Preserved `faster-mac-use` `@uid` locators in `match_form_fields`
+  (`form_memory.py`, `catalog.py`, `service.py`): added `uid` field support
+  with bounded `@uN`/`@aN`/`@eN`/`@ocrN` normalization on returned rows and
+  `locator_hints`, and added accessible-attribute fallback resolution
+  (`aria_label`, `placeholder`, `name`, `type`) when labels are bare `@uid`
+  tokens or generic control roles so `tab.prepareAutofill` / `tab.applyAutofill`
+  round-trips stay anchored in one batch.
+- Consolidated the three bundled Agent Autofill skills (`agent-autofill`,
+  `agent-autofill-chrome-intake`, `agent-autofill-form-memory`) into a single
+  unified `agent-autofill` skill with modular reference docs, updated
+  `plugin_setup.py` and Antigravity plugin metadata, and pinned `ruff==0.15.12`
+  in CI.
+- Exposed the `credentials` subcommand (`list saved credential metadata without
+  secrets`) in top-level `agent-autofill --help` output (`cli.py`).
+
 ## 0.2.3
 
 - Detected live vault context-revision drift in isolated profile review trials
