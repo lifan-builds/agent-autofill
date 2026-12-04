@@ -1498,3 +1498,5 @@ def test_top_level_help_lists_credentials_subcommand(capsys):
     help_text = capsys.readouterr().out
     assert "credentials" in help_text
     assert "list saved credential metadata without secrets" in help_text
+    assert "revoke-agent" in help_text
+    assert "revoke an MCP agent identity and its active grants" in help_text
