@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 from agent_autofill import cli
 from agent_autofill.plugin_setup import SKILL_NAMES
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_plugin_setup_antigravity_and_dsh_idempotent(tmp_path: Path, capsys) -> None:
@@ -59,3 +62,51 @@ def test_plugin_setup_dry_run_and_use_installed_bin(tmp_path: Path, capsys) -> N
         ).read_text(encoding="utf-8")
     )
     assert mcp_cfg["mcpServers"]["agent-autofill"]["command"] == "agent-autofill-server"
+
+
+def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
+    repo_skill = REPO_ROOT / ".agents" / "skills" / "agent-autofill"
+    bundle_skill = REPO_ROOT / "agent_autofill" / "bundle" / "skills" / "agent-autofill"
+
+    def snapshot(root: Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(root).as_posix(): p.read_bytes()
+            for p in sorted(root.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store"
+        }
+
+    assert snapshot(repo_skill) == snapshot(bundle_skill)
+
+    skill_text = (bundle_skill / "SKILL.md").read_text(encoding="utf-8")
+    lines = skill_text.splitlines()
+    assert lines[0].strip() == "---" and "---" in lines[1:]
+    fm = "\n".join(lines[1 : lines.index("---", 1)])
+    assert re.search(r"^name:\s*agent-autofill\s*$", fm, re.MULTILINE)
+    assert re.search(r"^description:\s*\S+", fm, re.MULTILINE)
+    assert len(lines) <= 120
+
+    root_agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "<!-- lifan-builds:agent-notice -->" in root_agents
+    assert "<!-- /lifan-builds:agent-notice -->" in root_agents
+
+    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)\)")
+    md_files = [
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "agent_autofill" / "README.md",
+        *sorted((REPO_ROOT / "docs").glob("*.md")),
+        *sorted(repo_skill.rglob("*.md")),
+    ]
+    for md in md_files:
+        if md.name == "contextual-memory-design.md":
+            continue
+        in_fence = False
+        for line in md.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for target in link_re.findall(line):
+                if target.startswith(("http://", "https://", "mailto:")):
+                    continue
+                assert (md.parent / target).exists(), f"Broken link {target!r} in {md}"

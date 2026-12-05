@@ -91,7 +91,7 @@ an unavailable Safe Storage key fail closed without writes.
 
 ## How ambiguity is handled
 
-The agent uses the [classification guide](../.agents/skills/agent-autofill/references/classification-guide.md):
+The agent uses the classification rules in the [Chrome intake reference](../.agents/skills/agent-autofill/references/chrome-intake.md):
 
 - clear fields can become eligible proposals, but still appear in final review;
 - unsplit `name`, conflicting `street`/`street_line1`, unknown columns, and
