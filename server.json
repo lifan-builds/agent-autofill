@@ -3,7 +3,7 @@
   "name": "io.github.lifan-builds/agent-autofill",
   "title": "Agent Autofill",
   "description": "Chrome-seeded, local-encrypted autofill and form-memory MCP broker for AI agents",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "repository": {
     "url": "https://github.com/lifan-builds/agent-autofill",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "agent-autofill",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

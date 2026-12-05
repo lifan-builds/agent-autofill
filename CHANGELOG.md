@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.5
+
+- Added detached background auto-update, version-stamped skill/plugin setup
+  sync on upgrade, and Claude Code plugin marketplace manifests
+  (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`,
+  `agent_autofill/update.py`, `cli.py`, `server.py`, `status.py`).
+- Accepted list aliases and named unsupported hint keys in financial record
+  matching, rejected ephemeral snapshot UIDs in learned mappings, fixed
+  form-memory semantic fallback and unified Pass 1/Pass 2 classification, and
+  hardened `fill_server` `pair_browser` inputs.
+- Modularized `form_memory`, `service`, and `cli` into focused modules,
+  documented `revoke-agent` in `--help`, and tightened skill/doc parity and
+  MCP tool contract tests.
+
 ## 0.2.4
 
 - Preserved `faster-mac-use` `@uid` locators in `match_form_fields`

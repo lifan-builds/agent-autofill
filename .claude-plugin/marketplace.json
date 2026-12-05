@@ -7,7 +7,7 @@
   },
   "metadata": {
     "description": "Local-first Keychain-encrypted autofill and form-memory broker for AI agents, bundled with the Agent Autofill skill (form memory and Chrome profile intake).",
-    "version": "0.2.4",
+    "version": "0.2.5",
     "homepage": "https://clifan.com/agent-autofill/"
   },
   "plugins": [
@@ -15,7 +15,7 @@
       "name": "agent-autofill",
       "source": "./",
       "description": "Local-first Keychain-encrypted autofill and form-memory broker for AI agents, bundled with the Agent Autofill skill (form memory and Chrome profile intake).",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "author": {
         "name": "lifan-builds",
         "url": "https://github.com/lifan-builds"
