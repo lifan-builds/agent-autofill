@@ -1819,6 +1819,28 @@ def test_matching_and_provenance_hints_support_value_free_search():
     assert len(broker.list_credentials(query="Staging environment")) == 1
 
 
+def test_matching_hints_accepts_aliases_list_and_names_unsupported_key():
+    broker = Broker(Store(":memory:", key=b"a" * 32))
+    broker.put_financial_record(
+        "c1vx-card",
+        "payment_card",
+        "Capital One Venture X",
+        {"card_number": "4111111111118991", "expiration_month": "08", "expiration_year": "2028"},
+        matching_hints={"aliases": ["c1vx", "venture x", ""], "network": "visa"},
+    )
+    listed = broker.list_financial_records()
+    assert listed[0]["matching_hints"]["aliases"] == "c1vx, venture x"
+
+    with pytest.raises(BrokerError, match="unsupported key: cardholder_name"):
+        broker.put_financial_record(
+            "bad-hints",
+            "payment_card",
+            "Bad Hints",
+            {"card_number": "4111111111118991"},
+            matching_hints={"cardholder_name": "Ada Lovelace"},
+        )
+
+
 def test_list_credentials_applies_username_hint_without_target_origin():
     broker = Broker(Store(":memory:", key=b"u" * 32))
     broker.put_credential(

@@ -20,7 +20,7 @@ Live MCP schemas define tool names and parameter shapes; this covers behavioral 
 - **Namespaces & ID aliases:** `record_type` is `profile` (`record_id`/`field_id`), `credential` (`record_id`/`credential_id`), or `financial` (`record_id`; `kind` in `payment_card`, `bank_account`, `financial_account`, `custom_financial`). If both `record_id` and alias are sent, they must match.
 - **Full replacement (`write_records`, `confirmed: true`):** Atomically replaces the entire record (`updated_at` broker-assigned). Omitted optional credential fields (`username`, `note`) reset to `""`; omitted financial keys are dropped. Never copy values from a scoped read back into `write_records` just to preserve them — hold incomplete updates for user verification.
 - **Metadata/scope patch (`update_record_scope`, `confirmed: true` or `"mode": "update_scope"` in `write_records`):** Patches `allowed_origins`, `allowed_purposes` (`["*"]` → `[]` unrestricted), `is_default` (max 1 default per financial `kind`), `matching_hints`, `display_name`, `name`, `note`, `group_label`, `is_primary` while rejecting secret keys and leaving encrypted values untouched.
-- **Allowed `matching_hints` keys:** `account_last4`, `aliases`, `billing_postal_code`, `cardholder_name`, `country`, `currency`, `expiration_month`, `expiration_year`, `hint`, `institution`, `last4` (4 digits), `network`, `nickname`.
+- **Allowed `matching_hints` keys:** `account_last4`, `aliases`, `country`, `currency`, `expiration_month`, `expiration_year`, `hint`, `institution`, `last4` (4 digits), `network`, `nickname`.
 
 ## Classification & Forbidden Transient Material
 

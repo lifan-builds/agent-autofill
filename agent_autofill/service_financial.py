@@ -135,7 +135,9 @@ class _FinancialMixin:
         for raw_key, raw_value in (supplied or {}).items():
             key = _normal_field_id(raw_key, "matching hint")
             if key not in _SAFE_HINT_KEYS:
-                raise BrokerError("matching_hints contains an unsupported key")
+                raise BrokerError(
+                    f"matching_hints contains an unsupported key: {key}"
+                )
             if key in {"last4", "account_last4"}:
                 if not isinstance(raw_value, str) or not re.fullmatch(
                     r"\d{4}", raw_value
@@ -158,6 +160,17 @@ class _FinancialMixin:
                         "matching hint expiration_year must contain four digits"
                     )
                 result[key] = raw_value
+            elif key == "aliases" and isinstance(raw_value, list):
+                parts = [
+                    _normal_text(item, "matching hint", required=False)
+                    for item in raw_value
+                ]
+                hint_value = ", ".join(part for part in parts if part)
+                if re.search(r"\d{8,}", hint_value):
+                    raise BrokerError(
+                        "matching hint cannot contain a raw financial number"
+                    )
+                result[key] = hint_value
             else:
                 hint_value = _normal_text(
                     raw_value, "matching hint", required=False

@@ -98,6 +98,20 @@ def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
     for ref in tool_ref_re.findall(skill_text):
         assert ref in registered_tools, f"SKILL.md references unknown MCP tool {ref!r}"
 
+    from agent_autofill.service_financial import _SAFE_HINT_KEYS
+
+    contracts_text = (bundle_skill / "references" / "record-contracts.md").read_text(
+        encoding="utf-8"
+    )
+    hints_match = re.search(
+        r"Allowed `matching_hints` keys:\*\*([^\n]+)", contracts_text
+    )
+    assert hints_match, "record-contracts.md missing Allowed matching_hints keys line"
+    documented_hints = set(re.findall(r"`([a-z0-9_]+)`", hints_match.group(1)))
+    assert documented_hints == _SAFE_HINT_KEYS, (
+        f"record-contracts.md matching_hints drift: {documented_hints ^ _SAFE_HINT_KEYS}"
+    )
+
     link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)\)")
     md_files = [
         REPO_ROOT / "AGENTS.md",
