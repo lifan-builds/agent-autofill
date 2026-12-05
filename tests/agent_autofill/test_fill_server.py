@@ -302,7 +302,8 @@ def test_consume_requires_live_paired_extension_origin_and_token():
 
 def test_fill_server_threading_avoids_head_of_line_blocking_and_times_out_stalled_client():
     broker, handle = _fill_fixture()
-    server = make_server(broker, "127.0.0.1", 0, request_timeout=0.4)
+    request_timeout = 1.2
+    server = make_server(broker, "127.0.0.1", 0, request_timeout=request_timeout)
     port = server.server_port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -349,10 +350,10 @@ def test_fill_server_threading_avoids_head_of_line_blocking_and_times_out_stalle
             body = json.loads(response.read())
             assert body["password"] == "synthetic-password"
         elapsed = time.monotonic() - started
-        assert elapsed < 0.35
+        assert elapsed < request_timeout * 0.75
 
         # Stalled client hits the server request timeout (408) instead of hanging indefinitely.
-        stalled.settimeout(1.5)
+        stalled.settimeout(request_timeout + 2.0)
         stalled_response = stalled.recv(4096)
         assert b"408" in stalled_response
     finally:
@@ -360,6 +361,16 @@ def test_fill_server_threading_avoids_head_of_line_blocking_and_times_out_stalle
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_pair_browser_rejects_non_string_and_invalid_inputs():
+    broker, _ = _fill_fixture()
+    for bad_ext in (None, 12345, "not-an-ext-id", "q" * 32):
+        with pytest.raises(ValueError, match="extension ID"):
+            pair_browser(broker, "fill-helper", bad_ext, _PAIRING_TOKEN)  # type: ignore[arg-type]
+    for bad_tok in (None, 12345, "short", "g" * 64):
+        with pytest.raises(ValueError, match="pairing code"):
+            pair_browser(broker, "fill-helper", _EXTENSION_ID, bad_tok)  # type: ignore[arg-type]
 
 
 def test_bridge_validates_authority_and_media_type_before_reading_body():
