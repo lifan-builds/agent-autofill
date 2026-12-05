@@ -587,11 +587,6 @@ def _codex_config(source: str, command: str, args: list[str]) -> str:
     return merged
 
 
-# ---------------------------------------------------------------------------
-# No-broker subcommand handlers
-# ---------------------------------------------------------------------------
-
-
 def _cmd_update(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     from .update import run_update
 
@@ -817,11 +812,6 @@ def _cmd_email_test_thunderbird(_parser_obj: argparse.ArgumentParser, args: argp
         raise SystemExit(str(exc)) from exc
     print(json.dumps(test_run.public_dict(), indent=2))
     return 0
-
-
-# ---------------------------------------------------------------------------
-# Broker-backed subcommand handlers
-# ---------------------------------------------------------------------------
 
 
 def _cmd_init(_broker_obj: Broker, args: argparse.Namespace) -> int:
