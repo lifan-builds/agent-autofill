@@ -35,7 +35,7 @@
 <td width="25%"><strong>Zero-plaintext vault + Chrome seed</strong><br>Keychain-encrypted SQLite vault seeded locally from Chrome autofill and opt-in logins.</td>
 <td width="25%"><strong>Password gen + Chrome dual-save</strong><br><code>generate_and_store_password</code> creates strong logins into the vault + Chrome Password Manager without plaintext in agent context.</td>
 <td width="25%"><strong>Zero-FDA 2FA retrieval</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no Full Disk Access), plus read-only Gmail and IMAP.</td>
-<td width="25%"><strong>1-command setup &amp; self-update</strong><br>Pair MCP + skill via <code>uvx ... plugin-setup</code> and stay current with <code>agent-autofill update</code>.</td>
+<td width="25%"><strong>1-command setup &amp; auto-update</strong><br>Pair MCP + skill via <code>uvx ... plugin-setup</code>; updates &amp; installed skills auto-sync in the background.</td>
 </tr>
 </table>
 
@@ -77,8 +77,10 @@ Install the persistent CLI tool for local vault commands, MCP registration, and 
 uv tool install agent-autofill
 agent-autofill start
 agent-autofill mcp-install --client claude --write   # or cursor, codex, antigravity
-agent-autofill update                                # upgrade CLI + resync installed plugins/skills (--check to inspect)
+agent-autofill update                                # manually upgrade + resync installed plugins/skills (--check to inspect)
 ```
+
+> **Automatic background updates:** For `uvx`, `uv tool`, `pipx`, and writable `pip` installs, Agent Autofill checks for releases and applies upgrades in a detached background worker (zero startup latency, offline-safe) and auto-syncs already-installed plugins/skills whenever the running version changes. Git checkouts and Homebrew installs are never auto-updated. Opt out anytime with `DISABLE_AUTOUPDATER=1` or `AGENT_AUTOFILL_NO_AUTO_UPDATE=1` (or `AGENT_AUTOFILL_NO_UPDATE_CHECK=1` to skip checks too). Claude Code users can also add this repo's native `.claude-plugin/marketplace.json` with marketplace auto-update enabled.
 
 > **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); cross-platform storage and tests run on Linux and Windows CI. Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu setup --antigravity --with-autofill`) for 1-turn `tab.prepareAutofill()` form metadata extraction, `@uid` pass-through in `match_form_fields`, and background Chrome/macOS execution that still pauses at Agent Autofill's external submission gate.
 > Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).

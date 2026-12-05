@@ -1,0 +1,43 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agent-autofill",
+  "owner": {
+    "name": "lifan-builds",
+    "url": "https://github.com/lifan-builds"
+  },
+  "metadata": {
+    "description": "Local-first Keychain-encrypted autofill and form-memory broker for AI agents, bundled with the Agent Autofill skill (form memory and Chrome profile intake).",
+    "version": "0.2.4",
+    "homepage": "https://clifan.com/agent-autofill/"
+  },
+  "plugins": [
+    {
+      "name": "agent-autofill",
+      "source": "./",
+      "description": "Local-first Keychain-encrypted autofill and form-memory broker for AI agents, bundled with the Agent Autofill skill (form memory and Chrome profile intake).",
+      "version": "0.2.4",
+      "author": {
+        "name": "lifan-builds",
+        "url": "https://github.com/lifan-builds"
+      },
+      "homepage": "https://clifan.com/agent-autofill/",
+      "repository": "https://github.com/lifan-builds/agent-autofill",
+      "license": "AGPL-3.0-only",
+      "skills": [
+        "./.agents/skills/agent-autofill"
+      ],
+      "mcpServers": {
+        "agent-autofill": {
+          "command": "uvx",
+          "args": [
+            "--from",
+            "agent-autofill",
+            "agent-autofill-server",
+            "--service",
+            "claude"
+          ]
+        }
+      }
+    }
+  ]
+}

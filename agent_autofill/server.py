@@ -7,7 +7,6 @@ import inspect
 import json
 import os
 import sys
-import threading
 from collections.abc import Callable
 from importlib.metadata import version
 from typing import Any
@@ -22,13 +21,25 @@ from .local import LocalConnection, connect_service, default_database_path
 from .messages_adapter import MacMessagesAdapter, MessagesUnavailable
 from .service import AuthCodeError, Broker, BrokerError
 from .storage import KeyringProvider, Store
-from .update import get_update_status, is_update_check_disabled
+from .update import (
+    get_update_status,
+    maybe_sync_installed_integrations_on_version_change,
+    parse_version_tuple,
+    start_background_update_check,
+)
 
 
 def _initialize_update_instructions() -> str | None:
     upd = get_update_status(cached_only=True)
-    if not is_update_check_disabled():
-        threading.Thread(target=get_update_status, daemon=True).start()
+    start_background_update_check()
+    if (
+        upd.auto_updated_to
+        and parse_version_tuple(upd.auto_updated_to) > parse_version_tuple(upd.current_version)
+    ):
+        return (
+            f"agent-autofill auto-updated to v{upd.auto_updated_to} in the background. "
+            f"{upd.mcp_reload_hint}"
+        )
     if upd.update_available and upd.latest_version:
         return (
             f"Update available for agent-autofill: {upd.current_version} -> {upd.latest_version}. "
@@ -203,6 +214,7 @@ def main(argv=None):
         help="bind this process to a stable local service identity and recover its token from Keychain",
     )
     args = parser.parse_args(argv)
+    maybe_sync_installed_integrations_on_version_change()
     connection = None
     broker = None
     keyring_provider: KeyringProvider | None = None

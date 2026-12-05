@@ -1,0 +1,27 @@
+{
+  "name": "agent-autofill",
+  "version": "0.2.4",
+  "description": "Local-first Keychain-encrypted autofill and form-memory broker for AI agents, bundled with the Agent Autofill skill (form memory and Chrome profile intake).",
+  "author": {
+    "name": "lifan-builds",
+    "url": "https://github.com/lifan-builds"
+  },
+  "homepage": "https://clifan.com/agent-autofill/",
+  "repository": "https://github.com/lifan-builds/agent-autofill",
+  "license": "AGPL-3.0-only",
+  "skills": [
+    "./.agents/skills/agent-autofill"
+  ],
+  "mcpServers": {
+    "agent-autofill": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "agent-autofill",
+        "agent-autofill-server",
+        "--service",
+        "claude"
+      ]
+    }
+  }
+}

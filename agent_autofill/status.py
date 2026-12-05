@@ -19,7 +19,7 @@ from .form_policy import get_form_submission_policy
 from .messages_adapter import MacMessagesAdapter, MessagesUnavailable
 from .service import Broker
 from .storage import CredentialStoreError
-from .update import get_update_status
+from .update import get_update_status, parse_version_tuple
 
 
 def _installation_status() -> dict[str, str]:
@@ -410,12 +410,24 @@ def _print_status(
         print(f"Package: {installation['package_path']}")
         print(f"Python: {installation['python_executable']} -> {installation['resolved_python']}")
     update = snapshot.get("update")
-    if isinstance(update, dict) and update.get("update_available") and update.get("latest_version"):
-        print(
-            "Update: "
-            f"{update['current_version']} -> {update['latest_version']} available "
-            f"({update['upgrade_command']})"
-        )
+    if isinstance(update, dict):
+        auto_updated_to = update.get("auto_updated_to")
+        current_ver = update.get("current_version")
+        if (
+            isinstance(auto_updated_to, str)
+            and auto_updated_to
+            and parse_version_tuple(auto_updated_to) > parse_version_tuple(str(current_ver or ""))
+        ):
+            print(
+                f"Update: auto-updated to v{auto_updated_to} in the background "
+                f"({update.get('mcp_reload_hint', '')})"
+            )
+        elif update.get("update_available") and update.get("latest_version"):
+            print(
+                "Update: "
+                f"{update['current_version']} -> {update['latest_version']} available "
+                f"({update['upgrade_command']})"
+            )
     print(f"Next action: {snapshot['next_action']}")
     print("Summary is metadata-only; stored values and secrets are omitted.")
     broker = cast(dict[str, Any], snapshot["broker"])

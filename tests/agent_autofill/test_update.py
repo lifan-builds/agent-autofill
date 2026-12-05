@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 from pathlib import Path
 
 from agent_autofill import cli, server, update
 from agent_autofill.service import Broker
-from agent_autofill.status import _startup_failure_snapshot, _status_snapshot
+from agent_autofill.status import _print_status, _startup_failure_snapshot, _status_snapshot
 from agent_autofill.storage import Store
 
 
@@ -25,6 +26,8 @@ def _set_home(monkeypatch, home: Path) -> None:
     monkeypatch.setenv("USERPROFILE", str(home))
     for var in (
         "AGENT_AUTOFILL_NO_UPDATE_CHECK",
+        "AGENT_AUTOFILL_NO_AUTO_UPDATE",
+        "DISABLE_AUTOUPDATER",
         "NO_UPDATE_NOTIFIER",
         "CI",
         "AGENT_AUTOFILL_VERSION_CHECK_URL",
@@ -243,22 +246,57 @@ def test_install_kind_detection_and_upgrade_commands(tmp_path: Path):
         assert update.format_upgrade_command(kind) == expected_cmd
 
 
-def test_run_update_uvx_returns_refresh_command_cleanly(monkeypatch, tmp_path: Path):
+def test_run_update_uvx_runs_refresh_package_and_resyncs(monkeypatch, tmp_path: Path):
     _set_home(monkeypatch, tmp_path)
     cache_path = _write_cache(tmp_path, {"latest_version": "9.9.0"})
+    assert cli.main(["plugin-setup", "--skill-only", "--home", str(tmp_path)]) == 0
+    skill_md = tmp_path / ".agents" / "skills" / "agent-autofill" / "SKILL.md"
+    skill_md.write_text("stale", encoding="utf-8")
+
+    commands: list[tuple[list[str], dict]] = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, stdout="agent-autofill 9.9.0", stderr="")
 
     result = update.run_update(
         repo_dir=tmp_path,
+        home=tmp_path,
         executable="/Users/u/.cache/uv/archive-v0/xyz/bin/python",
-        run_cmd=lambda *_args, **_kw: (_ for _ in ()).throw(AssertionError("uvx should not shell out")),
+        run_cmd=fake_run,
+        which_fn=lambda name: "/usr/bin/uvx" if name == "uvx" else None,
     )
     assert result["ok"] is True
-    assert result["action_required"] is True
+    assert "action_required" not in result
     assert result["install_kind"] == "uvx"
-    assert result["upgrade_command"] == "uvx --refresh agent-autofill@latest"
+    assert len(commands) == 1
+    cmd, kwargs = commands[0]
+    assert cmd == [
+        "/usr/bin/uvx",
+        "--refresh-package",
+        "agent-autofill",
+        "--from",
+        "agent-autofill",
+        "agent-autofill",
+        "--version",
+    ]
+    assert kwargs["env"]["AGENT_AUTOFILL_NO_AUTO_UPDATE"] == "1"
+    assert kwargs["env"]["AGENT_AUTOFILL_NO_UPDATE_CHECK"] == "1"
+    assert kwargs["env"]["DISABLE_AUTOUPDATER"] == "1"
+    assert "stale" not in skill_md.read_text(encoding="utf-8")
     assert result["mcp_reload_hint"] == update.MCP_RELOAD_HINT
     assert result["chrome_extension_hint"] == update.CHROME_EXTENSION_HINT
     assert not cache_path.exists()
+
+    # Missing uvx fails cleanly
+    missing = update.run_update(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        executable="/Users/u/.cache/uv/archive-v0/xyz/bin/python",
+        which_fn=lambda _name: None,
+    )
+    assert missing["ok"] is False
+    assert "uvx" in missing["error"]
 
 
 def test_run_update_git_and_resync_existing_integrations(monkeypatch, tmp_path: Path):
@@ -544,3 +582,621 @@ def test_mcp_initialize_includes_update_instructions_only_when_cached_update_ava
     assert "9.9.0" in instructions
     assert update.MCP_RELOAD_HINT in instructions
     assert update.format_upgrade_command() in instructions
+
+
+def test_auto_update_opt_outs_and_env_vars(monkeypatch, tmp_path: Path):
+    _set_home(monkeypatch, tmp_path)
+    assert update.is_auto_update_disabled() is True
+    assert update.is_auto_update_disabled(allow_in_tests=True) is False
+
+    for var, value in (
+        ("AGENT_AUTOFILL_NO_AUTO_UPDATE", "1"),
+        ("DISABLE_AUTOUPDATER", "true"),
+        ("AGENT_AUTOFILL_NO_UPDATE_CHECK", "1"),
+        ("NO_UPDATE_NOTIFIER", "yes"),
+        ("CI", "1"),
+    ):
+        monkeypatch.setenv(var, value)
+        assert update.is_auto_update_disabled(allow_in_tests=True) is True
+        monkeypatch.setenv(var, "0")
+        assert update.is_auto_update_disabled(allow_in_tests=True) is False
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_install_kind_homebrew_and_auto_updatable_guards(monkeypatch, tmp_path: Path):
+    _set_home(monkeypatch, tmp_path)
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+
+    for exe in (
+        "/opt/homebrew/bin/python3",
+        "/usr/local/Cellar/agent-autofill/0.2.4/libexec/bin/python",
+        "/home/linuxbrew/.linuxbrew/Cellar/python@3.12/bin/python3",
+    ):
+        kind = update.detect_install_kind(repo_dir=plain_dir, executable=exe)
+        assert kind == "homebrew"
+        assert update.format_upgrade_command(kind) == "brew upgrade agent-autofill"
+        assert update.is_auto_updatable_install_kind(kind, executable=exe) is False
+
+    # Git checkout stays "git" even if Python is under /opt/homebrew
+    git_repo = tmp_path / "repo"
+    (git_repo / ".git").mkdir(parents=True)
+    assert (
+        update.detect_install_kind(repo_dir=git_repo, executable="/opt/homebrew/bin/python3")
+        == "git"
+    )
+    assert update.is_auto_updatable_install_kind("git") is False
+
+    # uvx, uv_tool, pipx are auto-updatable
+    for kind in ("uvx", "uv_tool", "pipx"):
+        assert update.is_auto_updatable_install_kind(kind) is True
+
+    # Writable pip venv is auto-updatable; non-writable pip prefix is not
+    writable_venv = tmp_path / "writable_venv"
+    (writable_venv / "bin").mkdir(parents=True)
+    writable_py = str(writable_venv / "bin" / "python")
+    assert update.is_auto_updatable_install_kind("pip", executable=writable_py) is True
+
+    missing_prefix_py = str(tmp_path / "nonexistent_venv" / "bin" / "python")
+    assert update.is_auto_updatable_install_kind("pip", executable=missing_prefix_py) is False
+
+    if os.name != "nt" and getattr(os, "geteuid", lambda: 1)() != 0:
+        ro_venv = tmp_path / "ro_venv"
+        (ro_venv / "bin").mkdir(parents=True)
+        ro_py = str(ro_venv / "bin" / "python")
+        ro_venv.chmod(0o555)
+        try:
+            assert update.is_auto_updatable_install_kind("pip", executable=ro_py) is False
+        finally:
+            ro_venv.chmod(0o755)
+
+    # Manual run_update on homebrew does not shell out
+    hb_result = update.run_update(
+        repo_dir=plain_dir,
+        home=tmp_path,
+        executable="/opt/homebrew/bin/python3",
+        run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("homebrew should not shell out")),
+    )
+    assert hb_result["ok"] is True
+    assert hb_result["action_required"] is True
+    assert hb_result["install_kind"] == "homebrew"
+    assert hb_result["upgrade_command"] == "brew upgrade agent-autofill"
+
+
+def test_maybe_trigger_auto_update_detached_spawn_cooldown_and_guards(monkeypatch, tmp_path: Path):
+    _set_home(monkeypatch, tmp_path)
+    now = [1_700_000_000.0]
+    _write_cache(
+        tmp_path,
+        {
+            "checked_ts": now[0],
+            "checked_at": "2026-01-01T00:00:00Z",
+            "latest_version": "9.9.0",
+        },
+    )
+
+    spawned: list[tuple[list[str], dict]] = []
+
+    def fake_popen(cmd, **kwargs):
+        spawned.append((list(cmd), dict(kwargs)))
+        return object()
+
+    uvx_py = "/Users/u/.cache/uv/archive-v0/abc/bin/python"
+
+    # Disabled by default in tests unless allow_in_tests=True
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+        )
+        is False
+    )
+    assert not spawned
+
+    # Respects opt-out env vars
+    monkeypatch.setenv("DISABLE_AUTOUPDATER", "1")
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+        )
+        is False
+    )
+    monkeypatch.delenv("DISABLE_AUTOUPDATER")
+
+    # Never spawns for git, homebrew, or non-writable pip
+    for kind, exe in (
+        ("git", "/fake/python"),
+        ("homebrew", "/opt/homebrew/bin/python3"),
+        ("pip", str(tmp_path / "missing_venv" / "bin" / "python")),
+    ):
+        assert (
+            update.maybe_trigger_auto_update(
+                repo_dir=tmp_path,
+                home=tmp_path,
+                executable=exe,
+                install_kind=kind,
+                current_version="0.2.4",
+                allow_in_tests=True,
+                popen_fn=fake_popen,
+                now_fn=lambda: now[0],
+            )
+            is False
+        )
+    assert not spawned
+
+    # POSIX detached spawn succeeds
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+            platform_name="posix",
+        )
+        is True
+    )
+    assert len(spawned) == 1
+    cmd, kwargs = spawned[0]
+    assert cmd == [uvx_py, "-m", "agent_autofill.update", "--background-apply"]
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL
+    assert kwargs["start_new_session"] is True
+    assert "creationflags" not in kwargs
+    assert kwargs["env"]["AGENT_AUTOFILL_NO_AUTO_UPDATE"] == "1"
+    assert kwargs["env"]["AGENT_AUTOFILL_NO_UPDATE_CHECK"] == "1"
+    assert kwargs["env"]["DISABLE_AUTOUPDATER"] == "1"
+
+    # 6-hour per-version retry cooldown blocks immediate re-spawn
+    now[0] += 3600.0
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+            platform_name="nt",
+        )
+        is False
+    )
+    assert len(spawned) == 1
+
+    # After 6-hour cooldown expires, retries (verify Windows detach flags)
+    now[0] += update.AUTO_UPDATE_RETRY_COOLDOWN_SECONDS + 1.0
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+            platform_name="nt",
+        )
+        is True
+    )
+    assert len(spawned) == 2
+    _, win_kwargs = spawned[1]
+    expected_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | getattr(
+        subprocess, "DETACHED_PROCESS", 0x00000008
+    )
+    assert win_kwargs["creationflags"] == expected_flags
+    assert "start_new_session" not in win_kwargs
+
+    # Newer version bypasses previous version's cooldown
+    _write_cache(
+        tmp_path,
+        {
+            "checked_ts": now[0],
+            "latest_version": "9.10.0",
+            "auto_update_attempted_version": "9.9.0",
+            "auto_update_attempted_ts": now[0],
+        },
+    )
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+        )
+        is True
+    )
+    assert len(spawned) == 3
+
+    # Active lockfile blocks spawning; stale lock (>15m) allows spawning
+    now[0] += update.AUTO_UPDATE_RETRY_COOLDOWN_SECONDS + 1.0
+    lock_path = update.get_auto_update_lock_path(tmp_path)
+    lock_path.write_text(json.dumps({"pid": 99999, "ts": now[0] - 60.0}), encoding="utf-8")
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+        )
+        is False
+    )
+    lock_path.write_text(
+        json.dumps({"pid": 99999, "ts": now[0] - update.AUTO_UPDATE_LOCK_STALE_SECONDS - 10.0}),
+        encoding="utf-8",
+    )
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=uvx_py,
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=fake_popen,
+            now_fn=lambda: now[0],
+        )
+        is True
+    )
+    assert len(spawned) == 4
+
+
+def test_run_background_auto_update_lockfile_stale_recovery_and_outcomes(monkeypatch, tmp_path: Path):
+    _set_home(monkeypatch, tmp_path)
+    now = [1_700_000_000.0]
+    writable_venv = tmp_path / "venv"
+    (writable_venv / "bin").mkdir(parents=True)
+    writable_py = str(writable_venv / "bin" / "python")
+
+    # 1. Active lockfile skips without running any command
+    _write_cache(tmp_path, {"latest_version": "9.9.0"})
+    lock_path = update.get_auto_update_lock_path(tmp_path)
+    lock_path.write_text(json.dumps({"pid": 12345, "ts": now[0] - 30.0}), encoding="utf-8")
+    locked = update.run_background_auto_update(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        executable="/Users/u/.cache/uv/archive-v0/abc/bin/python",
+        current_version="0.2.4",
+        run_cmd=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not run while locked")),
+        now_fn=lambda: now[0],
+    )
+    assert locked["skipped"] is True
+    assert locked["reason"] == "locked"
+    assert lock_path.exists()
+
+    # 2. Stale lockfile (>15 minutes) is recovered and cleaned up after upgrade
+    stale_ts = now[0] - update.AUTO_UPDATE_LOCK_STALE_SECONDS - 5.0
+    lock_path.write_text("stale-non-json", encoding="utf-8")
+    os.utime(lock_path, (stale_ts, stale_ts))
+
+    # Test all 4 install kinds
+    cases = [
+        (
+            "uvx",
+            "/Users/u/.cache/uv/archive-v0/abc/bin/python",
+            [
+                "/usr/bin/uvx",
+                "--refresh-package",
+                "agent-autofill",
+                "--from",
+                "agent-autofill",
+                "agent-autofill",
+                "--version",
+            ],
+        ),
+        (
+            "uv_tool",
+            "/Users/u/.local/share/uv/tools/agent-autofill/bin/python",
+            ["/usr/bin/uv", "tool", "upgrade", "agent-autofill"],
+        ),
+        (
+            "pipx",
+            "/Users/u/.local/pipx/venvs/agent-autofill/bin/python",
+            ["/usr/bin/pipx", "upgrade", "agent-autofill"],
+        ),
+        (
+            "pip",
+            writable_py,
+            [writable_py, "-m", "pip", "install", "--upgrade", "--quiet", "agent-autofill"],
+        ),
+    ]
+    for kind, exe, expected_cmd in cases:
+        _write_cache(
+            tmp_path,
+            {
+                "latest_version": "9.9.0",
+                "auto_update_error": "previous transient error",
+                "last_notified_version": "9.9.0",
+                "last_notified_ts": now[0],
+            },
+        )
+        ran: list[list[str]] = []
+
+        def fake_ok(cmd, _ran=ran, **_kwargs):
+            _ran.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        res = update.run_background_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            executable=exe,
+            install_kind=kind,
+            current_version="0.2.4",
+            run_cmd=fake_ok,
+            which_fn=lambda name: f"/usr/bin/{name}",
+            now_fn=lambda: now[0],
+        )
+        assert res["ok"] is True
+        assert res["auto_updated_to"] == "9.9.0"
+        assert ran == [expected_cmd]
+        assert not lock_path.exists()
+        saved = json.loads(update.get_update_check_cache_path(tmp_path).read_text(encoding="utf-8"))
+        assert saved["auto_updated_to"] == "9.9.0"
+        assert "auto_update_error" not in saved
+        assert "last_notified_version" not in saved
+
+    # 3. Failure writes sanitized short error and backs off for 6 hours
+    _write_cache(tmp_path, {"latest_version": "9.9.0"})
+    long_err = "network\nerror   " + ("x" * 300)
+    failed = update.run_background_auto_update(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        install_kind="uvx",
+        current_version="0.2.4",
+        run_cmd=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=long_err),
+        which_fn=lambda name: f"/usr/bin/{name}",
+        now_fn=lambda: now[0],
+    )
+    assert failed["ok"] is False
+    assert not lock_path.exists()
+    saved = json.loads(update.get_update_check_cache_path(tmp_path).read_text(encoding="utf-8"))
+    assert "auto_updated_to" not in saved
+    assert saved["auto_update_attempted_version"] == "9.9.0"
+    assert saved["auto_update_attempted_ts"] == now[0]
+    assert "\n" not in saved["auto_update_error"]
+    assert len(saved["auto_update_error"]) <= 200
+
+    # Immediate re-trigger is suppressed by 6h cooldown
+    assert (
+        update.maybe_trigger_auto_update(
+            repo_dir=tmp_path,
+            home=tmp_path,
+            install_kind="uvx",
+            current_version="0.2.4",
+            allow_in_tests=True,
+            popen_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should be in 6h cooldown")),
+            now_fn=lambda: now[0] + 60.0,
+        )
+        is False
+    )
+
+    # __main__ entrypoint forwards --background-apply
+    called = []
+    monkeypatch.setattr(
+        update,
+        "run_background_auto_update",
+        lambda: called.append(True) or {"ok": True, "skipped": False},
+    )
+    assert update._main(["--background-apply"]) == 0
+    assert called == [True]
+
+
+def test_version_stamped_integration_auto_sync(monkeypatch, tmp_path: Path):
+    _set_home(monkeypatch, tmp_path)
+    # Pre-install Antigravity plugin and shared skills (not Claude)
+    assert cli.main(["plugin-setup", "--antigravity", "--home", str(tmp_path)]) == 0
+    assert cli.main(["plugin-setup", "--skill-only", "--home", str(tmp_path)]) == 0
+    ag_plugin = tmp_path / ".gemini" / "config" / "plugins" / "agent-autofill" / "plugin.json"
+    shared_skill = tmp_path / ".agents" / "skills" / "agent-autofill" / "SKILL.md"
+    ag_plugin.write_text("stale-plugin", encoding="utf-8")
+    shared_skill.write_text("stale-skill", encoding="utf-8")
+
+    # Skips when disabled
+    monkeypatch.setenv("DISABLE_AUTOUPDATER", "1")
+    disabled = update.maybe_sync_installed_integrations_on_version_change(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        install_kind="uvx",
+        current_version="0.2.5",
+        allow_in_tests=True,
+    )
+    assert disabled["skipped"] is True
+    assert disabled["reason"] == "disabled"
+    assert ag_plugin.read_text(encoding="utf-8") == "stale-plugin"
+    monkeypatch.delenv("DISABLE_AUTOUPDATER")
+
+    # Skips on git checkouts
+    git_repo = tmp_path / "repo"
+    (git_repo / ".git").mkdir(parents=True)
+    git_res = update.maybe_sync_installed_integrations_on_version_change(
+        repo_dir=git_repo,
+        home=tmp_path,
+        current_version="0.2.5",
+        allow_in_tests=True,
+    )
+    assert git_res["skipped"] is True
+    assert git_res["reason"] == "git_checkout"
+    assert ag_plugin.read_text(encoding="utf-8") == "stale-plugin"
+
+    # Syncs once when version changes and stamps synced_setup_version
+    synced = update.maybe_sync_installed_integrations_on_version_change(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        install_kind="uvx",
+        current_version="0.2.5",
+        allow_in_tests=True,
+    )
+    assert synced["synced"] is True
+    assert set(synced["targets"]) == {"antigravity", "shared_skills"}
+    assert synced["synced_setup_version"] == "0.2.5"
+    assert "stale-plugin" not in ag_plugin.read_text(encoding="utf-8")
+    assert "stale-skill" not in shared_skill.read_text(encoding="utf-8")
+    assert not (tmp_path / ".claude").exists()
+
+    # Subsequent startup with same version is a fast no-op
+    ag_plugin.write_text("sentinel-unchanged", encoding="utf-8")
+    noop = update.maybe_sync_installed_integrations_on_version_change(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        install_kind="uvx",
+        current_version="0.2.5",
+        allow_in_tests=True,
+    )
+    assert noop["skipped"] is True
+    assert noop["reason"] == "already_synced"
+    assert ag_plugin.read_text(encoding="utf-8") == "sentinel-unchanged"
+
+    # Next version triggers fresh sync
+    resynced = update.maybe_sync_installed_integrations_on_version_change(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        install_kind="uvx",
+        current_version="0.2.6",
+        allow_in_tests=True,
+    )
+    assert resynced["synced"] is True
+    assert resynced["synced_setup_version"] == "0.2.6"
+    assert "sentinel-unchanged" not in ag_plugin.read_text(encoding="utf-8")
+
+
+def test_cache_sanitization_new_keys_and_update_status_dict(monkeypatch, tmp_path: Path):
+    _set_home(monkeypatch, tmp_path)
+    cache_path = update.get_update_check_cache_path(tmp_path)
+    update._write_update_cache_file(
+        cache_path,
+        {
+            "latest_version": "9.9.0",
+            "auto_update_attempted_version": "9.9.0",
+            "auto_update_attempted_ts": 1_700_000_000.0,
+            "auto_updated_to": "9.9.0",
+            "auto_update_error": "transient\nfailure",
+            "synced_setup_version": "0.2.4",
+            "password": "never-persist-password",
+            "api_key": "never-persist-secret",
+        },
+    )
+    saved = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert "password" not in saved
+    assert "api_key" not in saved
+    assert saved["auto_updated_to"] == "9.9.0"
+    assert saved["synced_setup_version"] == "0.2.4"
+    assert saved["auto_update_error"] == "transient failure"
+
+    status = update.get_update_status(
+        repo_dir=tmp_path,
+        home=tmp_path,
+        executable="/Users/u/.cache/uv/archive-v0/abc/bin/python",
+        current_version="0.2.4",
+        cached_only=True,
+        allow_in_tests=True,
+    )
+    as_dict = status.to_dict()
+    assert as_dict["auto_update_enabled"] is True
+    assert as_dict["auto_updated_to"] == "9.9.0"
+    assert as_dict["synced_setup_version"] == "0.2.4"
+
+
+def test_cli_status_and_mcp_initialize_report_background_auto_update(
+    monkeypatch, tmp_path: Path, capsys
+):
+    _set_home(monkeypatch, tmp_path)
+    _write_cache(
+        tmp_path,
+        {
+            "checked_ts": 1_700_000_000.0,
+            "checked_at": "2026-01-01T00:00:00Z",
+            "latest_version": "9.9.0",
+            "auto_updated_to": "9.9.0",
+            "synced_setup_version": "0.2.4",
+        },
+    )
+
+    # MCP initialize reports background auto-update without touching stderr
+    monkeypatch.setattr(
+        server.sys,
+        "stdin",
+        io.StringIO(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize"}) + "\n"),
+    )
+    server.main([])
+    captured = capsys.readouterr()
+    assert not captured.err
+    reply = json.loads(captured.out.strip())
+    instructions = reply["result"]["instructions"]
+    assert "auto-updated to v9.9.0 in the background" in instructions
+    assert update.MCP_RELOAD_HINT in instructions
+
+    # Status output reflects auto-updated version
+    broker = Broker(Store(":memory:", key=b"k" * 32))
+    snap = _status_snapshot(broker)
+    assert snap["update"]["auto_updated_to"] == "9.9.0"
+    assert snap["update"]["synced_setup_version"] == "0.2.4"
+    _print_status(snap, "Agent Autofill status")
+    status_out = capsys.readouterr().out
+    assert "auto-updated to v9.9.0 in the background" in status_out
+
+    # CLI TTY stderr prints auto-updated notice once then snoozes
+    fake_tty = _FakeTTY()
+    monkeypatch.setattr(cli.sys, "stderr", fake_tty)
+    assert cli.main(["demo"]) == 0
+    assert "auto-updated to v9.9.0 in the background" in fake_tty.getvalue()
+    assert update.MCP_RELOAD_HINT in fake_tty.getvalue()
+    _ = capsys.readouterr()
+
+    fake_tty_2 = _FakeTTY()
+    monkeypatch.setattr(cli.sys, "stderr", fake_tty_2)
+    assert cli.main(["demo"]) == 0
+    assert fake_tty_2.getvalue() == ""
+    _ = capsys.readouterr()
+
+
+def test_claude_plugin_marketplace_manifests_consistent_and_offline_safe():
+    repo_root = Path(__file__).resolve().parents[2]
+    ag_plugin = json.loads(
+        (repo_root / "agent_autofill" / "bundle" / "antigravity" / "plugin.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    claude_plugin = json.loads(
+        (repo_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    marketplace = json.loads(
+        (repo_root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8")
+    )
+
+    assert claude_plugin["name"] == "agent-autofill"
+    assert claude_plugin["version"] == ag_plugin["version"]
+    assert claude_plugin["author"] == ag_plugin["author"]
+    assert claude_plugin["homepage"] == ag_plugin["homepage"]
+    assert claude_plugin["repository"] == ag_plugin["repository"]
+
+    for skill_rel in claude_plugin["skills"]:
+        assert (repo_root / skill_rel / "SKILL.md").is_file()
+
+    mcp_entry = claude_plugin["mcpServers"]["agent-autofill"]
+    assert mcp_entry["command"] == "uvx"
+    assert mcp_entry["args"][:3] == ["--from", "agent-autofill", "agent-autofill-server"]
+    assert all("@latest" not in arg for arg in mcp_entry["args"])
+
+    assert marketplace["name"] == "agent-autofill"
+    assert marketplace["plugins"][0]["name"] == "agent-autofill"
+    assert marketplace["plugins"][0]["version"] == ag_plugin["version"]
+    assert marketplace["plugins"][0]["mcpServers"] == claude_plugin["mcpServers"]
+    assert marketplace["plugins"][0]["skills"] == claude_plugin["skills"]

@@ -9,7 +9,6 @@ import getpass
 import json
 import re
 import sys
-import threading
 import tomllib
 from collections.abc import Callable
 from datetime import date, time
@@ -136,9 +135,22 @@ def _maybe_print_tty_update_notice(stream: Any = None) -> bool:
     target = sys.stderr if stream is None else stream
     if not getattr(target, "isatty", lambda: False)():
         return False
-    from .update import get_update_status, mark_update_notified
+    from .update import get_update_status, mark_update_notified, parse_version_tuple
 
     upd = get_update_status(cached_only=True)
+    if (
+        upd.auto_updated_to
+        and parse_version_tuple(upd.auto_updated_to) > parse_version_tuple(upd.current_version)
+    ):
+        if not upd.should_notify:
+            return False
+        print(
+            f"agent-autofill auto-updated to v{upd.auto_updated_to} in the background. "
+            f"{upd.mcp_reload_hint}",
+            file=target,
+        )
+        mark_update_notified(upd.auto_updated_to)
+        return True
     if not (upd.should_notify and upd.latest_version):
         return False
     print(
@@ -1608,11 +1620,14 @@ def main(argv=None) -> int:
         args.command in {"update", "serve", "fill-server", "inbox-web", "review"}
         or bool(getattr(args, "json", False))
     )
-    if not suppress_notice and getattr(sys.stderr, "isatty", lambda: False)():
-        from .update import get_update_status, is_update_check_disabled
+    if args.command != "update":
+        from .update import (
+            maybe_sync_installed_integrations_on_version_change,
+            start_background_update_check,
+        )
 
-        if not is_update_check_disabled():
-            threading.Thread(target=get_update_status, daemon=True).start()
+        maybe_sync_installed_integrations_on_version_change()
+        start_background_update_check()
     rc = _dispatch(parser, args)
     if rc == 0 and not suppress_notice:
         _maybe_print_tty_update_notice()
