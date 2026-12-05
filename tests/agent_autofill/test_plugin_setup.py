@@ -89,6 +89,15 @@ def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
     assert "<!-- lifan-builds:agent-notice -->" in root_agents
     assert "<!-- /lifan-builds:agent-notice -->" in root_agents
 
+    from agent_autofill.catalog import TOOLS
+
+    registered_tools = {tool["name"] for tool in TOOLS}
+    tool_ref_re = re.compile(
+        r"`((?:request|match|list|search|get|write|update|generate)_[a-z0-9_]+|record_form_[a-z0-9_]+)`"
+    )
+    for ref in tool_ref_re.findall(skill_text):
+        assert ref in registered_tools, f"SKILL.md references unknown MCP tool {ref!r}"
+
     link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)\)")
     md_files = [
         REPO_ROOT / "AGENTS.md",
@@ -97,10 +106,10 @@ def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
         *sorted(repo_skill.rglob("*.md")),
     ]
     for md in md_files:
-        if md.name == "contextual-memory-design.md":
-            continue
+        text = md.read_text(encoding="utf-8")
+        assert "agent-autofill-chrome-intake" not in text, f"Stale skill ref in {md}"
         in_fence = False
-        for line in md.read_text(encoding="utf-8").splitlines():
+        for line in text.splitlines():
             if line.strip().startswith("```"):
                 in_fence = not in_fence
                 continue
@@ -110,3 +119,9 @@ def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
                 if target.startswith(("http://", "https://", "mailto:")):
                     continue
                 assert (md.parent / target).exists(), f"Broken link {target!r} in {md}"
+
+    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= 3000
+    assert (REPO_ROOT / "docs" / "agent-autofill.md").stat().st_size <= 8192
+    design_doc = REPO_ROOT / "docs" / "contextual-memory-design.md"
+    if design_doc.exists():
+        assert design_doc.stat().st_size <= 2560

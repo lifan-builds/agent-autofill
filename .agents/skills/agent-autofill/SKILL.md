@@ -49,6 +49,6 @@ On-demand references:
 ## 3. Import from Chrome
 
 Cold-start local import from a user-selected Chrome profile (requires local CLI/Python; never auto-pick first profile or force-close locked Chrome DB):
-- **Structured addresses:** Follow [Chrome intake](references/chrome-intake.md) (`scripts/local_intake.py`).
+- **Structured addresses:** Follow [Chrome intake](references/chrome-intake.md) ([scripts/local_intake.py](scripts/local_intake.py)).
 - **Passwords (separate explicit yes/no):** Direct encrypted sealing without plaintext exposure ([references/password-intake.md](references/password-intake.md)).
 - **Payment cards (separate explicit yes/no):** `agent-autofill chrome payment-cards --preview`, then `--confirm-import` after approval; cloud-masked Google Pay rows require `payment-card-add`.
