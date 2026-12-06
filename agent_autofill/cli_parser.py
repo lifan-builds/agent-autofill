@@ -289,10 +289,18 @@ def _parser() -> argparse.ArgumentParser:
     )
     gmail.add_argument("account_id")
     gmail.add_argument("username")
-    gmail.add_argument(
+    gmail_client = gmail.add_mutually_exclusive_group()
+    gmail_client.add_argument(
         "--client-secrets",
-        required=True,
-        help="path to a user-supplied Google Cloud Desktop client JSON",
+        help=(
+            "path to a user-supplied Google Cloud Desktop client JSON "
+            "(optional when reusing a saved Gmail source's OAuth client from Keychain)"
+        ),
+    )
+    gmail_client.add_argument(
+        "--client-from",
+        metavar="SOURCE_ID",
+        help="reuse the Google Desktop OAuth client stored in Keychain for a saved Gmail source",
     )
     gmail.add_argument("--label")
     gmail.add_argument("--mailbox", default="INBOX")

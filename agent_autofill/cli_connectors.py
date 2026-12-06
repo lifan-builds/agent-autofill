@@ -195,25 +195,127 @@ def _oauth_keychain_secret(provider: object) -> bytes:
         raise SystemExit("OAuth provider returned invalid refresh state") from exc
 
 
+def _load_saved_google_oauth_client(
+    broker: Broker,
+    source_id: str,
+    keyring: KeyringProvider,
+    *,
+    allow_imap: bool = False,
+) -> tuple[dict, GoogleOAuthClient]:
+    """Load a saved Google OAuth client from Keychain without exporting secrets."""
+
+    allowed_kinds = {"imap", "gmail"} if allow_imap else {"gmail"}
+    config = broker.store.get("connection", source_id)
+    if (
+        not config
+        or config.get("kind") not in allowed_kinds
+        or config.get("auth_kind") != "google_oauth"
+        or not config.get("secret_name")
+    ):
+        kind_desc = "Google OAuth email" if allow_imap else "Gmail API OAuth"
+        raise SystemExit(f"Source {source_id!r} is not a saved {kind_desc} connector")
+    try:
+        saved = keyring.get_secret(config["secret_name"])
+        if saved is None:
+            raise ValueError("Missing secret")
+        provider = oauth_provider_from_keychain_secret(saved)
+        if type(provider) is not GoogleOAuthTokenProvider:
+            raise ValueError("Unsupported provider")
+        client = GoogleOAuthClient(provider.client_id, provider.client_secret)
+    except Exception as exc:
+        raise SystemExit("Saved Google OAuth client is unavailable") from exc
+    return config, client
+
+
+def _resolve_gmail_oauth_client(
+    broker: Broker,
+    keyring: KeyringProvider,
+    *,
+    client_secrets: str | Path | None = None,
+    client_from: str | None = None,
+) -> GoogleOAuthClient:
+    """Resolve a Google Desktop OAuth client from JSON or a saved Gmail source in Keychain."""
+
+    if client_secrets is not None and str(client_secrets).strip():
+        return GoogleOAuthClient.from_file(client_secrets)
+    if client_from is not None and client_from.strip():
+        _, client = _load_saved_google_oauth_client(
+            broker, client_from.strip(), keyring, allow_imap=False
+        )
+        return client
+
+    unique_clients: dict[str, tuple[str, GoogleOAuthClient]] = {}
+    for row in broker.store.db.execute(
+        "select key from kv where namespace='connection' order by key"
+    ):
+        source_id = row["key"]
+        config = broker.store.get("connection", source_id)
+        if (
+            not config
+            or config.get("kind") != "gmail"
+            or config.get("auth_kind") != "google_oauth"
+            or not config.get("secret_name")
+        ):
+            continue
+        try:
+            saved = keyring.get_secret(config["secret_name"])
+            if saved is None:
+                continue
+            provider = oauth_provider_from_keychain_secret(saved)
+            if type(provider) is not GoogleOAuthTokenProvider:
+                continue
+            client = GoogleOAuthClient(provider.client_id, provider.client_secret)
+        except Exception:
+            continue
+        unique_clients.setdefault(client.client_id, (source_id, client))
+
+    if not unique_clients:
+        raise SystemExit(
+            "No saved Gmail OAuth client found in Keychain; "
+            "pass --client-secrets <path> for your first Gmail account"
+        )
+    if len(unique_clients) > 1:
+        candidates = ", ".join(src for src, _ in unique_clients.values())
+        raise SystemExit(
+            f"Multiple saved Gmail OAuth clients found ({candidates}); "
+            "pass --client-from <source_id> or --client-secrets <path>"
+        )
+    return next(iter(unique_clients.values()))[1]
+
+
 def _configure_gmail(
     broker: Broker,
     db_path: str,
     account_id: str,
     username: str,
-    client_secrets: str | Path,
+    client_secrets: str | Path | None = None,
     mailbox: str = "INBOX",
     label: str | None = None,
     keyring: KeyringProvider | None = None,
     *,
+    client_from: str | None = None,
     oauth_provider: GoogleOAuthTokenProvider | None = None,
     authorize_fn=None,
 ) -> dict:
     """Authorize, verify, and persist a read-only Gmail API source."""
 
+    if keyring is None:
+        keyring = KeyringProvider()
+
     if oauth_provider is None:
         try:
-            client = GoogleOAuthClient.from_file(client_secrets)
-            oauth_provider = (authorize_fn or authorize_google_desktop)(client)
+            client = _resolve_gmail_oauth_client(
+                broker,
+                keyring,
+                client_secrets=client_secrets,
+                client_from=client_from,
+            )
+            if authorize_fn is not None:
+                oauth_provider = authorize_fn(client)
+            else:
+                oauth_provider = authorize_google_desktop(client, login_hint=username)
+        except SystemExit:
+            raise
         except GoogleOAuthConfigurationError as exc:
             raise SystemExit("Google OAuth client configuration is invalid") from exc
         except GoogleOAuthAuthorizationError as exc:
@@ -231,8 +333,6 @@ def _configure_gmail(
     except Exception as exc:
         raise SystemExit("Gmail connection check failed") from exc
 
-    if keyring is None:
-        keyring = KeyringProvider()
     source_label = label or account_id
     config = {
         "source_id": account_id,
@@ -267,26 +367,14 @@ def _reconnect_gmail(
 ) -> dict:
     """Renew one saved Google source without exporting its client credentials."""
 
-    config = broker.store.get("connection", account_id)
-    if (
-        not config
-        or config.get("kind") not in {"imap", "gmail"}
-        or config.get("auth_kind") != "google_oauth"
-        or not config.get("secret_name")
-    ):
-        raise SystemExit("This source is not a saved Google OAuth email connector")
+    config, client = _load_saved_google_oauth_client(
+        broker, account_id, keyring, allow_imap=True
+    )
     try:
-        saved = keyring.get_secret(config["secret_name"])
-        if saved is None:
-            raise ValueError("Missing secret")
-        provider = oauth_provider_from_keychain_secret(saved)
-        if type(provider) is not GoogleOAuthTokenProvider:
-            raise ValueError("Unsupported provider")
-        client = GoogleOAuthClient(provider.client_id, provider.client_secret)
-    except Exception as exc:
-        raise SystemExit("Saved Google OAuth client is unavailable") from exc
-    try:
-        renewed = (authorize_fn or authorize_google_desktop)(client)
+        if authorize_fn is not None:
+            renewed = authorize_fn(client)
+        else:
+            renewed = authorize_google_desktop(client, login_hint=config["username"])
     except Exception as exc:
         raise SystemExit("Google authorization failed; saved connection was preserved") from exc
     # The existing setup flow verifies account identity and mailbox before

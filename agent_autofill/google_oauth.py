@@ -505,22 +505,24 @@ def build_authorization_url(
     *,
     scope: str = GMAIL_SCOPE,
     authorization_endpoint: str = AUTHORIZATION_ENDPOINT,
+    login_hint: str | None = None,
 ) -> str:
     """Build the installed-app authorization URL without client secrets."""
 
-    return authorization_endpoint + "?" + urlencode(
-        {
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "response_type": "code",
-            "scope": scope,
-            "access_type": "offline",
-            "prompt": "consent",
-            "state": state,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
-    )
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": scope,
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    }
+    if login_hint and login_hint.strip():
+        params["login_hint"] = login_hint.strip()
+    return authorization_endpoint + "?" + urlencode(params)
 
 
 @dataclass
@@ -600,6 +602,7 @@ def authorize_google_desktop(
     authorization_endpoint: str = AUTHORIZATION_ENDPOINT,
     callback_path: str = CALLBACK_PATH,
     clock: Callable[[], float] | None = None,
+    login_hint: str | None = None,
 ) -> GoogleOAuthTokenProvider:
     """Run the Google Desktop authorization-code + PKCE flow.
 
@@ -645,6 +648,7 @@ def authorize_google_desktop(
         state,
         challenge,
         authorization_endpoint=authorization_endpoint,
+        login_hint=login_hint,
     )
     browser = open_browser or webbrowser.open
     try:

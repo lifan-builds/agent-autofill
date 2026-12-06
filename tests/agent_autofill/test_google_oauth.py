@@ -66,6 +66,16 @@ def test_pkce_and_authorization_url_use_gmail_scope_and_offline_access():
     assert query["state"] == ["state-value"]
     assert query["code_challenge_method"] == ["S256"]
     assert query["code_challenge"] == [challenge]
+    assert "login_hint" not in query
+
+    hinted = build_authorization_url(
+        "client-id",
+        "http://127.0.0.1:4321/callback",
+        "state-value",
+        challenge,
+        login_hint=" user@gmail.test ",
+    )
+    assert parse_qs(urlsplit(hinted).query)["login_hint"] == ["user@gmail.test"]
 
 
 def test_authorize_desktop_validates_loopback_callback_and_exchanges_pkce_code():

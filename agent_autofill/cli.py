@@ -1205,6 +1205,7 @@ def _cmd_email_add_gmail(broker: Broker, args: argparse.Namespace) -> int:
         args.mailbox,
         args.label,
         _keyring_for(broker),
+        client_from=getattr(args, "client_from", None),
     )
     print(
         "Configured read-only Gmail API source "

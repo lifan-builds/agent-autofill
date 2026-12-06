@@ -747,6 +747,137 @@ def test_configure_gmail_authorization_failure_does_not_save(monkeypatch, tmp_pa
     assert keyring.values == {}
 
 
+def test_configure_gmail_reuses_saved_keychain_client_and_ignores_imap(monkeypatch, tmp_path):
+    from agent_autofill.google_oauth import GoogleOAuthTokenProvider
+
+    flows = cli._connector_flows
+    monkeypatch.setattr(flows, "GmailEmailAdapter", FakeAdapter)
+    FakeAdapter.instances = []
+    FakeAdapter.check_error = None
+    broker = _broker()
+    keyring = MemoryKeyring()
+
+    # Saved Thunderbird Google IMAP connector must be ignored when auto-reusing Gmail API client.
+    tb_provider = GoogleOAuthTokenProvider("thunderbird-imap-client", "tb-client-secret", "tb-refresh")
+    broker.store.put(
+        "connection",
+        "thunderbird-account3",
+        {"kind": "imap", "auth_kind": "google_oauth", "secret_name": "tb-secret", "username": "tb@gmail.test"},
+    )
+    keyring.set_secret("tb-secret", tb_provider.to_keychain_secret())
+
+    # Saved Gmail API connector whose Google Desktop OAuth client should be reused automatically.
+    broker.store.put(
+        "connection",
+        "personal-gmail",
+        {"kind": "gmail", "auth_kind": "google_oauth", "secret_name": "gmail-secret", "username": "p1@gmail.test"},
+    )
+    keyring.set_secret("gmail-secret", FakeOAuthProvider().to_keychain_secret())
+
+    seen_clients = []
+
+    def authorize(client):
+        seen_clients.append(client.client_id)
+        return FakeOAuthProvider()
+
+    config = cli._configure_gmail(
+        broker,
+        str(tmp_path / "broker.sqlite"),
+        "second-gmail",
+        "p2@gmail.test",
+        None,
+        keyring=keyring,
+        authorize_fn=authorize,
+    )
+
+    assert seen_clients == ["client-id"]
+    assert config["source_id"] == "second-gmail"
+    assert config["username"] == "p2@gmail.test"
+    assert config["kind"] == "gmail"
+
+
+def test_configure_gmail_without_client_secrets_requires_saved_or_disambiguation(monkeypatch, tmp_path):
+    from agent_autofill.google_oauth import GoogleOAuthTokenProvider
+
+    flows = cli._connector_flows
+    monkeypatch.setattr(flows, "GmailEmailAdapter", FakeAdapter)
+    FakeAdapter.check_error = None
+    broker = _broker()
+    keyring = MemoryKeyring()
+
+    # 0 saved Gmail API sources -> actionable message
+    with pytest.raises(SystemExit, match="pass --client-secrets"):
+        cli._configure_gmail(
+            broker,
+            str(tmp_path / "broker.sqlite"),
+            "first",
+            "u1@gmail.test",
+            None,
+            keyring=keyring,
+            authorize_fn=lambda _: FakeOAuthProvider(),
+        )
+
+    # 2 saved Gmail sources with distinct client_ids -> asks for --client-from
+    p1 = GoogleOAuthTokenProvider("client-a", "secret-a", "refresh-a")
+    p2 = GoogleOAuthTokenProvider("client-b", "secret-b", "refresh-b")
+    broker.store.put(
+        "connection", "gmail-a",
+        {"kind": "gmail", "auth_kind": "google_oauth", "secret_name": "sec-a", "username": "a@gmail.test"},
+    )
+    broker.store.put(
+        "connection", "gmail-b",
+        {"kind": "gmail", "auth_kind": "google_oauth", "secret_name": "sec-b", "username": "b@gmail.test"},
+    )
+    keyring.set_secret("sec-a", p1.to_keychain_secret())
+    keyring.set_secret("sec-b", p2.to_keychain_secret())
+
+    with pytest.raises(SystemExit, match="Multiple saved Gmail OAuth clients.*gmail-a, gmail-b"):
+        cli._configure_gmail(
+            broker,
+            str(tmp_path / "broker.sqlite"),
+            "third",
+            "c@gmail.test",
+            None,
+            keyring=keyring,
+            authorize_fn=lambda _: FakeOAuthProvider(),
+        )
+
+    # Explicit --client-from picks the chosen client cleanly
+    picked = []
+    cli._configure_gmail(
+        broker,
+        str(tmp_path / "broker.sqlite"),
+        "third",
+        "c@gmail.test",
+        None,
+        keyring=keyring,
+        client_from="gmail-b",
+        authorize_fn=lambda c: (picked.append(c.client_id) or FakeOAuthProvider()),
+    )
+    assert picked == ["client-b"]
+
+
+def test_email_add_gmail_parser_client_flags_optional_and_mutually_exclusive():
+    parser = cli._parser()
+    parsed = parser.parse_args(["email-add-gmail", "second", "u2@gmail.test"])
+    assert parsed.client_secrets is None
+    assert parsed.client_from is None
+
+    parsed_from = parser.parse_args(
+        ["email-add-gmail", "--client-from", "personal-gmail", "second", "u2@gmail.test"]
+    )
+    assert parsed_from.client_from == "personal-gmail"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args([
+            "email-add-gmail",
+            "--client-secrets", "client.json",
+            "--client-from", "personal-gmail",
+            "second",
+            "u2@gmail.test",
+        ])
+
+
 def test_oauth_keychain_serializer_is_validated_and_canonicalized():
     provider = FakeOAuthProvider()
     saved = cli._oauth_keychain_secret(provider)
