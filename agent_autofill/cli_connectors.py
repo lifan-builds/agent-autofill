@@ -5,6 +5,7 @@
 import hashlib
 import json
 import secrets
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -313,6 +314,13 @@ def _configure_gmail(
             if authorize_fn is not None:
                 oauth_provider = authorize_fn(client)
             else:
+                print(
+                    "Opening Google sign-in in your browser. If Google shows "
+                    '"Google hasn\'t verified this app" for your personal Desktop '
+                    "OAuth project, click Advanced -> Continue to grant read-only "
+                    "Gmail access.",
+                    file=sys.stderr,
+                )
                 oauth_provider = authorize_google_desktop(client, login_hint=username)
         except SystemExit:
             raise
@@ -374,6 +382,13 @@ def _reconnect_gmail(
         if authorize_fn is not None:
             renewed = authorize_fn(client)
         else:
+            print(
+                "Opening Google sign-in in your browser. If Google shows "
+                '"Google hasn\'t verified this app" for your personal Desktop '
+                "OAuth project, click Advanced -> Continue to renew read-only "
+                "Gmail access.",
+                file=sys.stderr,
+            )
             renewed = authorize_google_desktop(client, login_hint=config["username"])
     except Exception as exc:
         raise SystemExit("Google authorization failed; saved connection was preserved") from exc
