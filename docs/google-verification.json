@@ -23,20 +23,17 @@
     "Show a denied unauthorized request, disconnection, and where Google access can be revoked.",
     "Identify the actual external agent/model data flow and applicable data-use settings."
   ],
-  "verification_status": "Production publishing and https://clifan.com/ ownership verification completed. Branding is verified, published, and being shown to users, as confirmed live on 2026-10-26. Gmail read-only data access remains unverified. Restricted-scope verification has not been submitted: Google requires a YouTube demo URL before it enables saving the scope justification and intended data usage. These fields are prepared in this file; the unsaved browser entries were cleared during account recovery. Any Google-required assessment remains outstanding.",
-  "submission_blockers": [
-    "The user selected their existing Gmail account. An isolated Agent-Autofill-Demo label and synthetic unsent itinerary draft have been created; use only this label for the demonstration.",
-    "The real OAuth flow and synthetic-message broker checks succeeded, but consent was not recorded. Record a complete walkthrough including the actual consent screen and scope use; user interaction is needed at the warning/consent handoff.",
-    "Supply the resulting YouTube video URL, save the scope justification and intended data usage, then complete the verification submission. Do not substitute a placeholder URL or simulated OAuth approval."
-  ],
+  "verification_status": "Production publishing, https://clifan.com/ ownership verification, and branding verification completed. On 2026-12-06, restricted-scope data-access verification for gmail.readonly was submitted to Google Trust & Safety with unlisted demo video https://youtu.be/1Vb9zSDjaDk. Verification Center now shows: \"Your app's data access is under review.\" Google's Trust & Safety review and any required CASA Tier 2 assessment follow next.",
+  "demo_video_url": "https://youtu.be/1Vb9zSDjaDk",
+  "submitted_on": "2026-12-06",
+  "submission_blockers": [],
   "demo_setup": {
     "mailbox_label": "Agent-Autofill-Demo",
     "source_id": "verification-demo-gmail",
     "synthetic_draft_subject": "Agent Autofill verification demo — synthetic itinerary",
-    "authorization": "User completed real OAuth consent. Callback exchange and saved Gmail API connector verified; requested scope was gmail.readonly.",
-    "isolation": "Moved the demo connector into a separate encrypted verification database with credentials in the OS credential store. Removed its duplicate routing entry from the normal database after checking the destination connection.",
-    "existing_connection": "personal-gmail left unchanged",
-    "video": "Not recorded or uploaded"
+    "authorization": "Completed real Desktop OAuth consent (StopAskingMe Desktop client) with gmail.readonly scope against isolated database and cleaned up temporary local state afterwards.",
+    "existing_connection": "personal-gmail and clfgame1-gmail left unchanged",
+    "video": "https://youtu.be/1Vb9zSDjaDk (Unlisted, 1080p narrated walkthrough, 1m 47s)"
   },
   "validation": {
     "focused_oauth_recheck": "73 Gmail adapter, Google OAuth, and CLI tests passed on 2026-10-26; Ruff passed",
