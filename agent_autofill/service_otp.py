@@ -34,11 +34,18 @@ _MESSAGES_OTP_ORIGIN_POLICIES = {"target-origin", "messages-read"}
 
 _OTP_SENDER_DOMAINS = {
     "accountscenter.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
+    "airfrance.com": {"service-flyingblue.com"},
     "auth.openai.com": {"tm.openai.com", "tm1.openai.com"},
     "chatgpt.com": {"tm.openai.com", "tm1.openai.com"},
     "facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
+    "flyingblue.com": {"service-flyingblue.com"},
+    "identity.airfranceklm.com": {"service-flyingblue.com"},
+    "klm.com": {"service-flyingblue.com"},
     "m.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
+    "www.airfrance.com": {"service-flyingblue.com"},
     "www.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
+    "www.flyingblue.com": {"service-flyingblue.com"},
+    "www.klm.com": {"service-flyingblue.com"},
 }
 
 _SMS_OTP_BRAND_ALIASES = {
