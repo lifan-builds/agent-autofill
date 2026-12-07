@@ -190,11 +190,12 @@ def test_keyring_vault_serialization_does_not_contain_plaintext_secret():
 def test_store_persists_encrypted_values_across_connections(tmp_path):
     keys = MemoryKeys()
     path = tmp_path / "broker.sqlite"
-    Store(path, key_provider=keys, key_name="db").put("profile", "x", {"value": "Ada"})
+    plaintext = "Ada Lovelace secret fixture"
+    Store(path, key_provider=keys, key_name="db").put("profile", "x", {"value": plaintext})
     second = Store(path, key_provider=keys, key_name="db")
-    assert second.get("profile", "x") == {"value": "Ada"}
+    assert second.get("profile", "x") == {"value": plaintext}
     raw = second.db.execute("select value from kv").fetchone()[0]
-    assert "Ada" not in raw
+    assert plaintext not in raw
 
 
 def test_store_reopens_with_legacy_key_without_migrating_it(tmp_path):
