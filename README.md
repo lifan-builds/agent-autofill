@@ -324,9 +324,11 @@ Read the [support matrix](docs/support-matrix.md) before integrating, and use [S
 
 Thanks to the [LINUX DO](https://linux.do) open-source developer community for discussions and feedback.
 
-## License
+## License & Trademarks
 
-Open source under [AGPL-3.0-only](https://github.com/lifan-builds/agent-autofill/blob/main/LICENSE), with the Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/agent-autofill/blob/main/ATTRIBUTION.md). Copies and modified versions must keep this credit in their README and `--version` or About output, mark their changes, and may not use the Agent Autofill name:
+- **Core engine, CLI, Python & Rust MCP servers, and Chrome extension:** Open source under [AGPL-3.0-only](https://github.com/lifan-builds/agent-autofill/blob/main/LICENSE), with Section 7 attribution terms in [ATTRIBUTION.md](https://github.com/lifan-builds/agent-autofill/blob/main/ATTRIBUTION.md) and [NOTICE](https://github.com/lifan-builds/agent-autofill/blob/main/NOTICE). Running the local broker on your own machine has zero copyleft obligations; **hosting or operating a modified or network-accessible version for other users triggers AGPL-3.0 Section 13** (you must prominently offer the Complete Corresponding Source under `AGPL-3.0-only` and retain all attribution notices).
+- **Agent Skill (`.agents/skills/agent-autofill/` and `agent_autofill/bundle/skills/agent-autofill/`):** Skill instructions and references are licensed under the [MIT License](https://github.com/lifan-builds/agent-autofill/blob/main/.agents/skills/agent-autofill/LICENSE) (all engine, MCP, extension, and script code remains `AGPL-3.0-only`).
+- **Trademarks:** See [TRADEMARKS.md](https://github.com/lifan-builds/agent-autofill/blob/main/TRADEMARKS.md). Copies and modified versions must keep this attribution in their README and `--version` / About / MCP `serverInfo` output, mark their changes, and may not use the `Agent Autofill`, `agent-autofill`, or `lifan-builds` marks:
 
 > Based on Agent Autofill by lifan-builds (https://github.com/lifan-builds/agent-autofill)
 

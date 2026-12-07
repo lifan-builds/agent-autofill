@@ -1,0 +1,32 @@
+Agent Autofill
+Copyright (C) 2026 lifan-builds and contributors
+https://github.com/lifan-builds/agent-autofill
+
+This repository contains:
+
+1. Core Engine, CLI, Python & Rust MCP Servers, Optional Chrome Extension,
+   Tests, and Scripts (agent_autofill/, rust/, browser_extension/, scripts/,
+   evals/, tests/, and local_intake.py):
+   Licensed under the GNU Affero General Public License, Version 3 only
+   (SPDX-License-Identifier: AGPL-3.0-only), with Additional Terms and
+   Section 7 attribution and non-endorsement terms specified in ATTRIBUTION.md.
+
+   REQUIRED ATTRIBUTION NOTICE (AGPL-3.0 Section 7(b)):
+   "Based on Agent Autofill by lifan-builds (https://github.com/lifan-builds/agent-autofill)"
+
+   NETWORK COPYLEFT NOTICE (AGPL-3.0 Section 13):
+   If you modify or host this software to allow users to interact with it
+   remotely over a computer network (including via a hosted website, Remote MCP
+   endpoint, browser bridge, or SaaS API), you must prominently offer all users
+   the Complete Corresponding Source under AGPL-3.0-only and retain all legal
+   and attribution notices.
+
+2. Agent Skill Specification (.agents/skills/agent-autofill/ and
+   agent_autofill/bundle/skills/agent-autofill/, excluding AGPL-3.0-only
+   Python scripts):
+   Licensed under the MIT License (see LICENSE in each skill directory).
+
+3. Trademarks:
+   "Agent Autofill", "agent-autofill", "agent-autofill-rs", "lifan-builds",
+   and the Agent Autofill logos and brand marks are trademarks of lifan-builds
+   (see TRADEMARKS.md). No license in this repository grants trademark rights.

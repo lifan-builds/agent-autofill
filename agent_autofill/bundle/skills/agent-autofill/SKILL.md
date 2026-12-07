@@ -1,6 +1,7 @@
 ---
 name: agent-autofill
 description: "Use the installed local Agent Autofill broker as the agent's source of truth for saved profile data, credentials, financial records, email, and Messages. Route work through one of three safe workflows: use saved data, propose new saved entries, or import from a selected Chrome profile."
+license: MIT
 ---
 
 # Agent Autofill

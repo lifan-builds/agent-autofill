@@ -34,5 +34,7 @@ jobs:
         run: ruff check agent_autofill tests
       - name: Type check
         run: mypy agent_autofill
+      - name: Legal & license audit
+        run: python scripts/check_legal.py
       - name: Compile
         run: python -m compileall -q agent_autofill tests
