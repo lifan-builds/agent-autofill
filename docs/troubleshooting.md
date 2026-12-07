@@ -136,11 +136,34 @@ agent-autofill email-test <account-id>
 ```
 
 Reconnection reuses the OAuth client stored in Keychain and opens Google's
-normal consent flow with Gmail read-only access. It checks the account identity
-and configured mailbox before replacing the saved connector. A failed or
-cancelled authorization preserves the old connection. No client-secret export
-or mailbox read is needed. An older IMAP source is migrated to the read-only
-Gmail API; this does not revoke any older Google app permissions.
+normal consent flow with Gmail read-only access (`login_hint` pre-selects the
+configured account). It checks the account identity and configured mailbox
+before replacing the saved connector. A failed or cancelled authorization
+preserves the old connection. No client-secret export or mailbox read is
+needed. An older IMAP source is migrated to the read-only Gmail API; this does
+not revoke any older Google app permissions.
+
+### Google shows "Google hasn't verified this app" or Gmail tokens expire after 7 days
+
+Google classifies `https://www.googleapis.com/auth/gmail.readonly` as a
+**restricted scope**:
+
+- **"Google hasn't verified this app" warning:** Google shows this screen even
+  after OAuth branding verification and Production publishing until Google
+  Trust & Safety completes restricted-scope data-access review (and any
+  required CASA Tier 2 assessment). When authorizing your own personal Google
+  Cloud Desktop OAuth project, click **Advanced → Continue** to grant read-only
+  Gmail access.
+- **Tokens expiring after 7 days:** Google automatically revokes refresh tokens
+  after 7 days for OAuth projects left in **Testing** mode. Switch the Google
+  Auth Platform **Audience** to **Production** (supports up to 100 unverified
+  users) for long-lived refresh tokens, then run
+  `agent-autofill email-reconnect-gmail <account-id>`.
+- **Revoking or downgrading an older grant:** Revoke prior grants in
+  [Google Account connections](https://myaccount.google.com/connections) before
+  reconnecting, and review the
+  [operator guide](agent-autofill.md) and
+  [privacy policy](https://clifan.com/agent-autofill/privacy.html).
 
 ## Need a safe product tour
 

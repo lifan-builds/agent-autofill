@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Zero-plaintext, Chrome-seeded autofill, 2FA, and password memory for AI agents.</strong><br>
-  Seed your addresses, contacts, and opt-in logins from Chrome into an OS Keychain-encrypted SQLite vault. Agents match form fields by metadata first, fetch one-time Messages or email OTPs, generate strong passwords with Chrome Password Manager dual-save, and pause for your confirmation before external submit or payment.
+  Seed addresses, contacts, and opt-in logins from Chrome into a macOS Keychain-encrypted SQLite vault. Agents match forms by metadata first, pull one-time SMS/iMessage or Gmail OTPs, generate passwords with Chrome dual-save, and pause for your confirmation before external submit or payment.
 </p>
 
 <p align="center">
@@ -10,38 +10,63 @@
   <a href="https://www.skills.sh/lifan-builds/agent-autofill"><img alt="skills.sh" src="https://skills.sh/b/lifan-builds/agent-autofill"></a>
   <a href="https://glama.ai/mcp/servers/lifan-builds/agent-autofill"><img alt="lifan-builds/agent-autofill MCP server" src="https://glama.ai/mcp/servers/lifan-builds/agent-autofill/badges/score.svg"></a>
   <a href="https://www.python.org/downloads/"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white"></a>
-  <a href="https://modelcontextprotocol.io/"><img alt="MCP local stdio" src="https://img.shields.io/badge/MCP-local%20stdio-6E56CF"></a>
-  <img alt="Local first" src="https://img.shields.io/badge/storage-local--first-0F766E">
+  <a href="https://modelcontextprotocol.io/"><img alt="MCP local stdio" src="https://img.shields.io/badge/MCP-29%20tools%20stdio-6E56CF"></a>
   <img alt="macOS first" src="https://img.shields.io/badge/platform-macOS%20first-111827">
   <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-334155"></a>
 </p>
 
 <p align="center">
   <a href="https://clifan.com/agent-autofill/">Website</a> ·
-  <a href="#try-it-in-10-seconds">1-command setup</a> ·
+  <a href="#install-in-1-prompt">1-prompt install</a> ·
+  <a href="#try-it-in-10-seconds">10-second demo</a> ·
   <a href="docs/chrome-seed-onboarding.md">Chrome seed intake</a> ·
   <a href="#llm-guided-record-matching">Form memory</a> ·
-  <a href="#watch-the-33-second-product-tour">Product tour</a> ·
+  <a href="#watch-the-33-second-product-tour">33s tour</a> ·
   <a href="https://clifan.com/agent-autofill/demo/">Interactive demo</a> ·
   <a href="docs/index.md">Docs</a>
 </p>
+
+## Install in 1 prompt
+
+Paste this into **Claude Code, Antigravity, Codex, or Cursor** to install the local MCP server + skill, verify the synthetic tour, and start review-first Chrome onboarding:
+
+```text
+Install Agent Autofill (https://github.com/lifan-builds/agent-autofill) by running `uvx --from agent-autofill agent-autofill plugin-setup --all`, verify with `uvx agent-autofill demo`, and walk me through review-first Chrome autofill seeding without saving anything until I approve.
+```
+
+Or run the 1-command MCP + skill setup directly in your terminal:
+
+```bash
+# Antigravity (native plugin + skill + Keychain-paired MCP server):
+uvx --from agent-autofill agent-autofill plugin-setup --antigravity
+
+# Claude Code, Codex, Cursor, or all detected clients (--claude, --codex, --cursor, --all, --dsh):
+uvx --from agent-autofill agent-autofill plugin-setup --all
+
+# Unified 'Agent Hands + Vault' bundle (faster-mac-use background Chrome/AX + Agent Autofill):
+uvx --from faster-mac-use fmu setup --antigravity --with-autofill
+
+# Skills-only via skills.sh, or persistent CLI install + explicit MCP config write:
+npx skills add lifan-builds/agent-autofill
+uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-install --client claude --write
+```
+
+<table>
+<tr>
+<td width="25%"><strong>0 plaintext passwords in chat</strong><br>Keychain-encrypted SQLite vault + one-time origin-bound extension fill handles + Chrome Password Manager dual-save verification.</td>
+<td width="25%"><strong>0 Full Disk Access for 2FA</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no <code>chat.db</code> copy), plus read-only Gmail OAuth &amp; IMAP.</td>
+<td width="25%"><strong>29/29 MCP tools · native Rust</strong><br>Optional <code>agent-autofill-rs</code> server opens the same Fernet vault &amp; Keychain with zero migration, <code>zeroize</code> secret wiping, and ~10x faster cold start.</td>
+<td width="25%"><strong>1-command setup &amp; auto-sync</strong><br>Pairs MCP + skill across harnesses with detached background updates and automatic installed-skill resync.</td>
+</tr>
+</table>
 
 <p align="center">
   <img src="docs/assets/agent-autofill-hero.png" alt="A local encrypted information vault connecting a user, an autonomous agent, and secure form data" width="100%">
 </p>
 
-<table>
-<tr>
-<td width="25%"><strong>Zero-plaintext vault + Chrome seed</strong><br>Keychain-encrypted SQLite vault seeded locally from Chrome autofill and opt-in logins.</td>
-<td width="25%"><strong>Password gen + Chrome dual-save</strong><br><code>generate_and_store_password</code> creates strong logins into the vault + Chrome Password Manager without plaintext in agent context.</td>
-<td width="25%"><strong>Zero-FDA 2FA retrieval</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no Full Disk Access), plus read-only Gmail and IMAP.</td>
-<td width="25%"><strong>1-command setup &amp; auto-update</strong><br>Pair MCP + skill via <code>uvx ... plugin-setup</code>; updates &amp; installed skills auto-sync in the background.</td>
-</tr>
-</table>
-
 ## Try it in 10 seconds
 
-Run the memory-only synthetic tour with one command (touches no database, Keychain, browser, mailbox, or Messages data):
+Verify the authenticated read, one-time credential handoff, and immediate revocation boundary with one memory-only command (touches no database, Keychain, browser, mailbox, or Messages data):
 
 ```bash
 uvx agent-autofill demo
@@ -54,43 +79,17 @@ Passed: Deliver a login through a one-time browser handoff
 Passed: Revoke the agent and verify the next read is denied
 ```
 
-### 1-command install across AI clients
-
-```bash
-# Antigravity (native plugin + skill + local Keychain-paired MCP server):
-uvx --from agent-autofill agent-autofill plugin-setup --antigravity
-
-# Unified 'Agent Hands + Vault' bundle (faster-mac-use background Chrome/AX + Agent Autofill):
-uvx --from faster-mac-use fmu setup --antigravity --with-autofill
-
-# Claude Code, Codex, Cursor, or all detected harnesses (--claude, --codex, --cursor, --all):
-uvx --from agent-autofill agent-autofill plugin-setup --all
-npx skills add lifan-builds/agent-autofill   # skills-only alternative via skills.sh
-
-# DeepSeek Harness (dsh) desktop:
-uvx --from agent-autofill agent-autofill plugin-setup --dsh
-```
-
-Install the persistent CLI tool for local vault commands, MCP registration, and built-in upgrades:
-
-```bash
-uv tool install agent-autofill
-agent-autofill start
-agent-autofill mcp-install --client claude --write   # or cursor, codex, antigravity
-agent-autofill update                                # manually upgrade + resync installed plugins/skills (--check to inspect)
-```
-
 > **Automatic background updates:** For `uvx`, `uv tool`, `pipx`, and writable `pip` installs, Agent Autofill checks for releases and applies upgrades in a detached background worker (zero startup latency, offline-safe) and auto-syncs already-installed plugins/skills whenever the running version changes. Git checkouts and Homebrew installs are never auto-updated. Opt out anytime with `DISABLE_AUTOUPDATER=1` or `AGENT_AUTOFILL_NO_AUTO_UPDATE=1` (or `AGENT_AUTOFILL_NO_UPDATE_CHECK=1` to skip checks too). Claude Code users can also add this repo's native `.claude-plugin/marketplace.json` with marketplace auto-update enabled.
 
-> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); cross-platform storage and tests run on Linux and Windows CI. Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu setup --antigravity --with-autofill`) for 1-turn `tab.prepareAutofill()` form metadata extraction, `@uid` pass-through in `match_form_fields`, and background Chrome/macOS execution that still pauses at Agent Autofill's external submission gate.
+> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); Linux and Windows support are coming soon (core storage and tests run on Linux and Windows CI). Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu setup --antigravity --with-autofill`) for 1-turn `tab.prepareAutofill()` form metadata extraction, `@uid` pass-through in `match_form_fields`, and background Chrome/macOS execution that still pauses at Agent Autofill's external submission gate.
 > Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).
 
 ## Zero-plaintext password generation + Chrome dual-save
 
-When an agent signs up or rotates a password, `generate_and_store_password` generates a Chrome-compatible strong password locally, encrypts it directly into your vault, and issues a one-time, origin-bound browser extension handle (`fill_mode="signup"` or `"password_change"` with `dual_save_chrome=True`).
+When an agent signs up or rotates a password, `generate_and_store_password` generates a Chrome-compatible strong password locally, encrypts it directly into your vault (`chrome_sync_status: "pending"`), and issues a one-time, origin-bound browser extension handle (`fill_mode="signup"`, `"password_change"`, or `"chrome_save"` with `dual_save_chrome=True`).
 
 - **Zero plaintext exposure:** the generated password never enters MCP responses, agent transcripts, or audit logs.
-- **Chrome Password Manager dual-save:** the optional browser extension fills `new-password` / confirmation fields on the target origin and invokes Chrome's native credential save prompt so both Agent Autofill and Chrome stay in sync.
+- **Chrome Password Manager dual-save + verification:** the optional browser extension fills `new-password` / confirmation fields (or stores directly on any matching-origin page via `chrome_save`) and invokes Chrome's native credential save prompt. Verify sync anytime with `agent-autofill chrome passwords-status`, and export any still-pending logins to an owner-only `0600` Chrome import CSV via `agent-autofill chrome passwords-export --confirm-export` when signing up without the extension.
 - **Safe overwrite & rotation:** existing logins refuse silent clobbering (`overwrite=true` rotates and immediately invalidates any prior unconsumed fill handle).
 
 ## Zero-Full-Disk-Access Mac Messages 2FA

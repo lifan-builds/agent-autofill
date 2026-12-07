@@ -11,7 +11,7 @@ Licensed under `AGPL-3.0-only` with Section 7 attribution terms in `../ATTRIBUTI
 - **Memory & peer-auth security hardening:**
   - Master keys, decrypted Fernet plaintexts, passwords, tokens, PANs, and OTPs are wrapped in `zeroize::Zeroizing` (`SecretBytes`, `SecretString`, `SecretKey`, `SecretPan`, `SecretOtp`) and wiped on drop with redacted `Debug`/`Display`.
   - Native macOS `getpeereid` + `LOCAL_PEERPID` + `proc_pidpath` (Linux `SO_PEERCRED`) Unix-socket peer authentication helper for `fmu-ax` (`peer_auth.rs`).
-- **Sub-5ms cold startup:** Implements the core local stdio MCP server (`serve`) and `status` / `doctor` / `peer-check` CLI commands with 19 MCP tools (`write_context`, `get_task_context`, `list_sources`, `list_profile_fields`, `list_profile_groups`, `match_form_fields`, `record_form_mapping_feedback`, `list_credentials`, `match_credentials`, `list_financial_records`, `match_financial_records`, `write_records`, `update_record_scope`, `request_profile_fields`, `request_credential_fields`, `request_credential`, `request_credential_use`, `request_financial_fields`, `generate_and_store_password`).
+- **29/29 MCP tool parity & sub-5ms cold startup:** Implements the complete local stdio MCP server (`serve`), native read-only Gmail OAuth / IMAPS / macOS Messages (`fmu-ax` + `chat.db`) adapters, the loopback browser-extension `fill-server`, and `status` / `doctor` / `peer-check` CLI commands across all 29 Python catalog tools.
 
 ## Build & Verify
 

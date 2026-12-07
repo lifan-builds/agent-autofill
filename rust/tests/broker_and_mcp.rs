@@ -505,7 +505,7 @@ fn stdio_loop_and_compiled_binary_smoke() {
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
     let ver_str = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_str.contains("agent-autofill-rs 0.2.5"));
+    assert!(ver_str.contains(concat!("agent-autofill-rs ", env!("CARGO_PKG_VERSION"))));
     assert!(ver_str.contains("Based on Agent Autofill by lifan-builds"));
 
     let dir = tempfile::tempdir().unwrap();

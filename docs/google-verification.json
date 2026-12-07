@@ -27,6 +27,12 @@
   "demo_video_url": "https://youtu.be/1Vb9zSDjaDk",
   "submitted_on": "2026-12-06",
   "submission_blockers": [],
+  "owner_next_steps": [
+    "Monitor the Google Cloud project developer contact email (lifan.builds@gmail.com) and Google Auth Platform Verification Center for Google Trust & Safety review questions or approval.",
+    "Complete the CASA Tier 2 security assessment when Google Trust & Safety issues the assessment notice (do not assume an exemption because external agents can send returned Gmail content to cloud model providers).",
+    "Confirm in Google Cloud Console (Google Auth Platform -> Branding & Clients) that the Desktop OAuth client used for live logins belongs to the branding-verified Agent Autofill project under review.",
+    "Optional website polish in external clifan.com repo: bump the live https://clifan.com/agent-autofill/ nav version badge from v0.1.2, update 'AES-GCM SQLite' to Fernet (AES-128-CBC + HMAC-SHA256) for CASA accuracy, and mirror the Google Limited Use disclosure link on the homepage in addition to privacy.html."
+  ],
   "demo_setup": {
     "mailbox_label": "Agent-Autofill-Demo",
     "source_id": "verification-demo-gmail",
@@ -36,12 +42,14 @@
     "video": "https://youtu.be/1Vb9zSDjaDk (Unlisted, 1080p narrated walkthrough, 1m 47s)"
   },
   "validation": {
-    "focused_oauth_recheck": "73 Gmail adapter, Google OAuth, and CLI tests passed on 2026-10-26; Ruff passed",
+    "focused_oauth_recheck": "73 Gmail adapter, Google OAuth, and CLI tests passed on 2026-10-26; re-verified live homepage, privacy policy (HTTP 200 + Google Limited Use disclosure), and demo video on 2026-12-06",
     "real_demo_check": "Saved connector reached the exact demo label. Authenticated broker search and read returned the one synthetic itinerary; requests without grants and after agent revocation were denied. No external model was called.",
-    "cli_fix": "Gmail API setup and connection-test output now identify the API correctly and no longer display an IMAP port; new Gmail configurations use HTTPS port 443.",
-    "python_tests": "305 passed",
+    "cli_fix": "Gmail API setup and connection-test output identify the API correctly on HTTPS port 443, reuse saved Keychain OAuth clients with login_hint, and print Advanced -> Continue guidance for unverified personal projects.",
+    "python_tests": "602 passed",
+    "js_tests": "29 passed",
+    "rust_tests": "24 passed (cargo test + cargo clippy --all-targets -- -D warnings)",
     "ruff": "passed",
-    "mypy": "21 source files passed",
+    "mypy": "35 source files passed",
     "installed_connector": "Gmail API adapter and read-only OAuth scope verified after reinstall",
     "real_account_check": "Existing personal-gmail credential authenticated the expected account and resolved its mailbox through Gmail API; no messages read and no saved connector changed.",
     "legacy_connection_check": "personal-gmail IMAP email-test passed"
