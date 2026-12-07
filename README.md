@@ -1,8 +1,8 @@
 # Agent Autofill
 
 <p align="center">
-  <strong>Zero-plaintext, Chrome-seeded autofill, 2FA, and password memory for AI agents.</strong><br>
-  Seed addresses, contacts, and opt-in logins from Chrome into a macOS Keychain-encrypted SQLite vault. Agents match forms by metadata first, pull one-time SMS/iMessage or Gmail OTPs, generate passwords with Chrome dual-save, and pause for your confirmation before external submit or payment.
+  <strong>Stop pasting passwords, addresses, and 2FA codes into AI chats.</strong><br>
+  Local, macOS Keychain-encrypted SQLite vault &amp; MCP broker for AI agents. Seed autofill and opt-in logins from Chrome, match forms by metadata first, pull one-time SMS/iMessage or Gmail OTPs with zero Full Disk Access, generate passwords with Chrome dual-save, and pause before submit or payment.
 </p>
 
 <p align="center">
@@ -16,32 +16,51 @@
 </p>
 
 <p align="center">
-  <a href="https://clifan.com/agent-autofill/">Website</a> ·
-  <a href="#install-in-1-prompt">1-prompt install</a> ·
-  <a href="#try-it-in-10-seconds">10-second demo</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="https://clifan.com/agent-autofill/demo/">Interactive demo</a> ·
   <a href="docs/chrome-seed-onboarding.md">Chrome seed intake</a> ·
   <a href="#llm-guided-record-matching">Form memory</a> ·
   <a href="#watch-the-33-second-product-tour">33s tour</a> ·
-  <a href="https://clifan.com/agent-autofill/demo/">Interactive demo</a> ·
-  <a href="docs/index.md">Docs</a>
+  <a href="docs/index.md">Docs</a> ·
+  <a href="https://clifan.com/agent-autofill/">Website</a>
 </p>
 
-## Install in 1 prompt
+## Quickstart
 
-Paste this into **Claude Code, Antigravity, Codex, or Cursor** to install the local MCP server + skill, verify the synthetic tour, and start review-first Chrome onboarding:
+Install the local MCP server + skill for **Claude Code, Antigravity, Codex, or Cursor** in one command, then verify the read, one-time handoff, and revocation boundaries in 10 seconds (memory-only; touches no Keychain, vault, browser, mail, or Messages data):
+
+```bash
+# 1. Install local MCP server + skill across detected clients
+uvx --from agent-autofill agent-autofill plugin-setup --all
+
+# 2. Verify in 10 seconds (synthetic, memory-only)
+uvx agent-autofill demo
+```
+
+```text
+Agent Autofill demo: ready
+Passed: Read an approved profile field through the agent tool
+Passed: Deliver a login through a one-time browser handoff
+Passed: Revoke the agent and verify the next read is denied
+```
+
+<details>
+<summary><strong>More install options</strong> (1-prompt agent setup, per-client flags, <code>faster-mac-use</code> bundle, <code>skills.sh</code>, <code>uv tool</code>)</summary>
+
+**Paste 1 prompt into Claude Code, Antigravity, Codex, or Cursor:**
 
 ```text
 Install Agent Autofill (https://github.com/lifan-builds/agent-autofill) by running `uvx --from agent-autofill agent-autofill plugin-setup --all`, verify with `uvx agent-autofill demo`, and walk me through review-first Chrome autofill seeding without saving anything until I approve.
 ```
 
-Or run the 1-command MCP + skill setup directly in your terminal:
+**Or target a specific client / bundle in your terminal:**
 
 ```bash
 # Antigravity (native plugin + skill + Keychain-paired MCP server):
 uvx --from agent-autofill agent-autofill plugin-setup --antigravity
 
-# Claude Code, Codex, Cursor, or all detected clients (--claude, --codex, --cursor, --all, --dsh):
-uvx --from agent-autofill agent-autofill plugin-setup --all
+# Individual clients (--claude, --codex, --cursor, --dsh, --all):
+uvx --from agent-autofill agent-autofill plugin-setup --claude
 
 # Unified 'Agent Hands + Vault' bundle (faster-mac-use background Chrome/AX + Agent Autofill):
 uvx --from faster-mac-use fmu setup --antigravity --with-autofill
@@ -50,6 +69,10 @@ uvx --from faster-mac-use fmu setup --antigravity --with-autofill
 npx skills add lifan-builds/agent-autofill
 uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-install --client claude --write
 ```
+
+</details>
+
+> Using Agent Autofill in your local agent workflow? [Star the repo](https://github.com/lifan-builds/agent-autofill) to follow releases, or [open an issue](https://github.com/lifan-builds/agent-autofill/issues) with client, Linux/Windows, or evaluation-case requests.
 
 <table>
 <tr>
@@ -64,25 +87,9 @@ uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-ins
   <img src="docs/assets/agent-autofill-hero.png" alt="A local encrypted information vault connecting a user, an autonomous agent, and secure form data" width="100%">
 </p>
 
-## Try it in 10 seconds
-
-Verify the authenticated read, one-time credential handoff, and immediate revocation boundary with one memory-only command (touches no database, Keychain, browser, mailbox, or Messages data):
-
-```bash
-uvx agent-autofill demo
-```
-
-```text
-Agent Autofill demo: ready
-Passed: Read an approved profile field through the agent tool
-Passed: Deliver a login through a one-time browser handoff
-Passed: Revoke the agent and verify the next read is denied
-```
-
 > **Automatic background updates:** For `uvx`, `uv tool`, `pipx`, and writable `pip` installs, Agent Autofill checks for releases and applies upgrades in a detached background worker (zero startup latency, offline-safe) and auto-syncs already-installed plugins/skills whenever the running version changes. Git checkouts and Homebrew installs are never auto-updated. Opt out anytime with `DISABLE_AUTOUPDATER=1` or `AGENT_AUTOFILL_NO_AUTO_UPDATE=1` (or `AGENT_AUTOFILL_NO_UPDATE_CHECK=1` to skip checks too). Claude Code users can also add this repo's native `.claude-plugin/marketplace.json` with marketplace auto-update enabled.
 
-> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); Linux and Windows support are coming soon (core storage and tests run on Linux and Windows CI). Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu setup --antigravity --with-autofill`) for 1-turn `tab.prepareAutofill()` form metadata extraction, `@uid` pass-through in `match_form_fields`, and background Chrome/macOS execution that still pauses at Agent Autofill's external submission gate.
-> Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).
+> **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); Linux and Windows support are coming soon (core storage and tests run on Linux and Windows CI). Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu setup --antigravity --with-autofill`) for 1-turn `tab.prepareAutofill()` form metadata extraction, `@uid` pass-through in `match_form_fields`, and background Chrome/macOS execution that still pauses at Agent Autofill's external submission gate. Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).
 
 ## Zero-plaintext password generation + Chrome dual-save
 

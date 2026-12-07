@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.1
+
+- Added JAL OTP sender domain alias (`jal.com`) for `jal.co.jp` and `www.jal.com`
+  origins in both the Python and Rust brokers.
+- Hardened macOS Keychain handling to fail closed when the default keychain is
+  missing before vault access.
+- Added `TRADEMARKS.md`, `NOTICE`, MIT skill license, and CI legal/license guard
+  (`scripts/check_legal.py`), plus the project verification skill
+  (`.agents/skills/verify-agent-autofill`).
+- Tightened `README.md` above-the-fold conversion with a direct problem/value
+  hook, unified 1-command install + 10-second terminal proof, collapsible
+  secondary install options, and natural star/contribute CTA.
+
 ## 0.3.0
 
 - Added standalone native Rust local broker, CLI, and stdio MCP server crate
