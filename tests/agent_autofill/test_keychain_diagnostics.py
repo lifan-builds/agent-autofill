@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import json
+import os
+import subprocess
+import sys
 
+import keyring
 import pytest
 
 from agent_autofill import cli, storage
@@ -28,6 +32,8 @@ class DeniedBackend:
     (-25293, "keychain_auth_failed", "does not mean the Keychain is locked"),
     (-25308, "keychain_interaction_unavailable", "interactive logged-in"),
     (-128, "keychain_request_cancelled", "Retry when ready"),
+    (-25307, "keychain_not_found", "logged-in user"),
+    (-25294, "keychain_not_found", "logged-in user"),
     (-50, "credential_store_unavailable", "host process with Keychain access"),
 ])
 def test_keychain_failure_is_classified_without_leaking_or_replacing_key(monkeypatch, status, code, hint):
@@ -79,3 +85,36 @@ def test_cli_does_not_report_empty_inventory_or_generic_fix(monkeypatch, capsys,
     assert "None profile fields" not in output
     assert "Fix: Unlock" not in output
     assert "synthetic-private" not in output
+
+
+def test_missing_default_keychain_stops_before_password_access(monkeypatch):
+    backend = type("Backend", (), {"__module__": "keyring.backends.macOS"})()
+    monkeypatch.setattr(storage.sys, "platform", "darwin")
+    monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
+    monkeypatch.setattr(keyring, "get_password", lambda *_: pytest.fail("unexpected password read"))
+    monkeypatch.setattr(keyring, "set_password", lambda *_: pytest.fail("unexpected password write"))
+    monkeypatch.setattr(storage, "_macos_default_keychain_status", lambda: -25307)
+    with pytest.raises(CredentialStoreError) as caught:
+        KeyringProvider()._keyring()
+    assert caught.value.code == "keychain_not_found"
+    assert caught.value.os_status == -25307
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+@pytest.mark.parametrize("command", ["status", "doctor"])
+def test_cli_under_empty_home(tmp_path, command):
+    home = tmp_path / "home"
+    home.mkdir()
+    args = ["--db", str(tmp_path / "vault.db"), command, "--json"]
+    result = subprocess.run(
+        [sys.executable, "-c", f"from agent_autofill.cli import main; raise SystemExit(main({args!r}))"],
+        env={**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(tmp_path / "data"), "DISABLE_AUTOUPDATER": "1"},
+        check=False,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == 0
+    snapshot = json.loads(result.stdout)
+    assert snapshot["broker"]["status"] == "unavailable"
+    assert snapshot["keychain"]["code"] == "keychain_not_found"
+    assert snapshot["keychain"]["os_status"] == -25307

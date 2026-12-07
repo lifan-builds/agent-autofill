@@ -559,3 +559,24 @@ fn stdio_loop_and_compiled_binary_smoke() {
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert!(replies[1]["result"]["tools"].as_array().unwrap().len() >= 17);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn status_under_empty_home_reports_missing_keychain() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-autofill-rs"))
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .arg("--db")
+        .arg(dir.path().join("vault.db"))
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let snapshot: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(snapshot["broker"]["status"], "unavailable");
+    assert_eq!(snapshot["keychain"]["code"], "keychain_not_found");
+    assert_eq!(snapshot["keychain"]["os_status"], -25307);
+}

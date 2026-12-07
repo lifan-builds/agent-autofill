@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import base64
+import ctypes
 import errno
 import hashlib
 import json
@@ -178,6 +179,26 @@ def _looks_encrypted_audit(value: object) -> bool:
     return isinstance(value, str) and bool(value) and not value.lstrip().startswith("{")
 
 
+def _macos_default_keychain_status() -> int:
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    security.SecKeychainCopyDefault.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    security.SecKeychainCopyDefault.restype = ctypes.c_int32
+    security.SecKeychainGetStatus.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    security.SecKeychainGetStatus.restype = ctypes.c_int32
+    core.CFRelease.argtypes = [ctypes.c_void_p]
+    core.CFRelease.restype = None
+
+    keychain = ctypes.c_void_p()
+    status = int(security.SecKeychainCopyDefault(ctypes.byref(keychain)))
+    if status != 0:
+        return status
+    try:
+        return int(security.SecKeychainGetStatus(keychain, ctypes.byref(ctypes.c_uint32())))
+    finally:
+        core.CFRelease(keychain)
+
+
 def _credential_store_error_message() -> str:
     """Return safe recovery guidance for an unavailable OS credential store."""
 
@@ -206,7 +227,7 @@ class CredentialStoreError(RuntimeError):
         while current is not None and id(current) not in seen:
             seen.add(id(current))
             status = next((arg for arg in current.args if type(arg) is int), None)
-            if sys.platform == "darwin" and status in {-25293, -25308, -128}:
+            if sys.platform == "darwin" and status in {-25293, -25308, -128, -25307, -25294}:
                 self.os_status = status
                 break
             current = current.__cause__ or current.__context__
@@ -220,6 +241,13 @@ class CredentialStoreError(RuntimeError):
                 "mean the Keychain is locked or the executable is unsigned. If Apple's "
                 "`security show-keychain-info ~/Library/Keychains/login.keychain-db` "
                 "also fails, see the macOS authentication recovery steps in troubleshooting."
+            )
+        elif self.os_status in {-25307, -25294}:
+            self.code = "keychain_not_found"
+            message = f"No default macOS login Keychain was found (OSStatus {self.os_status}) for this process"
+            self.next_action = (
+                "Run Agent Autofill with the logged-in user's HOME and macOS login Keychain available "
+                "(avoid isolated or empty HOME directories when opening a Keychain-backed vault)."
             )
         elif self.os_status == -25308:
             self.code = "keychain_interaction_unavailable"
@@ -343,6 +371,10 @@ class KeyringProvider(KeyProvider):
             return self._backend
         import keyring
 
+        if sys.platform == "darwin" and type(keyring.get_keyring()).__module__.startswith("keyring.backends.macOS"):
+            status = _macos_default_keychain_status()
+            if status != 0:
+                raise CredentialStoreError(OSError(status, "macOS default Keychain unavailable"))
         return keyring
 
     @staticmethod
@@ -386,6 +418,8 @@ class KeyringProvider(KeyProvider):
             serialized = self._keyring().get_password(
                 self.service, self._VAULT_ACCOUNT
             )
+        except CredentialStoreError:
+            raise
         except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             raise CredentialStoreError(exc) from None
         if serialized is None:
@@ -413,6 +447,8 @@ class KeyringProvider(KeyProvider):
             self._keyring().set_password(
                 self.service, self._VAULT_ACCOUNT, serialized
             )
+        except CredentialStoreError:
+            raise
         except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             raise CredentialStoreError(exc) from None
         self._vault = vault
@@ -422,6 +458,8 @@ class KeyringProvider(KeyProvider):
             return None
         try:
             value = self._keyring().get_password(self.service, name)
+        except CredentialStoreError:
+            raise
         except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             raise CredentialStoreError(exc) from None
         return self._decode(value, "legacy secret") if value else None
@@ -431,6 +469,8 @@ class KeyringProvider(KeyProvider):
             return
         try:
             self._keyring().delete_password(self.service, name)
+        except CredentialStoreError:
+            raise
         except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
             message = str(exc).lower()
             if (

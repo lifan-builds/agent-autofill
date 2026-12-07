@@ -181,6 +181,15 @@ pub trait KeychainBackend: Send + Sync {
 pub struct MacOsKeychain;
 
 #[cfg(target_os = "macos")]
+impl MacOsKeychain {
+    fn ensure_default_keychain() -> Result<(), CredentialStoreError> {
+        security_framework::os::macos::keychain::SecKeychain::default()
+            .map(|_| ())
+            .map_err(|err| CredentialStoreError::from_macos_status(err.code()))
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl KeychainBackend for MacOsKeychain {
     fn get_password(
         &self,
@@ -188,6 +197,7 @@ impl KeychainBackend for MacOsKeychain {
         account: &str,
     ) -> Result<Option<Zeroizing<String>>, CredentialStoreError> {
         use security_framework::passwords::get_generic_password;
+        Self::ensure_default_keychain()?;
         match get_generic_password(service, account) {
             Ok(raw_bytes) => {
                 let raw = Zeroizing::new(raw_bytes);
@@ -213,12 +223,14 @@ impl KeychainBackend for MacOsKeychain {
         password: &str,
     ) -> Result<(), CredentialStoreError> {
         use security_framework::passwords::set_generic_password;
+        Self::ensure_default_keychain()?;
         set_generic_password(service, account, password.as_bytes())
             .map_err(|err| CredentialStoreError::from_macos_status(err.code()))
     }
 
     fn delete_password(&self, service: &str, account: &str) -> Result<(), CredentialStoreError> {
         use security_framework::passwords::delete_generic_password;
+        Self::ensure_default_keychain()?;
         match delete_generic_password(service, account) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -557,6 +569,15 @@ impl KeyringProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_default_keychain_status() {
+        for status in [-25307, -25294] {
+            let err = CredentialStoreError::from_macos_status(status);
+            assert_eq!(err.code, "keychain_not_found");
+            assert_eq!(err.os_status, Some(status));
+        }
+    }
 
     #[test]
     fn keyring_vault_roundtrip_and_legacy_migration() {

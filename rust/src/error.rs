@@ -129,6 +129,16 @@ impl CredentialStoreError {
                     next_action,
                 }
             }
+            -25307 | -25294 => {
+                let next_action = "Run Agent Autofill with the logged-in user's HOME and macOS login Keychain available \
+                    (avoid isolated or empty HOME directories when opening a Keychain-backed vault).".to_string();
+                Self {
+                    code: "keychain_not_found",
+                    os_status: Some(status),
+                    message: format!("No default macOS login Keychain was found (OSStatus {status}) for this process. {next_action}"),
+                    next_action,
+                }
+            }
             -25308 => {
                 let next_action = "Unlock the login Keychain and run `agent-autofill doctor` from an \
                     interactive logged-in macOS session where a permission prompt can appear."
