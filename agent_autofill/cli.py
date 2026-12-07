@@ -19,9 +19,11 @@ from typing import Any, cast
 from . import cli_connectors as _connector_flows
 from .chrome import (
     ChromeImportError,
+    chrome_password_sync_status,
     cold_start,
     default_profile,
     discover_profiles,
+    export_chrome_password_csv,
     preview_chrome_password_manager,
     preview_chrome_payment_cards,
     sync_chrome_password_manager,
@@ -1439,6 +1441,43 @@ def _cmd_chrome(broker: Broker, args: argparse.Namespace) -> int:
                 indent=2,
             )
         )
+        return 0
+    if args.chrome_command == "passwords-status":
+        try:
+            print(
+                json.dumps(
+                    chrome_password_sync_status(
+                        profile_dir,
+                        broker,
+                        update_vault=not args.no_update,
+                    ),
+                    indent=2,
+                )
+            )
+        except ChromeImportError as exc:
+            raise SystemExit(str(exc)) from exc
+        return 0
+    if args.chrome_command == "passwords-export":
+        if not args.confirm_export:
+            raise SystemExit(
+                "Refusing Chrome password export: re-run with --confirm-export"
+            )
+        try:
+            print(
+                json.dumps(
+                    export_chrome_password_csv(
+                        profile_dir,
+                        broker,
+                        output_path=args.output,
+                        credential_ids=args.credential_id,
+                        pending_only=not args.all,
+                        approved=True,
+                    ),
+                    indent=2,
+                )
+            )
+        except ChromeImportError as exc:
+            raise SystemExit(str(exc)) from exc
         return 0
     if args.chrome_command == "payment-cards":
         try:

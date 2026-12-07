@@ -136,7 +136,7 @@ def pending_payload(broker: Broker, payload: bytes, origin: str | None) -> tuple
             "expires_at": item["expires_at"],
             "username": credential.get("username", ""),
         }
-        if item.get("fill_mode") in {"signup", "password_change", "login"}:
+        if item.get("fill_mode") in {"signup", "password_change", "login", "chrome_save"}:
             entry["fill_mode"] = item["fill_mode"]
         if item.get("dual_save_chrome") is True:
             entry["dual_save_chrome"] = True

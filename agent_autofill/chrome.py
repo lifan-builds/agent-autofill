@@ -11,19 +11,23 @@ metadata listings, audits, or diagnostics.
 import csv
 import hashlib
 import hmac
+import os
 import platform
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import hashes, padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from .models import now_iso
 from .service import Broker
 
 
@@ -1138,6 +1142,268 @@ def import_password_csv(csv_path: str | Path, broker: Broker) -> int:
             )
             count += 1
     return count
+
+
+def _normalize_chrome_host(url_or_origin: str) -> str:
+    text = (url_or_origin or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    host = (parsed.hostname or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _read_chrome_login_keys(profile_dir: str | Path) -> set[tuple[str, str]]:
+    """Read (normalized_host, casefolded_username) pairs from Chrome without decrypting secrets."""
+
+    profile_path = _require_default_profile(profile_dir)
+    db_candidates = [
+        profile_path / "Login Data",
+        profile_path / "Login Data For Account",
+    ]
+    existing_dbs = [path for path in db_candidates if path.is_file()]
+    keys: set[tuple[str, str]] = set()
+    if not existing_dbs:
+        return keys
+
+    with tempfile.TemporaryDirectory(prefix="agent-autofill-chrome-keys-") as tmp:
+        tmp_dir = Path(tmp)
+        for index, db_path in enumerate(existing_dbs):
+            copy_path = tmp_dir / f"login_data_{index}.db"
+            try:
+                shutil.copy2(db_path, copy_path)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{db_path}{suffix}")
+                    if sidecar.is_file():
+                        shutil.copy2(sidecar, Path(f"{copy_path}{suffix}"))
+                conn = sqlite3.connect(f"file:{copy_path}?mode=ro", uri=True)
+                try:
+                    cols = {
+                        row[1]
+                        for row in conn.execute("pragma table_info(logins)").fetchall()
+                    }
+                    if not {"origin_url", "username_value"}.issubset(cols):
+                        continue
+                    query = (
+                        "select origin_url, username_value from logins "
+                        "where origin_url is not null and origin_url != ''"
+                    )
+                    if "blacklisted_by_user" in cols:
+                        query += " and (blacklisted_by_user is null or blacklisted_by_user = 0)"
+                    for origin_url, username_value in conn.execute(query).fetchall():
+                        host = _normalize_chrome_host(str(origin_url or ""))
+                        username = str(username_value or "").strip().casefold()
+                        if host:
+                            keys.add((host, username))
+                finally:
+                    conn.close()
+            except (OSError, sqlite3.Error) as exc:
+                raise ChromeImportError(
+                    "Chrome Login Data could not be read; close Chrome and retry"
+                ) from exc
+    return keys
+
+
+def _iter_all_credential_metadata(broker: Broker) -> list[dict[str, Any]]:
+    """Page through every credential in the vault without hitting the 100-row MCP page cap."""
+
+    all_items: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        page = broker.list_credentials(limit=100, offset=offset)
+        if not page:
+            break
+        all_items.extend(page)
+        if len(page) < 100:
+            break
+        offset += len(page)
+    return all_items
+
+
+def chrome_password_sync_status(
+    profile_dir: str | Path,
+    broker: Broker,
+    *,
+    update_vault: bool = True,
+) -> dict[str, Any]:
+    """Compare Agent Autofill credentials against Chrome Password Manager without exposing secrets."""
+
+    profile_path = _require_default_profile(profile_dir)
+    chrome_keys = _read_chrome_login_keys(profile_path)
+    synced: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for meta in _iter_all_credential_metadata(broker):
+        cid = str(meta["credential_id"])
+        host = _normalize_chrome_host(str(meta.get("origin") or ""))
+        username = str(meta.get("username") or "").strip().casefold()
+        current_status = str(meta.get("chrome_sync_status") or "pending")
+        summary = {
+            "credential_id": cid,
+            "name": meta.get("name", cid),
+            "origin": meta.get("origin", ""),
+            "username": meta.get("username", ""),
+            "chrome_sync_status": current_status,
+        }
+        if current_status == "skipped":
+            skipped.append(summary)
+            continue
+        in_chrome = bool(host and (host, username) in chrome_keys)
+        desired_status = "synced" if in_chrome else "pending"
+        if update_vault and current_status != desired_status:
+            broker.set_credential_chrome_sync_status(cid, desired_status)
+        summary["chrome_sync_status"] = desired_status
+        if in_chrome:
+            synced.append(summary)
+        else:
+            pending.append(summary)
+
+    return {
+        "status": "ok",
+        "profile": str(profile_path),
+        "chrome_entry_count": len(chrome_keys),
+        "synced_count": len(synced),
+        "pending_count": len(pending),
+        "skipped_count": len(skipped),
+        "pending": pending,
+        "synced": synced,
+        "skipped": skipped,
+        "next_action": (
+            "Run 'agent-autofill chrome passwords-export --confirm-export' to generate a "
+            "0600 Chrome Password Manager CSV for pending credentials, import it at "
+            "chrome://password-manager/settings, delete the CSV, and re-run "
+            "'agent-autofill chrome passwords-status'."
+            if pending
+            else "All tracked Agent Autofill credentials are present in Chrome Password Manager."
+        ),
+    }
+
+
+def export_chrome_password_csv(
+    profile_dir: str | Path,
+    broker: Broker,
+    *,
+    output_path: str | Path | None = None,
+    credential_ids: list[str] | None = None,
+    pending_only: bool = True,
+    approved: bool = False,
+) -> dict[str, Any]:
+    """Export selected or unsynced vault credentials to an owner-only Chrome import CSV.
+
+    Never prints plaintext passwords to stdout, logs, or return payloads.
+    """
+
+    if not approved:
+        raise ChromeImportError(
+            "Refusing Chrome password export without explicit approval"
+        )
+    profile_path = _require_default_profile(profile_dir)
+
+    selected_ids: list[str] = []
+    if credential_ids:
+        seen: set[str] = set()
+        for raw_id in credential_ids:
+            cid = str(raw_id or "").strip()
+            if not cid or cid in seen:
+                continue
+            if broker.store.get("credential", cid) is None:
+                raise ChromeImportError(f"credential not found: {cid}")
+            seen.add(cid)
+            selected_ids.append(cid)
+    elif pending_only:
+        status = chrome_password_sync_status(profile_path, broker, update_vault=True)
+        selected_ids = [item["credential_id"] for item in status["pending"]]
+    else:
+        selected_ids = [
+            item["credential_id"]
+            for item in _iter_all_credential_metadata(broker)
+            if item.get("chrome_sync_status") != "skipped"
+        ]
+
+    if not selected_ids:
+        return {
+            "status": "noop",
+            "exported_count": 0,
+            "credential_ids": [],
+            "csv_path": None,
+            "import_url": "chrome://password-manager/settings",
+            "next_action": "No credentials needed export; Chrome Password Manager is up to date.",
+        }
+
+    if output_path is not None:
+        target = Path(output_path).expanduser()
+        if target.is_symlink():
+            raise ChromeImportError(f"Refusing to write through symlink: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    else:
+        target = (
+            Path(tempfile.gettempdir())
+            / f"agent-autofill-chrome-passwords-{secrets.token_hex(6)}.csv"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+
+    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    fd = os.open(str(target), flags, 0o600)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as handle:
+            fd = -1
+            writer = csv.writer(handle)
+            writer.writerow(["name", "url", "username", "password", "note"])
+            for cid in selected_ids:
+                raw = broker.store.get("credential", cid)
+                if raw is None:
+                    continue
+                record = broker._credential_defaults(cid, raw)
+                writer.writerow(
+                    [
+                        record.get("name", cid),
+                        record.get("origin", ""),
+                        record.get("username", ""),
+                        record.get("password", ""),
+                        record.get("note", ""),
+                    ]
+                )
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    broker.store.apply_changes(
+        [],
+        [],
+        audits=[
+            (
+                "local-admin",
+                "chrome.passwords_export",
+                ",".join(selected_ids[:10]),
+                now_iso(),
+                {
+                    "exported_count": len(selected_ids),
+                    "credential_ids": selected_ids,
+                    "pending_only": pending_only,
+                },
+            )
+        ],
+    )
+    return {
+        "status": "exported",
+        "exported_count": len(selected_ids),
+        "credential_ids": selected_ids,
+        "csv_path": str(target),
+        "import_url": "chrome://password-manager/settings",
+        "next_action": (
+            f"Open chrome://password-manager/settings -> Import passwords -> select {target}, "
+            "delete the temporary CSV file once Chrome confirms import, then run "
+            "'agent-autofill chrome passwords-status' to verify synced."
+        ),
+    }
 
 
 def cold_start(

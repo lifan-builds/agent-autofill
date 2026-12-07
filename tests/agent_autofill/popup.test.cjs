@@ -244,3 +244,40 @@ test('signup handoff passes fillMode and dualSaveChrome to loginPage without lea
   assert.match(f.node('status').textContent, /Chrome Password Manager save requested/);
   assert.doesNotMatch(f.node('status').textContent, /Synthetic!Strong99/);
 });
+
+test('chrome_save handoff saves credential on any matching origin page without password inputs', async () => {
+  const f = await fixture('chrome_save');
+  f.sandbox.fetch = async (url, options) => {
+    if (options.method === 'OPTIONS') return {status: 204, ok: true};
+    if (url.endsWith('/v1/pending')) return {ok: true, json: async () => ({requests: []})};
+    f.calls.push({consume: true, body: JSON.parse(options.body)});
+    return {
+      ok: true,
+      json: async () => ({
+        username: 'lefthand-lab',
+        password: 'Synthetic!SaveOnly99',
+        fill_mode: 'chrome_save',
+        dual_save_chrome: true,
+        label: 'GitHub Alt',
+      }),
+    };
+  };
+  f.sandbox.chrome.scripting.executeScript = async request => {
+    f.calls.push(request);
+    if (request.args[0] === 'check') {
+      return [{documentId: 'doc-save', result: {state: 'chrome_save'}}];
+    }
+    return [{documentId: 'doc-save', result: {state: 'chrome_saved', chromeSaveRequested: true}}];
+  };
+  vm.runInContext(`pendingRequests = [{handle: 'synthetic-save-handle', agent_id: 'service:antigravity',
+    target_origin: 'https://example.test', username: 'lefthand-lab',
+    label: 'GitHub Alt', purpose: 'signup', fill_mode: 'chrome_save', dual_save_chrome: true,
+    expires_at: new Date(Date.now() + 60000).toISOString()}]`, f.sandbox);
+  f.node('requests').value = '0';
+  f.node('requests').listeners.change();
+  await f.click();
+  const fillCall = f.calls.find(call => call.args?.[0] === 'fill');
+  assert.equal(fillCall.args[4].fillMode, 'chrome_save');
+  assert.match(f.node('status').textContent, /Chrome Password Manager save requested/);
+  assert.doesNotMatch(f.node('status').textContent, /Synthetic!SaveOnly99/);
+});

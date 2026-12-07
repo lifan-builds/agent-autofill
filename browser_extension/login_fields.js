@@ -5,6 +5,32 @@ function loginPage(action, expectedOrigin, username, password, options) {
   if (location.origin !== expectedOrigin) return {state: "origin_changed"};
   const opts = options && typeof options === "object" ? options : {};
   const fillMode = opts.fillMode || "login";
+  if (fillMode === "chrome_save") {
+    if (action === "check") return {state: "chrome_save"};
+    if (action !== "fill") return {state: "changed"};
+    if (
+      typeof username !== "string" ||
+      username.length === 0 ||
+      typeof password !== "string" ||
+      password.length === 0 ||
+      typeof PasswordCredential !== "function" ||
+      typeof navigator === "undefined" ||
+      typeof navigator.credentials?.store !== "function"
+    ) {
+      return {state: "chrome_save_unsupported"};
+    }
+    try {
+      const cred = new PasswordCredential({
+        id: username,
+        password,
+        name: typeof opts.label === "string" && opts.label ? opts.label : username,
+      });
+      void Promise.resolve(navigator.credentials.store(cred)).catch(() => undefined);
+      return {state: "chrome_saved", chromeSaveRequested: true};
+    } catch (_) {
+      return {state: "chrome_save_unsupported"};
+    }
+  }
   const isNewPasswordMode = fillMode === "signup" || fillMode === "password_change";
   const usable = (element) => !element.disabled && !element.readOnly
     && element.getClientRects().length > 0

@@ -139,7 +139,8 @@ const FORBIDDEN_SCOPE_PATCH_SECRET_KEYS: &[&str] = &[
 ];
 
 const CREDENTIAL_FIELDS: &[&str] = &["name", "origin", "username", "password", "note"];
-const CREDENTIAL_FILL_MODES: &[&str] = &["signup", "password_change", "login"];
+const CREDENTIAL_FILL_MODES: &[&str] = &["signup", "password_change", "login", "chrome_save"];
+const CHROME_SYNC_STATUSES: &[&str] = &["pending", "synced", "skipped"];
 
 const FINANCIAL_KINDS: &[&str] = &[
     "payment_card",
@@ -1843,7 +1844,21 @@ impl Broker {
             .entry("sensitivity".to_string())
             .or_insert_with(|| Value::String("credential".into()));
         let prov = safe_provenance(result.get("provenance"), "legacy-credential")?;
+        let is_chrome_src = prov.get("source").and_then(Value::as_str) == Some("chrome-password-manager");
         result.insert("provenance".into(), Value::Object(prov));
+        let valid_sync = result
+            .get("chrome_sync_status")
+            .and_then(Value::as_str)
+            .filter(|s| CHROME_SYNC_STATUSES.contains(s))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if is_chrome_src {
+                    "synced".into()
+                } else {
+                    "pending".into()
+                }
+            });
+        result.insert("chrome_sync_status".into(), Value::String(valid_sync));
         let fallback_ts = result
             .get("updated_at")
             .cloned()
@@ -1867,6 +1882,12 @@ impl Broker {
         meta.insert("allowed_origins".into(), item["allowed_origins"].clone());
         meta.insert("allowed_purposes".into(), item["allowed_purposes"].clone());
         meta.insert("sensitivity".into(), json!("credential"));
+        meta.insert(
+            "chrome_sync_status".into(),
+            item.get("chrome_sync_status")
+                .cloned()
+                .unwrap_or_else(|| json!("pending")),
+        );
         meta.insert("provenance".into(), Value::Object(prov));
         meta.insert("created_at".into(), item["created_at"].clone());
         meta.insert("updated_at".into(), item["updated_at"].clone());
@@ -1921,6 +1942,19 @@ impl Broker {
         };
         let purposes = scope_purposes(entry.get("allowed_purposes"), "allowed_purposes")?;
         let prov = safe_provenance(entry.get("provenance"), "local-credential-vault")?;
+        let is_chrome_src = prov.get("source").and_then(Value::as_str) == Some("chrome-password-manager");
+        let chrome_sync_status = entry
+            .get("chrome_sync_status")
+            .and_then(Value::as_str)
+            .filter(|s| CHROME_SYNC_STATUSES.contains(s))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if is_chrome_src {
+                    "synced".into()
+                } else {
+                    "pending".into()
+                }
+            });
         let created_at = now_iso();
         let updated_at = now_iso();
         Ok(json!({
@@ -1933,6 +1967,7 @@ impl Broker {
             "allowed_origins": origins,
             "allowed_purposes": purposes,
             "sensitivity": "credential",
+            "chrome_sync_status": chrome_sync_status,
             "provenance": Value::Object(prov),
             "created_at": created_at,
             "updated_at": updated_at,
@@ -2617,7 +2652,7 @@ impl Broker {
         };
         if !CREDENTIAL_FILL_MODES.contains(&resolved_fill_mode.as_str()) {
             return Err(BrokerError::Invalid(
-                "fill_mode must be signup, password_change, or login".into(),
+                "fill_mode must be signup, password_change, login, or chrome_save".into(),
             ));
         }
 
@@ -2734,6 +2769,10 @@ impl Broker {
         entry.insert("allowed_origins".into(), json!(effective_origins));
         entry.insert("allowed_purposes".into(), json!(effective_purposes));
         entry.insert("sensitivity".into(), json!("credential"));
+        entry.insert(
+            "chrome_sync_status".into(),
+            json!(if dual_save_chrome { "pending" } else { "skipped" }),
+        );
         entry.insert("provenance".into(), Value::Object(safe_prov));
         let mut normalized = self.prepare_credential_record(&entry)?;
         if let Some(ref curr) = current
@@ -2808,8 +2847,16 @@ impl Broker {
         self.store
             .apply_changes(&writes, &deletes, &[audit], &[], false)?;
 
+        let export_cmd = if dual_save_chrome {
+            Value::String(format!(
+                "agent-autofill chrome passwords-export --credential-id {resolved_id} --confirm-export"
+            ))
+        } else {
+            Value::Null
+        };
         let chrome_dual_save = json!({
             "enabled": dual_save_chrome,
+            "status": if dual_save_chrome { "pending" } else { "skipped" },
             "mode": if issue_fill_handle && dual_save_chrome {
                 "extension_credential_store_and_native_prompt"
             } else if dual_save_chrome {
@@ -2817,15 +2864,25 @@ impl Broker {
             } else {
                 "disabled"
             },
+            "verify_command": "agent-autofill chrome passwords-status",
+            "export_command": export_cmd,
             "next_action": if issue_fill_handle && dual_save_chrome {
-                "Open the paired Agent Autofill Chrome extension on the signup/password-change page \
-                 and click Fill to inject the generated password from the one-time handle without \
-                 exposing plaintext to chat; confirm Chrome's Save Password prompt when offered."
+                format!(
+                    "Open the paired Agent Autofill Chrome extension on the signup/password-change page \
+                     and click Fill (or fill_mode='chrome_save' on any page of this origin) without exposing \
+                     plaintext to chat. If registering in an isolated browser or without the extension, run \
+                     'agent-autofill chrome passwords-export --credential-id {resolved_id} --confirm-export' \
+                     and import the 0600 CSV at chrome://password-manager/settings, then verify with \
+                     'agent-autofill chrome passwords-status'."
+                )
             } else if dual_save_chrome {
-                "Request an extension handle via request_credential(delivery='extension') to \
-                 fill without exposing plaintext, then confirm Chrome's native Save Password prompt."
+                format!(
+                    "Run 'agent-autofill chrome passwords-export --credential-id {resolved_id} --confirm-export' \
+                     and import the 0600 CSV at chrome://password-manager/settings (or confirm Chrome's native \
+                     Save Password prompt), then verify with 'agent-autofill chrome passwords-status'."
+                )
             } else {
-                "Credential stored in Agent Autofill only; Chrome dual-save was not requested."
+                "Credential stored in Agent Autofill only; Chrome dual-save was not requested.".into()
             },
         });
 

@@ -355,7 +355,7 @@ pub fn tools_catalog() -> Value {
                     "exclude_ambiguous": {"type": "boolean", "default": false},
                     "issue_fill_handle": {"type": "boolean", "default": true},
                     "expires_in": {"type": "integer", "minimum": 1, "maximum": 300, "default": 120},
-                    "fill_mode": {"type": "string", "enum": ["signup", "password_change", "login"]},
+                    "fill_mode": {"type": "string", "enum": ["signup", "password_change", "login", "chrome_save"]},
                     "dual_save_chrome": {"type": "boolean", "default": true},
                     "provenance": {"type": "object"}
                 }

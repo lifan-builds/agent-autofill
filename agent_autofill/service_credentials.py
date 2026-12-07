@@ -53,7 +53,8 @@ _PASSWORD_MAX_LENGTH = 128
 
 _PASSWORD_DEFAULT_LENGTH = 20
 
-_CREDENTIAL_FILL_MODES = {"signup", "password_change", "login"}
+_CREDENTIAL_FILL_MODES = {"signup", "password_change", "login", "chrome_save"}
+_CHROME_SYNC_STATUSES = {"pending", "synced", "skipped"}
 
 _SYSTEM_RANDOM = secrets.SystemRandom()
 
@@ -318,6 +319,7 @@ class _CredentialMixin:
             "allowed_origins": list(item["allowed_origins"]),
             "allowed_purposes": list(item["allowed_purposes"]),
             "sensitivity": "credential",
+            "chrome_sync_status": item["chrome_sync_status"],
             "provenance": _safe_provenance(
                 item.get("provenance"), default_source="legacy-credential"
             ),
@@ -357,6 +359,16 @@ class _CredentialMixin:
             else [normalized_origin]
         )
         purposes = _scope_purposes(entry.get("allowed_purposes"), "allowed_purposes")
+        provenance = _safe_provenance(
+            entry.get("provenance"), default_source="local-credential-vault"
+        )
+        raw_sync = entry.get("chrome_sync_status")
+        if isinstance(raw_sync, str) and raw_sync in _CHROME_SYNC_STATUSES:
+            chrome_sync_status = raw_sync
+        elif provenance.get("source") == "chrome-password-manager":
+            chrome_sync_status = "synced"
+        else:
+            chrome_sync_status = "pending"
         return {
             "credential_id": credential_id,
             "name": name,
@@ -367,9 +379,8 @@ class _CredentialMixin:
             "allowed_origins": origins,
             "allowed_purposes": purposes,
             "sensitivity": "credential",
-            "provenance": _safe_provenance(
-                entry.get("provenance"), default_source="local-credential-vault"
-            ),
+            "chrome_sync_status": chrome_sync_status,
+            "provenance": provenance,
             "created_at": now_iso(),
             "updated_at": now_iso(),
         }
@@ -403,9 +414,34 @@ class _CredentialMixin:
         result["provenance"] = _safe_provenance(
             result.get("provenance"), default_source="legacy-credential"
         )
+        raw_sync = result.get("chrome_sync_status")
+        if not isinstance(raw_sync, str) or raw_sync not in _CHROME_SYNC_STATUSES:
+            result["chrome_sync_status"] = (
+                "synced"
+                if result["provenance"].get("source") == "chrome-password-manager"
+                else "pending"
+            )
         result.setdefault("created_at", result.get("updated_at", now_iso()))
         result.setdefault("updated_at", result["created_at"])
         return result
+
+    def set_credential_chrome_sync_status(
+        self, credential_id: str, status: str
+    ) -> dict[str, Any]:
+        """Update only non-secret Chrome sync status metadata on an existing credential."""
+
+        if status not in _CHROME_SYNC_STATUSES:
+            raise BrokerError(
+                "chrome_sync_status must be pending, synced, or skipped"
+            )
+        raw = self.store.get("credential", credential_id)
+        if raw is None:
+            raise BrokerError(f"credential not found: {credential_id}")
+        updated = self._credential_defaults(credential_id, raw)
+        updated["chrome_sync_status"] = status
+        updated["updated_at"] = now_iso()
+        self.store.put("credential", credential_id, updated)
+        return self._credential_metadata(updated)
 
     def request_credential(
         self,
@@ -727,7 +763,9 @@ class _CredentialMixin:
         if fill_mode is not None and not isinstance(fill_mode, str):
             raise BrokerError("fill_mode must be a string")
         if resolved_fill_mode not in _CREDENTIAL_FILL_MODES:
-            raise BrokerError("fill_mode must be signup, password_change, or login")
+            raise BrokerError(
+                "fill_mode must be signup, password_change, login, or chrome_save"
+            )
 
         if record_id is not None or credential_id is not None:
             resolved_id = _entry_record_id(
@@ -835,6 +873,7 @@ class _CredentialMixin:
                 "allowed_origins": effective_origins,
                 "allowed_purposes": effective_purposes,
                 "sensitivity": "credential",
+                "chrome_sync_status": "pending" if dual_save_chrome else "skipped",
                 "provenance": safe_prov,
             }
         )
@@ -914,6 +953,7 @@ class _CredentialMixin:
 
         chrome_dual_save: dict[str, Any] = {
             "enabled": dual_save_chrome,
+            "status": "pending" if dual_save_chrome else "skipped",
             "mode": (
                 "extension_credential_store_and_native_prompt"
                 if issue_fill_handle and dual_save_chrome
@@ -921,13 +961,24 @@ class _CredentialMixin:
                 if dual_save_chrome
                 else "disabled"
             ),
+            "verify_command": "agent-autofill chrome passwords-status",
+            "export_command": (
+                f"agent-autofill chrome passwords-export --credential-id {resolved_id} --confirm-export"
+                if dual_save_chrome
+                else None
+            ),
             "next_action": (
                 "Open the paired Agent Autofill Chrome extension on the signup/password-change page "
-                "and click Fill to inject the generated password from the one-time handle without "
-                "exposing plaintext to chat; confirm Chrome's Save Password prompt when offered."
+                "and click Fill (or fill_mode='chrome_save' on any page of this origin) without exposing "
+                "plaintext to chat. If registering in an isolated browser or without the extension, run "
+                f"'agent-autofill chrome passwords-export --credential-id {resolved_id} --confirm-export' "
+                "and import the 0600 CSV at chrome://password-manager/settings, then verify with "
+                "'agent-autofill chrome passwords-status'."
                 if issue_fill_handle and dual_save_chrome
-                else "Request an extension handle via request_credential(delivery='extension') to "
-                "fill without exposing plaintext, then confirm Chrome's native Save Password prompt."
+                else "Run 'agent-autofill chrome passwords-export "
+                f"--credential-id {resolved_id} --confirm-export' and import the 0600 CSV at "
+                "chrome://password-manager/settings (or confirm Chrome's native Save Password prompt), "
+                "then verify with 'agent-autofill chrome passwords-status'."
                 if dual_save_chrome
                 else "Credential stored in Agent Autofill only; Chrome dual-save was not requested."
             ),

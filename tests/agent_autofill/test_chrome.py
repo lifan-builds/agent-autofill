@@ -608,3 +608,123 @@ def test_chrome_payment_cards_empty_nickname_with_billing_postal_code_and_cli_fl
     assert read["billing_postal_code"] == "94107"
 
 
+def test_chrome_password_sync_status_and_export_csv(tmp_path):
+    import csv
+    import os
+    import stat
+
+    from agent_autofill.chrome import (
+        ChromeImportError,
+        chrome_password_sync_status,
+        export_chrome_password_csv,
+    )
+
+    profile = tmp_path / "Default"
+    profile.mkdir()
+    # Chrome already has github.com / main-user in Login Data For Account, NOT alt-user.
+    db = sqlite3.connect(profile / "Login Data For Account")
+    db.execute(
+        "create table logins (origin_url text, username_value text, password_value blob, blacklisted_by_user integer)"
+    )
+    db.execute(
+        "insert into logins values (?, ?, ?, 0)",
+        ("https://github.com/login", "main-user", b"v10opaque"),
+    )
+    db.commit()
+    db.close()
+
+    broker = Broker(Store(tmp_path / "vault.db", key=b"k" * 32))
+    broker.create_agent("service:local")
+    broker.enable_trusted_local("service:local")
+
+    broker.put_credential(
+        "gh-main", "GitHub Main", "https://github.com", "main-user", "SyntheticMain!99"
+    )
+    gen = broker.generate_and_store_password(
+        "service:local",
+        "https://github.com/signup",
+        "alt-user",
+        name="GitHub Alt",
+        confirmed=True,
+        dual_save_chrome=True,
+    )
+    skipped = broker.generate_and_store_password(
+        "service:local",
+        "https://skip.example.test",
+        "skip-user",
+        confirmed=True,
+        dual_save_chrome=False,
+    )
+    assert gen["chrome_dual_save"]["status"] == "pending"
+    assert skipped["chrome_dual_save"]["status"] == "skipped"
+
+    status = chrome_password_sync_status(profile, broker, update_vault=True)
+    assert status["synced_count"] == 1
+    assert status["pending_count"] == 1
+    assert status["skipped_count"] == 1
+    assert status["synced"][0]["credential_id"] == "gh-main"
+    assert status["pending"][0]["credential_id"] == gen["credential_id"]
+    assert "SyntheticMain!99" not in str(status)
+
+    # Refuses export without explicit approval
+    with pytest.raises(ChromeImportError, match="explicit approval"):
+        export_chrome_password_csv(profile, broker, approved=False)
+
+    # Exports only pending credentials by default into a 0600 CSV without leaking password in result
+    out_csv = tmp_path / "pending.csv"
+    exported = export_chrome_password_csv(
+        profile, broker, output_path=out_csv, pending_only=True, approved=True
+    )
+    assert exported["status"] == "exported"
+    assert exported["exported_count"] == 1
+    assert exported["credential_ids"] == [gen["credential_id"]]
+    assert exported["import_url"] == "chrome://password-manager/settings"
+    if os.name != "nt":
+        assert stat.S_IMODE(out_csv.stat().st_mode) == 0o600
+
+    with out_csv.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 1
+    assert rows[0]["name"] == "GitHub Alt"
+    assert rows[0]["url"] == "https://github.com/signup"
+    assert rows[0]["username"] == "alt-user"
+    assert len(rows[0]["password"]) >= 20
+    assert rows[0]["password"] not in str(exported)
+
+
+def test_chrome_password_sync_status_paginates_past_100_and_matches_empty_username(tmp_path):
+    from agent_autofill.chrome import chrome_password_sync_status
+
+    profile = tmp_path / "Default"
+    profile.mkdir()
+    db = sqlite3.connect(profile / "Login Data")
+    db.execute(
+        "create table logins (origin_url text, username_value text, password_value blob, blacklisted_by_user integer)"
+    )
+    db.execute("insert into logins values (?, ?, ?, 0)", ("http://127.0.0.1:8080/", "", b"v10x"))
+    for i in range(105):
+        db.execute(
+            "insert into logins values (?, ?, ?, 0)",
+            (f"https://site-{i:03d}.example.test/login", f"u{i}", b"v10x"),
+        )
+    db.commit()
+    db.close()
+
+    broker = Broker(Store(tmp_path / "vault.db", key=b"p" * 32))
+    broker.put_credential("local-empty", "127.0.0.1", "http://127.0.0.1:8080/", "", "Synth!1")
+    for i in range(105):
+        broker.put_credential(
+            f"cred-{i:03d}", f"Site {i}", f"https://site-{i:03d}.example.test", f"u{i}", "Synth!1"
+        )
+    broker.put_credential(
+        "zzz-unsynced", "GitHub Alt", "https://github.com/signup", "lefthand-lab", "Synth!2"
+    )
+
+    status = chrome_password_sync_status(profile, broker, update_vault=True)
+    assert status["synced_count"] == 106
+    assert status["pending_count"] == 1
+    assert status["pending"][0]["credential_id"] == "zzz-unsynced"
+
+
+
+

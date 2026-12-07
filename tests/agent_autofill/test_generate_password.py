@@ -236,3 +236,30 @@ def test_generate_and_store_password_enforces_confirmation_and_grants_for_untrus
             allowed_origins=["https://fresh.example.test"],
             confirmed=True,
         )
+
+
+def test_generate_and_store_password_tracks_chrome_sync_and_chrome_save_mode():
+    broker = Broker(Store(":memory:", key=b"z" * 32))
+    broker.create_agent("service:local")
+    broker.enable_trusted_local("service:local")
+
+    saved = broker.generate_and_store_password(
+        "service:local",
+        "https://github.com/signup",
+        "lefthand-lab",
+        confirmed=True,
+        fill_mode="chrome_save",
+        dual_save_chrome=True,
+    )
+    assert saved["fill_handoff"]["fill_mode"] == "chrome_save"
+    assert saved["chrome_dual_save"]["status"] == "pending"
+    assert saved["chrome_dual_save"]["verify_command"] == "agent-autofill chrome passwords-status"
+    assert "--confirm-export" in saved["chrome_dual_save"]["export_command"]
+
+    listed = broker.list_credentials()
+    assert listed[0]["chrome_sync_status"] == "pending"
+
+    updated = broker.set_credential_chrome_sync_status(saved["credential_id"], "synced")
+    assert updated["chrome_sync_status"] == "synced"
+    assert broker.list_credentials()[0]["chrome_sync_status"] == "synced"
+

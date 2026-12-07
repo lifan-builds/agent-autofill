@@ -127,3 +127,38 @@ test('password_change mode skips current-password input and fills only new/confi
   assert.equal(f.pass[1].value, 'Synthetic!Rotated99');
   assert.equal(f.pass[2].value, 'Synthetic!Rotated99');
 });
+
+test('chrome_save mode stores credential via PasswordCredential without requiring password inputs', () => {
+  const stored = [];
+  const f = fixture({users: 0, passwords: 0});
+  f.sandbox.PasswordCredential = class PasswordCredential {
+    constructor(data) {
+      Object.assign(this, data);
+    }
+  };
+  f.sandbox.navigator = {
+    credentials: {
+      store(cred) {
+        stored.push(cred);
+        return Promise.resolve(cred);
+      },
+    },
+  };
+  assert.equal(
+    f.run('check', 'https://example.test', null, null, {fillMode: 'chrome_save'}).state,
+    'chrome_save',
+  );
+  const res = f.run(
+    'fill',
+    'https://example.test',
+    'lefthand-lab',
+    'Synthetic!SaveOnly99',
+    {fillMode: 'chrome_save', dualSaveChrome: true, label: 'GitHub Alt'},
+  );
+  assert.equal(res.state, 'chrome_saved');
+  assert.equal(res.chromeSaveRequested, true);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].id, 'lefthand-lab');
+  assert.equal(stored[0].password, 'Synthetic!SaveOnly99');
+  assert.equal(stored[0].name, 'GitHub Alt');
+});

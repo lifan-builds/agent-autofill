@@ -414,6 +414,46 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="remove credentials deleted from Chrome after approval",
     )
+    cps = cs.add_parser(
+        "passwords-status",
+        help="check which Agent Autofill credentials are synced to or missing from Chrome Password Manager",
+    )
+    cps.add_argument(
+        "--profile-dir",
+        help="optional Chrome user-data root; only its Default profile is used",
+    )
+    cps.add_argument(
+        "--no-update",
+        action="store_true",
+        help="report Chrome sync status without updating vault metadata",
+    )
+    cpe = cs.add_parser(
+        "passwords-export",
+        help="export unsynced or selected vault credentials to a 0600 Chrome Password Manager CSV",
+    )
+    cpe.add_argument(
+        "--profile-dir",
+        help="optional Chrome user-data root; only its Default profile is used",
+    )
+    cpe.add_argument(
+        "--credential-id",
+        action="append",
+        help="export only selected credential_id(s); repeat to select multiple",
+    )
+    cpe.add_argument(
+        "--all",
+        action="store_true",
+        help="export all non-skipped vault credentials instead of only those missing from Chrome",
+    )
+    cpe.add_argument(
+        "--output",
+        help="optional output CSV path (written 0600; defaults to a fresh secure temp file)",
+    )
+    cpe.add_argument(
+        "--confirm-export",
+        action="store_true",
+        help="required acknowledgement to write a temporary 0600 Chrome import CSV",
+    )
     cpc = cs.add_parser(
         "payment-cards",
         help="preview or import local Chrome payment cards through macOS Keychain",

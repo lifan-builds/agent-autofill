@@ -559,7 +559,7 @@ TOOLS = [
                 },
                 "fill_mode": {
                     "type": "string",
-                    "enum": ["signup", "password_change", "login"],
+                    "enum": ["signup", "password_change", "login", "chrome_save"],
                 },
                 "dual_save_chrome": {"type": "boolean", "default": True},
                 "provenance": {"type": "object"},

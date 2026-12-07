@@ -13,7 +13,7 @@ Live MCP schemas define tool names and parameter shapes; this covers behavioral 
 - **`request_credential(delivery, credential_id, ...)`:**
   - `delivery="direct"` returns only requested `field_ids` (`name`, `origin`, `username`, `password`, `note`) + `provenance`.
   - `delivery="extension"` omits `field_ids` and returns a short-lived origin-bound fill handle (`expires_in` 1–300 s; legacy equivalents: `request_credential_fields`, `request_credential_use`).
-- **`generate_and_store_password(origin, username, confirmed=True, ...)`:** Seals a strong Chrome-compatible password without exposing plaintext, and by default (`issue_fill_handle=True`, `dual_save_chrome=True`) returns a one-time extension handle (`fill_mode`: `signup` | `password_change` | `login`) with Chrome dual-save metadata. Pass `overwrite=True` only when replacing an existing credential.
+- **`generate_and_store_password(origin, username, confirmed=True, ...)`:** Seals a strong Chrome-compatible password without exposing plaintext, records `chrome_sync_status` (`pending` when `dual_save_chrome=True`, else `skipped`), and by default (`issue_fill_handle=True`, `dual_save_chrome=True`) returns a one-time extension handle (`fill_mode`: `signup` | `password_change` | `login` | `chrome_save`) plus `chrome_dual_save` verify/export commands (`agent-autofill chrome passwords-status`, `agent-autofill chrome passwords-export --credential-id <id> --confirm-export`). Pass `overwrite=True` only when replacing an existing credential.
 
 ## `write_records` vs. `update_record_scope`
 

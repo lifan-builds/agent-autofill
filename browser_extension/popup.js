@@ -235,7 +235,9 @@ async function refreshRequests() {
         ? " · new password"
         : request.fill_mode === "password_change"
           ? " · password change"
-          : "";
+          : request.fill_mode === "chrome_save"
+            ? " · save to Chrome"
+            : "";
       requestsInput.add(new Option(`${request.label} · ${request.agent_id} · ${request.purpose}${modeTag}`, String(index)));
     });
     detail.textContent = pendingRequests.length ? "Choose the account and purpose you approved." : "No current requests for this site. Ask your agent to request extension delivery, then refresh.";
@@ -306,6 +308,7 @@ fillButton.addEventListener("click", async () => {
     }
     const bridgeUrl = normalizeBridgeUrl(bridgeInput.value);
     const requestedFillMode = selected?.fill_mode || "login";
+    const isChromeSaveMode = requestedFillMode === "chrome_save";
     const isNewPasswordMode = requestedFillMode === "signup" || requestedFillMode === "password_change";
     const preflight = await pageCheck(
       checkedPage.tabId,
@@ -313,7 +316,7 @@ fillButton.addEventListener("click", async () => {
       "check",
       null,
       null,
-      isNewPasswordMode ? {fillMode: requestedFillMode} : undefined,
+      isNewPasswordMode || isChromeSaveMode ? {fillMode: requestedFillMode} : undefined,
     );
     if (!preflight.documentId) {
       throw new Error("The browser could not identify this document. Update Chrome and retry. No handle was consumed.");
@@ -334,12 +337,18 @@ fillButton.addEventListener("click", async () => {
       }
       return;
     }
-    const expectedPasswordState = isNewPasswordMode ? "signup_password" : "password";
+    const expectedPasswordState = isChromeSaveMode
+      ? "chrome_save"
+      : isNewPasswordMode
+        ? "signup_password"
+        : "password";
     if (preflight.state !== expectedPasswordState) {
       throw new Error(
-        isNewPasswordMode
-          ? `New-password fields are ${preflight.state || "unavailable"}. Open the signup or password-change form and retry. No handle was consumed.`
-          : `Login fields are ${preflight.state || "unavailable"}. Open a single existing-account login form and retry. No handle was consumed.`,
+        isChromeSaveMode
+          ? "Open any page on the matching origin to save this credential to Chrome Password Manager. No handle was consumed."
+          : isNewPasswordMode
+            ? `New-password fields are ${preflight.state || "unavailable"}. Open the signup or password-change form and retry. No handle was consumed.`
+            : `Login fields are ${preflight.state || "unavailable"}. Open a single existing-account login form and retry. No handle was consumed.`,
       );
     }
     const currentPage = await activeTabState();
@@ -395,16 +404,20 @@ fillButton.addEventListener("click", async () => {
       args: fillArgs,
     });
     const filled = result?.[0]?.result;
-    const okMessage = activeFillMode !== "login"
-      ? filled?.chromeSaveRequested
-        ? "New password filled and Chrome Password Manager save requested. Review the page before submitting."
-        : "New password filled. Review the page before submitting and confirm Chrome's Save Password prompt if offered."
-      : "Login filled. Review the page before submitting.";
+    const isSavedOnly = filled?.state === "chrome_saved";
+    const okMessage = isSavedOnly
+      ? "Chrome Password Manager save requested. Confirm Chrome's Save Password prompt."
+      : activeFillMode !== "login"
+        ? filled?.chromeSaveRequested
+          ? "New password filled and Chrome Password Manager save requested. Review the page before submitting."
+          : "New password filled. Review the page before submitting and confirm Chrome's Save Password prompt if offered."
+        : "Login filled. Review the page before submitting.";
+    const succeeded = filled?.state === "filled" || isSavedOnly;
     setStatus(
-      filled?.state === "filled"
+      succeeded
         ? okMessage
         : "The page changed after delivery. Request a fresh handoff and retry; nothing was submitted.",
-      filled?.state === "filled" ? "ok" : "warn",
+      succeeded ? "ok" : "warn",
     );
   } catch (error) {
     setStatus(
