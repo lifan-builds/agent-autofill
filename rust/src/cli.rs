@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
+
+//! Zero-bloat CLI for `agent-autofill-rs` (`serve`, `status`, `doctor`, `peer-check`).
+
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::broker::Broker;
+use crate::error::BrokerError;
+use crate::keychain::{KeyringProvider, home_dir};
+use crate::local::{database_key_name, default_database_path};
+use crate::mcp::{ATTRIBUTION, PACKAGE_VERSION, ServerTarget, serve_io};
+use crate::peer_auth::{default_fmu_socket_path, verify_fmu_socket};
+use crate::scope::parse_iso_datetime;
+use crate::storage::Store;
+
+fn print_version() {
+    println!(
+        "agent-autofill-rs {PACKAGE_VERSION}\n{ATTRIBUTION}\nLicense: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)"
+    );
+}
+
+fn print_help() {
+    println!(
+        "usage: agent-autofill-rs [--db PATH] [--version] [--help] <command> [options]
+
+Local-first personal information broker (native Rust binary).
+Values stay encrypted locally with zeroize-on-drop memory protection.
+
+commands:
+  serve [--service NAME] [--key-name NAME]   run the native stdio JSON-lines MCP server
+  status [--task TASK] [--json]              show value-free vault readiness summary
+  doctor [--task TASK] [--json]              diagnose vault, Keychain, grants, and fmu-ax peer auth
+  peer-check [--socket PATH]                 verify fmu-ax Unix socket peer UID/PID via LOCAL_PEERPID"
+    );
+}
+
+fn probe_chrome_default_profile() -> (usize, &'static str) {
+    let default_dir = if cfg!(target_os = "macos") {
+        home_dir().join("Library/Application Support/Google/Chrome/Default")
+    } else {
+        home_dir().join(".config/google-chrome/Default")
+    };
+    if default_dir.is_dir() {
+        (1, "available")
+    } else {
+        (0, "not-found")
+    }
+}
+
+fn probe_fmu_socket_status() -> Value {
+    let sock = default_fmu_socket_path();
+    match verify_fmu_socket(&sock) {
+        Ok(creds) => json!({
+            "status": "ready",
+            "socket_path": creds.socket_path,
+            "peer_uid": creds.peer_uid,
+            "peer_pid": creds.peer_pid,
+            "peer_executable": creds.peer_executable,
+            "same_user": creds.same_user,
+        }),
+        Err(err) => json!({
+            "status": "unavailable",
+            "socket_path": sock.to_string_lossy(),
+            "detail": err.to_string(),
+        }),
+    }
+}
+
+fn grant_attention(grants: &[Value]) -> Value {
+    let now = Utc::now();
+    let mut revoked = 0usize;
+    let mut expired = 0usize;
+    let mut expiring = 0usize;
+    let mut invalid_expiry = 0usize;
+    for g in grants {
+        if g.get("revoked").and_then(Value::as_bool) == Some(true) {
+            revoked += 1;
+            continue;
+        }
+        let Some(exp) = g
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_datetime)
+        else {
+            invalid_expiry += 1;
+            continue;
+        };
+        if exp <= now {
+            expired += 1;
+        } else if exp - now <= Duration::hours(24) {
+            expiring += 1;
+        }
+    }
+    json!({
+        "revoked": revoked,
+        "expired": expired,
+        "expiring_24h": expiring,
+        "invalid_expiry": invalid_expiry,
+    })
+}
+
+pub fn build_status_snapshot(
+    db: Option<&str>,
+    task: &str,
+    keyring: Option<Arc<KeyringProvider>>,
+) -> Result<Value, BrokerError> {
+    if !matches!(task, "profile" | "login" | "email" | "messages") {
+        return Err(BrokerError::Invalid("unknown readiness task".into()));
+    }
+    let provider = keyring.unwrap_or_else(|| Arc::new(KeyringProvider::system()));
+    let path = default_database_path(db);
+    let key_name = database_key_name(&path);
+    let fmu_peer = probe_fmu_socket_status();
+    let (chrome_profiles, chrome_status) = probe_chrome_default_profile();
+    let messages_status = if fmu_peer.get("status").and_then(Value::as_str) == Some("ready") {
+        "available"
+    } else {
+        "unavailable"
+    };
+
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let open_result = Store::open_with_provider(&path, &provider, &key_name).and_then(Broker::new);
+    match open_result {
+        Err(err) => {
+            let (code, os_status, next_action) = match &err {
+                BrokerError::CredentialStore(cs) => (
+                    Some(cs.code),
+                    cs.os_status,
+                    cs.next_action.clone(),
+                ),
+                _ => (
+                    None,
+                    None,
+                    "Unlock the login Keychain and rerun this command in a host process with Keychain access".into(),
+                ),
+            };
+            let mut kc = serde_json::Map::new();
+            kc.insert("status".into(), json!("needs-attention"));
+            kc.insert("summary".into(), json!(err.to_string()));
+            kc.insert("next_action".into(), json!(next_action));
+            if let Some(c) = code {
+                kc.insert("code".into(), json!(c));
+            }
+            if let Some(s) = os_status {
+                kc.insert("os_status".into(), json!(s));
+            }
+            Ok(json!({
+                "status": "needs-attention",
+                "task": task,
+                "installation": {
+                    "runtime": "rust",
+                    "version": PACKAGE_VERSION,
+                    "executable": exe_path,
+                },
+                "broker": {
+                    "status": "unavailable",
+                    "summary": "The encrypted local broker could not be opened",
+                    "database": path.to_string_lossy(),
+                },
+                "inventory_status": "unknown",
+                "keychain": Value::Object(kc),
+                "next_action": next_action,
+                "stored": {
+                    "sources": null,
+                    "profile_fields": null,
+                    "profile_groups": null,
+                    "credentials": null,
+                    "financial_records": null,
+                    "agents": null,
+                    "active_grants": null,
+                    "recent_activity": null,
+                },
+                "attention": [next_action],
+                "local_sources": {
+                    "chrome_profiles": chrome_profiles,
+                    "chrome_status": chrome_status,
+                    "messages_status": messages_status,
+                    "fmu_peer": fmu_peer,
+                },
+            }))
+        }
+        Ok(broker) => {
+            let sources = broker.list_sources(None, None, None)?;
+            let agents = broker.list_agents()?;
+            let grants = broker.list_grants()?;
+            let g_attn = grant_attention(&grants);
+            let active_grants = grants
+                .iter()
+                .filter(|g| g.get("active").and_then(Value::as_bool) == Some(true))
+                .count();
+            let profile_fields = broker.store().count("profile")?;
+            let profile_groups = broker.list_profile_groups()?.len();
+            let credentials = broker.store().count("credential")?;
+            let financial_records = broker.store().count("financial")?;
+            let audits = broker.store().audits()?;
+            let recent_activity = audits.len().min(20);
+            let revoked_agents = agents
+                .iter()
+                .filter(|a| a.get("revoked").and_then(Value::as_bool) == Some(true))
+                .count();
+
+            let keychain = match provider.check_available() {
+                Ok(()) => json!({
+                    "status": "ready",
+                    "summary": "The operating-system credential store is available",
+                    "next_action": "",
+                }),
+                Err(err) => json!({
+                    "status": "needs-attention",
+                    "summary": err.to_string(),
+                    "next_action": "Unlock the login Keychain and rerun Agent Autofill in a host process with Keychain access",
+                }),
+            };
+
+            let mut attention: Vec<String> = Vec::new();
+            if keychain.get("status").and_then(Value::as_str) != Some("ready")
+                && let Some(na) = keychain.get("next_action").and_then(Value::as_str)
+            {
+                attention.push(na.to_string());
+            }
+            if !agents
+                .iter()
+                .any(|a| a.get("revoked").and_then(Value::as_bool) != Some(true))
+            {
+                attention.push(
+                    "Create an agent identity with agent-create before connecting a consumer".into(),
+                );
+            }
+            if task == "profile" && profile_fields == 0 {
+                attention.push(
+                    "Add a profile field with profile add when a local value is needed".into(),
+                );
+            }
+            if task == "login" && credentials == 0 {
+                attention.push(
+                    "Add one website credential through the approved local import flow".into(),
+                );
+            }
+            if matches!(task, "email" | "messages")
+                && !sources
+                    .iter()
+                    .any(|s| s.get("kind").and_then(Value::as_str) == Some(task))
+            {
+                attention.push(format!(
+                    "Run setup to connect the {task} source needed for this task"
+                ));
+            }
+
+            let status = if attention.is_empty() {
+                "ready"
+            } else {
+                "needs-attention"
+            };
+            let next_action = attention
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "The local broker is ready for reviewed reads".into());
+
+            Ok(json!({
+                "task": task,
+                "installation": {
+                    "runtime": "rust",
+                    "version": PACKAGE_VERSION,
+                    "executable": exe_path,
+                },
+                "readiness_scope": "Local prerequisites only; the task still needs authorized access",
+                "status": status,
+                "next_action": next_action,
+                "broker": {
+                    "status": "ready",
+                    "summary": "Encrypted local broker opened successfully",
+                    "database": path.to_string_lossy(),
+                },
+                "keychain": keychain,
+                "stored": {
+                    "sources": sources.len(),
+                    "profile_fields": profile_fields,
+                    "profile_groups": profile_groups,
+                    "credentials": credentials,
+                    "financial_records": financial_records,
+                    "agents": agents.len(),
+                    "active_grants": active_grants,
+                    "recent_activity": recent_activity,
+                },
+                "agents": {
+                    "configured": agents.len(),
+                    "revoked": revoked_agents,
+                },
+                "grants": {
+                    "active": active_grants,
+                    "expired": g_attn["expired"],
+                    "expiring_24h": g_attn["expiring_24h"],
+                    "invalid_expiry": g_attn["invalid_expiry"],
+                    "revoked": g_attn["revoked"],
+                },
+                "attention": attention,
+                "local_sources": {
+                    "chrome_profiles": chrome_profiles,
+                    "chrome_status": chrome_status,
+                    "messages_status": messages_status,
+                    "fmu_peer": fmu_peer,
+                },
+            }))
+        }
+    }
+}
+
+fn print_status_human(snapshot: &Value, title: &str) {
+    println!(
+        "{title}: {}",
+        snapshot
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    );
+    if let Some(inst) = snapshot.get("installation").and_then(Value::as_object) {
+        println!(
+            "Runtime: {} {}",
+            inst.get("runtime").and_then(Value::as_str).unwrap_or("rust"),
+            inst.get("version").and_then(Value::as_str).unwrap_or(PACKAGE_VERSION)
+        );
+    }
+    println!(
+        "Next action: {}",
+        snapshot
+            .get("next_action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    );
+    println!("Summary is metadata-only; stored values and secrets are omitted.");
+    if let Some(b) = snapshot.get("broker").and_then(Value::as_object) {
+        println!(
+            "Broker: {}",
+            b.get("summary").and_then(Value::as_str).unwrap_or("")
+        );
+    }
+    if let Some(k) = snapshot.get("keychain").and_then(Value::as_object) {
+        println!(
+            "Keychain: {}",
+            k.get("summary").and_then(Value::as_str).unwrap_or("")
+        );
+    }
+    if snapshot
+        .get("broker")
+        .and_then(|b| b.get("status"))
+        .and_then(Value::as_str)
+        == Some("unavailable")
+    {
+        println!(
+            "Inventory: unknown because the broker could not open; saved data was not counted."
+        );
+        return;
+    }
+    if let Some(s) = snapshot.get("stored").and_then(Value::as_object) {
+        println!(
+            "Stored: {} profile fields, {} credentials, {} financial records, {} agents, {} active grants",
+            s.get("profile_fields").and_then(Value::as_u64).unwrap_or(0),
+            s.get("credentials").and_then(Value::as_u64).unwrap_or(0),
+            s.get("financial_records").and_then(Value::as_u64).unwrap_or(0),
+            s.get("agents").and_then(Value::as_u64).unwrap_or(0),
+            s.get("active_grants").and_then(Value::as_u64).unwrap_or(0),
+        );
+    }
+}
+
+pub fn run_cli(args: Vec<String>) -> i32 {
+    let mut db: Option<String> = None;
+    let mut idx = 1usize;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return 0;
+            }
+            "-V" | "--version" => {
+                print_version();
+                return 0;
+            }
+            "--db" => {
+                if idx + 1 >= args.len() {
+                    eprintln!("error: --db requires a path");
+                    return 2;
+                }
+                db = Some(args[idx + 1].clone());
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+
+    if idx >= args.len() {
+        print_help();
+        return 0;
+    }
+
+    let cmd = args[idx].as_str();
+    idx += 1;
+
+    match cmd {
+        "serve" => {
+            let mut key_name: Option<String> = None;
+            let mut service: Option<String> = None;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--db" if idx + 1 < args.len() => {
+                        db = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--key-name" if idx + 1 < args.len() => {
+                        key_name = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--service" if idx + 1 < args.len() => {
+                        service = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "-h" | "--help" => {
+                        println!(
+                            "usage: agent-autofill-rs serve [--db PATH] [--key-name NAME] [--service NAME]"
+                        );
+                        return 0;
+                    }
+                    other => {
+                        eprintln!("error: unknown serve argument: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let mut target = ServerTarget::lazy(db, key_name, service, None);
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            if let Err(err) = serve_io(stdin.lock(), stdout.lock(), &mut target) {
+                eprintln!("server I/O error: {err}");
+                return 1;
+            }
+            0
+        }
+        "status" | "doctor" | "quickstart" => {
+            let mut task = "profile".to_string();
+            let mut as_json = false;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--db" if idx + 1 < args.len() => {
+                        db = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--task" if idx + 1 < args.len() => {
+                        task = args[idx + 1].clone();
+                        idx += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        idx += 1;
+                    }
+                    "-h" | "--help" => {
+                        println!(
+                            "usage: agent-autofill-rs {cmd} [--db PATH] [--task profile|login|email|messages] [--json]"
+                        );
+                        return 0;
+                    }
+                    other => {
+                        eprintln!("error: unknown {cmd} argument: {other}");
+                        return 2;
+                    }
+                }
+            }
+            match build_status_snapshot(db.as_deref(), &task, None) {
+                Ok(snapshot) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&snapshot).unwrap());
+                    } else {
+                        let title = if cmd == "doctor" {
+                            "Agent Autofill doctor"
+                        } else {
+                            "Agent Autofill status"
+                        };
+                        print_status_human(&snapshot, title);
+                    }
+                    0
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    1
+                }
+            }
+        }
+        "peer-check" => {
+            let mut sock_path: Option<PathBuf> = None;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--socket" if idx + 1 < args.len() => {
+                        sock_path = Some(PathBuf::from(&args[idx + 1]));
+                        idx += 2;
+                    }
+                    "-h" | "--help" => {
+                        println!("usage: agent-autofill-rs peer-check [--socket PATH]");
+                        return 0;
+                    }
+                    other => {
+                        eprintln!("error: unknown peer-check argument: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let target = sock_path.unwrap_or_else(default_fmu_socket_path);
+            match verify_fmu_socket(&target) {
+                Ok(creds) => {
+                    println!("{}", serde_json::to_string_pretty(&creds).unwrap());
+                    0
+                }
+                Err(err) => {
+                    let out = json!({
+                        "verified": false,
+                        "socket_path": target.to_string_lossy(),
+                        "error": err.to_string(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("error: unknown command '{other}'. Run with --help for usage.");
+            2
+        }
+    }
+}

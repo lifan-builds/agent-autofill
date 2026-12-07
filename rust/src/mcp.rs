@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
+
+//! Native JSON-lines stdio MCP server matching Python `agent_autofill/server.py`.
+
+use serde_json::{Map, Value, json};
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+
+use crate::broker::Broker;
+use crate::error::BrokerError;
+use crate::keychain::KeyringProvider;
+use crate::local::{LocalConnection, connect_service, database_key_name, default_database_path};
+use crate::storage::Store;
+
+pub const ATTRIBUTION: &str =
+    "Based on Agent Autofill by lifan-builds (https://github.com/lifan-builds/agent-autofill)";
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const UNAUTHENTICATED_TOOLS: &[&str] = &[
+    "list_sources",
+    "list_profile_fields",
+    "list_profile_groups",
+];
+
+pub fn tools_catalog() -> Value {
+    Value::Array(vec![
+        json!({
+            "name": "write_context",
+            "description": "Store a revisioned contextual bundle, document, preference or observation. Bundle meanings and defaults require exact user confirmation plus profile.write grants.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind", "record_id", "data", "expected_revision", "target_origin", "purpose"],
+                "properties": {
+                    "kind": {"enum": ["bundle", "document", "preference", "observation"]},
+                    "record_id": {"type": "string"},
+                    "expected_revision": {"type": "integer", "minimum": 0},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "confirmed": {"type": "boolean", "default": false},
+                    "shared": {"type": "boolean", "default": false},
+                    "restore_revision": {"type": "integer", "minimum": 1},
+                    "profile_entries": {"type": "array", "maxItems": 100, "items": {"type": "object"}},
+                    "data": {"type": "object"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_task_context",
+            "description": "Retrieve authorized contextual bundles and bounded supporting notes without profile values.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_origin", "purpose", "requested_fields"],
+                "properties": {
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "requested_fields": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "string"}},
+                    "subject": {"type": "string"},
+                    "role": {"type": "string"},
+                    "selected_bundle_id": {"type": "string"},
+                    "task_summary": {"type": "string", "maxLength": 500},
+                    "field_label": {"type": "string", "maxLength": 120},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_sources",
+            "description": "List bounded configured source metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                }
+            }
+        }),
+        json!({
+            "name": "list_profile_fields",
+            "description": "List bounded profile metadata without values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "category": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0}
+                }
+            }
+        }),
+        json!({
+            "name": "list_profile_groups",
+            "description": "List metadata-only profile/address groups with bounded disambiguation summaries, field types, and fields_by_type mappings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "list_credentials",
+            "description": "List bounded credential metadata without secrets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "query": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "username_hint": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0}
+                }
+            }
+        }),
+        json!({
+            "name": "match_credentials",
+            "description": "Find credential metadata for an exact site host or same registrable domain without returning secrets.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_origin"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "username_hint": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0}
+                }
+            }
+        }),
+        json!({
+            "name": "request_profile_fields",
+            "description": "Read selected profile values; optionally constrained to a profile group_id or fresh contextual bundle_id.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["field_ids"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "field_ids": {"type": "array", "items": {"type": "string"}},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "group_id": {"type": "string"},
+                    "bundle_id": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "match_form_fields",
+            "description": "Build a value-free ranked record table for an acting LLM.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["fields"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "fields": {"type": "array", "items": {"type": "object"}},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "record_form_mapping_feedback",
+            "description": "Store a value-free, origin- and purpose-scoped mapping choice after a user-confirmed outcome.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_origin", "purpose", "field_label", "selected_field_ids", "confirmed"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "field_label": {"type": "string"},
+                    "selected_field_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100},
+                    "group_id": {"type": "string"},
+                    "outcome": {"type": "string", "enum": ["accepted", "corrected"]},
+                    "confirmed": {"type": "boolean", "const": true}
+                }
+            }
+        }),
+        json!({
+            "name": "list_financial_records",
+            "description": "List bounded payment and financial metadata without values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "query": {"type": "string"},
+                    "is_default": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0}
+                }
+            }
+        }),
+        json!({
+            "name": "match_financial_records",
+            "description": "Match payment metadata by hints, query, default status, or a four/five-digit card_suffix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "matching_hints": {"type": "object"},
+                    "card_suffix": {"type": "string", "pattern": "^[0-9]{4,5}$"},
+                    "query": {"type": "string"},
+                    "is_default": {"type": "boolean"}
+                }
+            }
+        }),
+        json!({
+            "name": "write_records",
+            "description": "Persist explicitly confirmed profile, credential, or financial records.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_origin", "purpose", "confirmed", "entries"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "confirmed": {"type": "boolean", "const": true},
+                    "entries": {"type": "array", "items": {"type": "object"}}
+                }
+            }
+        }),
+        json!({
+            "name": "update_record_scope",
+            "description": "Update scopes, default payment-card status, matching hints, or profile group disambiguation while preserving encrypted secrets.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["confirmed"],
+                "additionalProperties": false,
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "confirmed": {"type": "boolean", "const": true},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "record_type": {"type": "string", "enum": ["profile", "credential", "financial"]},
+                    "record_id": {"type": "string"},
+                    "credential_id": {"type": "string"},
+                    "field_id": {"type": "string"},
+                    "group_id": {"type": "string"},
+                    "allowed_origins": {"type": "array", "items": {"type": "string"}},
+                    "allowed_purposes": {"type": "array", "items": {"type": "string"}},
+                    "is_default": {"type": "boolean"},
+                    "matching_hints": {"type": "object"},
+                    "display_name": {"type": "string"},
+                    "name": {"type": "string"},
+                    "origin": {"type": "string"},
+                    "username": {"type": "string"},
+                    "note": {"type": "string"},
+                    "group_label": {"type": "string"},
+                    "is_primary": {"type": "boolean"},
+                    "category": {"type": "string"},
+                    "sensitivity": {"type": "string"},
+                    "provenance": {"type": "object"},
+                    "entries": {"type": "array", "items": {"type": "object"}}
+                }
+            }
+        }),
+        json!({
+            "name": "request_credential_fields",
+            "description": "Read selected credential fields; local services may omit workflow scope.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["credential_id", "field_ids"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "credential_id": {"type": "string"},
+                    "field_ids": {"type": "array", "items": {"type": "string"}},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "request_credential",
+            "description": "Choose direct selected-field delivery or an origin-bound extension handle.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["delivery", "credential_id"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "delivery": {"type": "string", "enum": ["direct", "extension"]},
+                    "credential_id": {"type": "string"},
+                    "field_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "expires_in": {"type": "integer", "minimum": 1, "maximum": 300}
+                }
+            }
+        }),
+        json!({
+            "name": "request_credential_use",
+            "description": "Request a short-lived origin-bound handle; the password is never returned.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["credential_id", "target_origin", "purpose"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "credential_id": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "expires_in": {"type": "integer"}
+                }
+            }
+        }),
+        json!({
+            "name": "request_financial_fields",
+            "description": "Read selected payment or financial fields; local services may omit workflow scope.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["record_id", "field_ids"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "record_id": {"type": "string"},
+                    "field_ids": {"type": "array", "items": {"type": "string"}},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "generate_and_store_password",
+            "description": "Generate a Chrome-compatible strong password locally, save it directly to the encrypted vault, and optionally issue a one-time extension fill handle. Never returns plaintext.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["origin", "username", "confirmed"],
+                "additionalProperties": false,
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "origin": {"type": "string"},
+                    "username": {"type": "string"},
+                    "confirmed": {"type": "boolean", "const": true},
+                    "name": {"type": "string"},
+                    "record_id": {"type": "string"},
+                    "credential_id": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string", "default": "signup"},
+                    "allowed_origins": {"type": "array", "items": {"type": "string"}},
+                    "allowed_purposes": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string"},
+                    "overwrite": {"type": "boolean", "default": false},
+                    "length": {"type": "integer", "minimum": 8, "maximum": 128, "default": 20},
+                    "include_uppercase": {"type": "boolean", "default": true},
+                    "include_lowercase": {"type": "boolean", "default": true},
+                    "include_digits": {"type": "boolean", "default": true},
+                    "include_symbols": {"type": "boolean", "default": true},
+                    "symbols": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "exclude_ambiguous": {"type": "boolean", "default": false},
+                    "issue_fill_handle": {"type": "boolean", "default": true},
+                    "expires_in": {"type": "integer", "minimum": 1, "maximum": 300, "default": 120},
+                    "fill_mode": {"type": "string", "enum": ["signup", "password_change", "login"]},
+                    "dual_save_chrome": {"type": "boolean", "default": true},
+                    "provenance": {"type": "object"}
+                }
+            }
+        }),
+    ])
+}
+
+fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_context"
+            | "get_task_context"
+            | "list_sources"
+            | "list_profile_fields"
+            | "list_profile_groups"
+            | "match_form_fields"
+            | "record_form_mapping_feedback"
+            | "list_credentials"
+            | "match_credentials"
+            | "list_financial_records"
+            | "match_financial_records"
+            | "write_records"
+            | "update_record_scope"
+            | "request_profile_fields"
+            | "request_credential_fields"
+            | "request_credential"
+            | "request_credential_use"
+            | "request_financial_fields"
+            | "generate_and_store_password"
+    )
+}
+
+pub fn dispatch_tool(
+    broker: &Broker,
+    name: &str,
+    mut params: Map<String, Value>,
+    bound_identity: Option<(&str, &str)>,
+) -> Result<Value, BrokerError> {
+    let requested_agent = params
+        .remove("agent_id")
+        .and_then(|v| v.as_str().map(ToString::to_string));
+    let requested_token = params
+        .remove("agent_token")
+        .and_then(|v| v.as_str().map(ToString::to_string));
+
+    let (agent, token): (String, Option<String>) = if let Some((bound_agent, bound_tok)) = bound_identity {
+        (bound_agent.to_string(), Some(bound_tok.to_string()))
+    } else {
+        let env_tok = std::env::var("AGENT_AUTOFILL_AGENT_TOKEN").ok();
+        (
+            requested_agent.unwrap_or_else(|| "local-agent".into()),
+            requested_token.or(env_tok),
+        )
+    };
+
+    if !UNAUTHENTICATED_TOOLS.contains(&name)
+        && !broker.authenticate_agent(&agent, token.as_deref())?
+    {
+        return Err(BrokerError::Invalid("agent authentication failed".into()));
+    }
+
+    match name {
+        "write_context" => broker.write_context(&agent, &params),
+        "get_task_context" => broker.get_task_context(&agent, &params),
+        "list_sources" => Ok(Value::Array(broker.list_sources(
+            params.get("kind"),
+            params.get("query"),
+            params.get("limit"),
+        )?)),
+        "list_profile_fields" => Ok(Value::Array(broker.list_profile_fields(
+            params.get("category"),
+            params.get("query"),
+            params.get("limit"),
+            params.get("offset"),
+        )?)),
+        "list_profile_groups" => Ok(Value::Array(
+            broker
+                .list_profile_groups()?
+                .into_iter()
+                .map(Value::Object)
+                .collect(),
+        )),
+        "match_form_fields" => Ok(Value::Array(broker.match_form_fields(
+            params.get("fields"),
+            params.get("limit"),
+            params.get("target_origin"),
+            params.get("purpose"),
+        )?)),
+        "record_form_mapping_feedback" => broker.record_form_mapping_feedback(&agent, &params),
+        "list_credentials" => Ok(Value::Array(broker.list_credentials(&params)?)),
+        "match_credentials" => Ok(Value::Array(broker.match_credentials(
+            params.get("target_origin"),
+            params.get("username_hint"),
+            params.get("limit"),
+            params.get("offset"),
+        )?)),
+        "list_financial_records" => Ok(Value::Array(broker.list_financial_records(&params)?)),
+        "match_financial_records" => Ok(Value::Array(broker.match_financial_records(&params)?)),
+        "write_records" => broker.write_records(&agent, &params),
+        "update_record_scope" => broker.update_record_scope(&agent, &params),
+        "request_profile_fields" => broker.request_profile_fields(&agent, &params),
+        "request_credential_fields" => broker.request_credential_fields(&agent, &params),
+        "request_credential" => broker.request_credential(&agent, &params),
+        "request_credential_use" => {
+            let cid = params
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| BrokerError::Invalid("credential_id is required".into()))?;
+            let to = params
+                .get("target_origin")
+                .and_then(Value::as_str)
+                .ok_or_else(|| BrokerError::Invalid("target_origin is required".into()))?;
+            let purpose = params
+                .get("purpose")
+                .and_then(Value::as_str)
+                .ok_or_else(|| BrokerError::Invalid("purpose is required".into()))?;
+            let expires_in = params
+                .get("expires_in")
+                .and_then(Value::as_i64)
+                .unwrap_or(60);
+            broker.request_credential_use(&agent, cid, to, purpose, expires_in)
+        }
+        "request_financial_fields" => broker.request_financial_fields(&agent, &params),
+        "generate_and_store_password" => broker.generate_and_store_password(&agent, &params),
+        _ => Err(BrokerError::Invalid(format!("unknown method: {name}"))),
+    }
+}
+
+pub type BoundIdentity<'a> = (&'a str, &'a str);
+
+pub enum ServerTarget {
+    Lazy {
+        db: Option<String>,
+        key_name: Option<String>,
+        service: Option<String>,
+        keyring: Option<Arc<KeyringProvider>>,
+        opened_conn: Option<Box<LocalConnection>>,
+        opened_broker: Option<Box<Broker>>,
+    },
+    Direct {
+        broker: Box<Broker>,
+        bound_identity: Option<(String, String)>,
+    },
+}
+
+impl ServerTarget {
+    pub fn lazy(
+        db: Option<String>,
+        key_name: Option<String>,
+        service: Option<String>,
+        keyring: Option<Arc<KeyringProvider>>,
+    ) -> Self {
+        Self::Lazy {
+            db,
+            key_name,
+            service,
+            keyring,
+            opened_conn: None,
+            opened_broker: None,
+        }
+    }
+
+    pub fn direct(broker: Broker, bound_identity: Option<(String, String)>) -> Self {
+        Self::Direct {
+            broker: Box::new(broker),
+            bound_identity,
+        }
+    }
+
+    fn ensure_broker(&mut self) -> Result<(&Broker, Option<BoundIdentity<'_>>), BrokerError> {
+        match self {
+            Self::Direct {
+                broker,
+                bound_identity,
+            } => Ok((
+                broker,
+                bound_identity
+                    .as_ref()
+                    .map(|(a, t)| (a.as_str(), t.as_str())),
+            )),
+            Self::Lazy {
+                db,
+                key_name,
+                service,
+                keyring,
+                opened_conn,
+                opened_broker,
+            } => {
+                if opened_conn.is_none() && opened_broker.is_none() {
+                    if let Some(svc) = service.as_deref() {
+                        *opened_conn = Some(Box::new(connect_service(
+                            svc,
+                            db.as_deref(),
+                            keyring.clone(),
+                        )?));
+                    } else {
+                        let provider = keyring
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(KeyringProvider::system()));
+                        let path = default_database_path(db.as_deref());
+                        let kname = key_name
+                            .clone()
+                            .unwrap_or_else(|| database_key_name(&path));
+                        let store = Store::open_with_provider(&path, &provider, &kname)?;
+                        *opened_broker = Some(Box::new(Broker::new(store)?));
+                    }
+                }
+                if let Some(conn) = opened_conn.as_deref() {
+                    return Ok((
+                        &conn.broker,
+                        Some((conn.agent_id.as_str(), conn.token.expose())),
+                    ));
+                }
+                Ok((opened_broker.as_deref().unwrap(), None))
+            }
+        }
+    }
+}
+
+pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Value> {
+    let mut req_id: Value = Value::Null;
+    let parsed: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32000,
+                    "type": "JSONDecodeError",
+                    "message": "Request failed; backend details were withheld",
+                }
+            }));
+        }
+    };
+
+    let outcome: Result<Option<Value>, BrokerError> = (|| {
+        let req = parsed
+            .as_object()
+            .ok_or_else(|| BrokerError::Invalid("request must be an object".into()))?;
+        if let Some(id_val) = req.get("id")
+            && !id_val.is_null()
+        {
+            if !(id_val.is_string() || (id_val.is_i64() && !id_val.is_boolean())) {
+                return Err(BrokerError::Invalid(
+                    "request id must be a string or integer".into(),
+                ));
+            }
+            req_id = id_val.clone();
+        }
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrokerError::Invalid("method must be a string".into()))?;
+
+        let params: Map<String, Value> = match req.get("params") {
+            None => Map::new(),
+            Some(v) => v
+                .as_object()
+                .ok_or_else(|| BrokerError::Invalid("params must be an object".into()))?
+                .clone(),
+        };
+
+        if method.starts_with("notifications/") {
+            return Ok(None);
+        }
+
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {"listChanged": false},
+                    "resources": {"listChanged": false},
+                    "prompts": {"listChanged": false},
+                },
+                "serverInfo": {
+                    "name": "agent-autofill",
+                    "title": ATTRIBUTION,
+                    "version": PACKAGE_VERSION,
+                },
+            }),
+            "ping" => json!({}),
+            "tools/list" => json!({ "tools": tools_catalog() }),
+            "resources/list" => json!({ "resources": [] }),
+            "resources/templates/list" => json!({ "resourceTemplates": [] }),
+            "prompts/list" => json!({ "prompts": [] }),
+            "tools/call" => {
+                let tool_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| BrokerError::Invalid("tool name must be a string".into()))?;
+                let arguments = match params.get("arguments") {
+                    None => Map::new(),
+                    Some(v) => v
+                        .as_object()
+                        .ok_or_else(|| {
+                            BrokerError::Invalid("tool arguments must be an object".into())
+                        })?
+                        .clone(),
+                };
+                let (broker, bound) = target.ensure_broker()?;
+                let payload = dispatch_tool(broker, tool_name, arguments, bound)?;
+                let text = serde_json::to_string(&payload).map_err(|_| {
+                    BrokerError::Storage("failed to serialize tool response".into())
+                })?;
+                json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false,
+                })
+            }
+            other if is_known_tool(other) => {
+                let (broker, bound) = target.ensure_broker()?;
+                dispatch_tool(broker, other, params, bound)?
+            }
+            _ => {
+                if req_id.is_null() {
+                    return Ok(None);
+                }
+                return Ok(Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": "Method not found",
+                    }
+                })));
+            }
+        };
+
+        if req_id.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": result,
+            })))
+        }
+    })();
+
+    match outcome {
+        Ok(resp) => resp,
+        Err(err) => {
+            let safe_msg = match &err {
+                BrokerError::Invalid(m)
+                | BrokerError::Authorization(m)
+                | BrokerError::CredentialUse(m) => m.clone(),
+                BrokerError::CredentialStore(e) => e.message.clone(),
+                BrokerError::Storage(_) => "Request failed; backend details were withheld".into(),
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "type": err.error_type(),
+                    "message": safe_msg,
+                }
+            }))
+        }
+    }
+}
+
+pub fn serve_io<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    target: &mut ServerTarget,
+) -> std::io::Result<()> {
+    for line_res in reader.lines() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_jsonrpc_line(&line, target) {
+            serde_json::to_writer(&mut writer, &resp)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}

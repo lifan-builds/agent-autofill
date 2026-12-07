@@ -15,6 +15,7 @@ passwords.csv
 .DS_Store
 build/
 dist/
+rust/target/
 *.egg-info/
 evals/form_filling/screenshots/
 evals/form_filling/runs/*real-data*.md

@@ -8,17 +8,13 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from importlib import import_module
 from importlib.metadata import version
 from typing import Any
 
 from . import ATTRIBUTION
 from .catalog import TOOLS
-from .cli_connectors import _build_saved_email_adapter
-from .context_memory import ContextMemory
-from .google_oauth import GoogleOAuthError
-from .imap_adapter import IMAPAuthenticationError, IMAPEmailAdapter
 from .local import LocalConnection, connect_service, default_database_path
-from .messages_adapter import MacMessagesAdapter, MessagesUnavailable
 from .service import AuthCodeError, Broker, BrokerError
 from .storage import KeyringProvider, Store
 from .update import (
@@ -27,6 +23,26 @@ from .update import (
     parse_version_tuple,
     start_background_update_check,
 )
+
+_LAZY_ATTRS: dict[str, tuple[str, str]] = {
+    "ContextMemory": (".context_memory", "ContextMemory"),
+    "GoogleOAuthError": (".google_oauth", "GoogleOAuthError"),
+    "IMAPAuthenticationError": (".imap_adapter", "IMAPAuthenticationError"),
+    "IMAPEmailAdapter": (".imap_adapter", "IMAPEmailAdapter"),
+    "MacMessagesAdapter": (".messages_adapter", "MacMessagesAdapter"),
+    "MessagesUnavailable": (".messages_adapter", "MessagesUnavailable"),
+    "_build_saved_email_adapter": (".cli_connectors", "_build_saved_email_adapter"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
 
 
 def _initialize_update_instructions() -> str | None:
@@ -88,9 +104,12 @@ def _call(
         "match_email_sources",
     } and not broker.authenticate_agent(agent, token):
         raise BrokerError("agent authentication failed")
+    if name in {"write_context", "get_task_context"}:
+        ctx_cls = globals().get("ContextMemory") or __getattr__("ContextMemory")
+        ctx = ctx_cls(broker)
+        ctx_fn = ctx.write if name == "write_context" else ctx.retrieve
+        return _invoke_bound(name, ctx_fn, (agent,), params)
     dispatch: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {
-        "write_context": (ContextMemory(broker).write, (agent,)),
-        "get_task_context": (ContextMemory(broker).retrieve, (agent,)),
         "list_sources": (broker.list_sources, ()),
         "list_profile_fields": (broker.list_profile_fields, ()),
         "list_profile_groups": (broker.list_profile_groups, ()),
@@ -168,12 +187,18 @@ def _register_connections(broker: Broker, keyring: KeyringProvider | None) -> No
             if not secret:
                 broker.mark_email_unavailable(source_id)
                 continue
+            build_email_adapter = globals().get("_build_saved_email_adapter") or __getattr__(
+                "_build_saved_email_adapter"
+            )
+            google_oauth_err = globals().get("GoogleOAuthError") or __getattr__("GoogleOAuthError")
+            imap_cls = globals().get("IMAPEmailAdapter") or __getattr__("IMAPEmailAdapter")
+
             try:
-                adapter = _build_saved_email_adapter(
-                    source_id, config, secret, keyring, imap_cls=IMAPEmailAdapter
+                adapter = build_email_adapter(
+                    source_id, config, secret, keyring, imap_cls=imap_cls
                 )
             except (
-                GoogleOAuthError,
+                google_oauth_err,
                 KeyError,
                 UnicodeDecodeError,
                 TypeError,
@@ -183,6 +208,8 @@ def _register_connections(broker: Broker, keyring: KeyringProvider | None) -> No
                 continue
             broker.register_email_adapter(source_id, adapter, label)
         elif config.get("kind") == "messages":
+            messages_cls = globals().get("MacMessagesAdapter") or __getattr__("MacMessagesAdapter")
+
             raw_database = config.get("database")
             database = raw_database if isinstance(raw_database, str) else None
             raw_backend = config.get("backend")
@@ -192,12 +219,12 @@ def _register_connections(broker: Broker, keyring: KeyringProvider | None) -> No
                 else "auto"
             )
             try:
-                msg_adapter = MacMessagesAdapter(
+                msg_adapter = messages_cls(
                     database,
                     backend=backend,
                 )
             except ValueError:
-                msg_adapter = MacMessagesAdapter(database, backend="auto")
+                msg_adapter = messages_cls(database, backend="auto")
             broker.register_message_adapter(
                 source_id,
                 msg_adapter,
@@ -370,6 +397,13 @@ def main(argv=None):
                         flush=True,
                     )
             except Exception as e:  # noqa: BLE001 - isolate requests and redact unexpected backend errors
+                imap_auth_err = globals().get("IMAPAuthenticationError") or __getattr__(
+                    "IMAPAuthenticationError"
+                )
+                messages_unavail = globals().get("MessagesUnavailable") or __getattr__(
+                    "MessagesUnavailable"
+                )
+
                 print(
                     json.dumps(
                         {
@@ -380,14 +414,14 @@ def main(argv=None):
                                 "type": type(e).__name__,
                                 "message": (
                                     str(e)
-                                    if isinstance(e, (BrokerError, MessagesUnavailable))
+                                    if isinstance(e, (BrokerError, messages_unavail))
                                     else "Email authentication failed; run email-test for this source and reconnect its authorization"
-                                    if isinstance(e, IMAPAuthenticationError)
+                                    if isinstance(e, imap_auth_err)
                                     else "Request failed; backend details were withheld"
                                 ),
                                 **(
                                     {"reason": e.reason, "next_action": e.next_action}
-                                    if isinstance(e, (AuthCodeError, MessagesUnavailable))
+                                    if isinstance(e, (AuthCodeError, messages_unavail))
                                     else {}
                                 ),
                             },

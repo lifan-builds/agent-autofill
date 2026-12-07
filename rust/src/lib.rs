@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
+
+//! Native Rust local-first personal information broker & MCP server for Agent Autofill.
+
+pub mod broker;
+pub mod cli;
+pub mod context_memory;
+pub mod error;
+pub mod fernet;
+pub mod form_classify;
+pub mod form_memory;
+pub mod keychain;
+pub mod local;
+pub mod mcp;
+pub mod peer_auth;
+pub mod scope;
+pub mod secrets;
+pub mod storage;

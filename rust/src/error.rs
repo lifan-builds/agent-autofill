@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    #[error("{0}")]
+    Invalid(String),
+
+    #[error("{0}")]
+    Authorization(String),
+
+    #[error("{0}")]
+    CredentialUse(String),
+
+    #[error("{0}")]
+    Storage(String),
+
+    #[error("{0}")]
+    CredentialStore(#[from] CredentialStoreError),
+}
+
+impl BrokerError {
+    pub fn error_type(&self) -> &'static str {
+        match self {
+            Self::Invalid(_) => "BrokerError",
+            Self::Authorization(_) => "AuthorizationError",
+            Self::CredentialUse(_) => "CredentialUseError",
+            Self::Storage(_) => "ValueError",
+            Self::CredentialStore(_) => "CredentialStoreError",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Error)]
+#[error("{message}")]
+pub struct CredentialStoreError {
+    pub code: &'static str,
+    pub os_status: Option<i32>,
+    pub message: String,
+    pub next_action: String,
+}
+
+impl CredentialStoreError {
+    pub fn generic() -> Self {
+        let next_action = if cfg!(target_os = "macos") {
+            "OS credential store unavailable: unlock the macOS login Keychain \
+             and run Agent Autofill in a host process with Keychain access; \
+             do not move secrets into files or environment variables"
+        } else {
+            "OS credential store unavailable: configure or unlock the operating-system \
+             credential store, then run Agent Autofill again"
+        }
+        .to_string();
+        Self {
+            code: "credential_store_unavailable",
+            os_status: None,
+            message: next_action.clone(),
+            next_action,
+        }
+    }
+
+    pub fn from_macos_status(status: i32) -> Self {
+        match status {
+            -25293 => {
+                let next_action = "Run `agent-autofill doctor` in an interactive Terminal using the same \
+                    installation. Check the agent-autofill vault item's Access Control and \
+                    the executable's signing identity. This error alone does not \
+                    mean the Keychain is locked or the executable is unsigned. If Apple's \
+                    `security show-keychain-info ~/Library/Keychains/login.keychain-db` \
+                    also fails, see the macOS authentication recovery steps in troubleshooting."
+                    .to_string();
+                let msg = format!(
+                    "macOS Keychain authentication failed (OSStatus -25293) for this process. {next_action}"
+                );
+                Self {
+                    code: "keychain_auth_failed",
+                    os_status: Some(-25293),
+                    message: msg,
+                    next_action,
+                }
+            }
+            -25308 => {
+                let next_action = "Unlock the login Keychain and run `agent-autofill doctor` from an \
+                    interactive logged-in macOS session where a permission prompt can appear."
+                    .to_string();
+                let msg = format!(
+                    "macOS Keychain interaction is unavailable (OSStatus -25308). {next_action}"
+                );
+                Self {
+                    code: "keychain_interaction_unavailable",
+                    os_status: Some(-25308),
+                    message: msg,
+                    next_action,
+                }
+            }
+            -128 => {
+                let next_action =
+                    "Retry when ready to respond to the macOS Keychain prompt.".to_string();
+                let msg = format!(
+                    "The macOS Keychain request was cancelled (OSStatus -128). {next_action}"
+                );
+                Self {
+                    code: "keychain_request_cancelled",
+                    os_status: Some(-128),
+                    message: msg,
+                    next_action,
+                }
+            }
+            _ => Self::generic(),
+        }
+    }
+}

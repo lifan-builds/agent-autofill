@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
+# Build the standalone native Rust broker & MCP server binary in release mode.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+cd "$ROOT_DIR/rust"
+cargo build --release --locked 2>/dev/null || cargo build --release
+
+BIN="$ROOT_DIR/rust/target/release/agent-autofill-rs"
+echo "Built $BIN ($(du -h "$BIN" | awk '{print $1}'))"
+"$BIN" --version
