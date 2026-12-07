@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0
+
+- Added standalone native Rust local broker, CLI, and stdio MCP server crate
+  (`rust/`, binary `agent-autofill-rs`) with 29/29 MCP tool parity, native
+  read-only Gmail OAuth / IMAPS / macOS Messages adapters, loopback
+  browser-extension `fill-server`, 100% Fernet SQLite + Keychain `vault:v1`
+  wire compatibility, `zeroize` secret wiping, Unix-socket peer auth, and a
+  Homebrew formula (`packaging/homebrew/agent-autofill.rb`).
+- Added PEP 562 lazy exports in `agent_autofill/__init__.py` and `server.py`
+  for faster Python CLI/MCP cold startup without changing the pure-Python wheel.
+- Tracked Chrome Password Manager dual-save sync status (`chrome_sync_status`),
+  added `chrome_save` extension fill mode for any matching-origin page, and
+  added `agent-autofill chrome passwords-status` and explicit `--confirm-export`
+  `0600` Chrome CSV export (`agent-autofill chrome passwords-export`).
+- Reused saved Keychain Google Desktop OAuth clients automatically in
+  `email-add-gmail` (with `--client-from` selection and `login_hint`), added
+  `Advanced -> Continue` consent guidance + troubleshooting docs for personal
+  restricted-scope `gmail.readonly` OAuth projects, recorded the Google Trust &
+  Safety verification submission (`docs/google-verification.json`), and added
+  Flying Blue OTP sender domain aliases (`service-flyingblue.com`).
+- Tightened `README.md` above-the-fold with a 1-prompt agent install,
+  1-command MCP setup, and concrete security/parity proof.
+
 ## 0.2.5
 
 - Added detached background auto-update, version-stamped skill/plugin setup

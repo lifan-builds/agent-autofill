@@ -1,6 +1,6 @@
 {
   "name": "agent-autofill",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Local-first Keychain-encrypted autofill and form-memory broker for AI agents, bundled with the Agent Autofill skill (form memory and Chrome profile intake).",
   "author": {
     "name": "lifan-builds",
