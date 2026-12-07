@@ -1,0 +1,94 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+enable_free_tier: true
+
+tone_instructions: >
+  Be concise, direct, and security-minded. Focus on secret hygiene, loopback
+  and origin boundaries, cross-OS file/locking bugs, Python-vs-Rust parity, and
+  unwired shims — skip style bikeshedding already handled by ruff and mypy.
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  in_progress_fortune: false
+  review_status: true
+  enable_prompt_for_ai_agents: true
+
+  slop_detection:
+    enabled: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  path_filters:
+    - "!uv.lock"
+    - "!rust/Cargo.lock"
+    - "!media/**"
+    - "!reports/**"
+    - "!CHANGELOG.md"
+
+  path_instructions:
+    - path: "agent_autofill/**"
+      instructions: |
+        Enforce information-only, secret-hygiene, and cross-OS invariants:
+        1. Broker must never drive browsers, send outbound messages, or submit
+           forms; local HTTP surfaces must bind strictly to loopback
+           (`127.0.0.1`, `localhost`, `::1`); secrets stay in OS credential
+           stores and are never logged.
+        2. Guard POSIX-only primitives (`os.fchmod`, `O_NOFOLLOW`, `fcntl`)
+           behind `os.name != "nt"` without weakening POSIX `0600`/`0700` or
+           symlink checks; never `os.open`/`chmod` open SQLite `-wal`/`-shm`
+           sidecars on Windows; restrict `# noqa: BLE001` to secret-redaction
+           or untrusted-callback boundaries.
+        3. Reject defensive shims, unwired parameters, and version drift across
+           manifests (`pyproject.toml`, `rust/Cargo.toml`, `server.json`,
+           plugin manifests).
+
+    - path: "rust/**"
+      instructions: |
+        Verify vault cryptography, keyring integration, file permissions, and
+        MCP/CLI protocol parity with the Python broker; flag panics/unwraps on
+        untrusted input or credential logging.
+
+    - path: "browser_extension/**"
+      instructions: |
+        Audit form-field matching, popup interactions, and host/origin checks
+        to prevent cross-origin credential leakage.
+
+    - path: "tests/**"
+      instructions: |
+        Confirm tests never read real OS keychains, `~/.agent-autofill`, or
+        real Messages/email databases, use synthetic OTPs/fixtures only, and
+        set `USERPROFILE` alongside `HOME` in path tests.
+
+  tools:
+    ruff:
+      enabled: true
+    clippy:
+      enabled: true
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+    hadolint:
+      enabled: true
+
+knowledge_base:
+  opt_out: false
+  web_search:
+    enabled: true
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+  learnings:
+    scope: "local"
+
+chat:
+  auto_reply: true
