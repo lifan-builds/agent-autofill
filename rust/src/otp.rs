@@ -46,6 +46,8 @@ static OTP_SENDER_DOMAINS: LazyLock<HashMap<&'static str, &'static [&'static str
             ),
             ("flyingblue.com", &["service-flyingblue.com"][..]),
             ("identity.airfranceklm.com", &["service-flyingblue.com"][..]),
+            ("jal.co.jp", &["jal.com"][..]),
+            ("jallogin.jal.co.jp", &["jal.com"][..]),
             ("klm.com", &["service-flyingblue.com"][..]),
             (
                 "m.facebook.com",
@@ -57,7 +59,10 @@ static OTP_SENDER_DOMAINS: LazyLock<HashMap<&'static str, &'static [&'static str
                 &["facebookmail.com", "email.meta.com", "account.meta.com"][..],
             ),
             ("www.flyingblue.com", &["service-flyingblue.com"][..]),
+            ("www.jal.co.jp", &["jal.com"][..]),
+            ("www.jal.com", &["jal.com"][..]),
             ("www.klm.com", &["service-flyingblue.com"][..]),
+            ("www121.jal.co.jp", &["jal.com"][..]),
         ])
     });
 
@@ -1636,5 +1641,27 @@ impl Broker {
             return Ok(m.to_json_with_provenance());
         }
         Err(BrokerError::Invalid("message not found".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::otp_sender_matches;
+
+    #[test]
+    fn jal_origins_match_jal_com_sender() {
+        for origin in [
+            "https://jallogin.jal.co.jp",
+            "https://www.jal.co.jp",
+            "https://jal.co.jp",
+            "https://www121.jal.co.jp",
+            "https://www.jal.com",
+        ] {
+            assert!(
+                otp_sender_matches("jmb_confirmation@jal.com", origin),
+                "expected {origin} to match jmb_confirmation@jal.com"
+            );
+        }
+        assert!(!otp_sender_matches("spoof@evil.example", "https://jallogin.jal.co.jp"));
     }
 }

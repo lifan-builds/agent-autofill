@@ -95,6 +95,24 @@ def test_documented_flyingblue_sender_alias(origin):
     assert b.request_auth_code("service:test", "mail", origin, "login")["code"] == "869797"
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://jallogin.jal.co.jp",
+        "https://www.jal.co.jp",
+        "https://jal.co.jp",
+        "https://www121.jal.co.jp",
+        "https://www.jal.com",
+    ],
+)
+def test_documented_jal_sender_alias(origin):
+    b = broker()
+    b.email["mail"] = [
+        message("jmb_confirmation@jal.com", body="475196\n\nPlease enter the above one-time password.")
+    ]
+    assert b.request_auth_code("service:test", "mail", origin, "login")["code"] == "475196"
+
+
 @pytest.mark.parametrize(("messages", "reason"), [
     ([], "otp_not_found"), ([message(age=400)], "otp_stale"),
     ([message(body="Your code is 123456 and your code is 654321")], "otp_ambiguous"),

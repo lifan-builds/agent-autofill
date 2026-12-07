@@ -40,12 +40,17 @@ _OTP_SENDER_DOMAINS = {
     "facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
     "flyingblue.com": {"service-flyingblue.com"},
     "identity.airfranceklm.com": {"service-flyingblue.com"},
+    "jal.co.jp": {"jal.com"},
+    "jallogin.jal.co.jp": {"jal.com"},
     "klm.com": {"service-flyingblue.com"},
     "m.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
     "www.airfrance.com": {"service-flyingblue.com"},
     "www.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
     "www.flyingblue.com": {"service-flyingblue.com"},
+    "www.jal.co.jp": {"jal.com"},
+    "www.jal.com": {"jal.com"},
     "www.klm.com": {"service-flyingblue.com"},
+    "www121.jal.co.jp": {"jal.com"},
 }
 
 _SMS_OTP_BRAND_ALIASES = {
