@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 
-//! Native JSON-lines stdio MCP server matching Python `agent_autofill/server.py`.
+//! Native JSON-lines stdio MCP server matching Python `agent_autofill/server.py` (29/29 tools).
 
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::sync::Arc;
 
 use crate::broker::Broker;
+use crate::email_adapter::build_saved_email_adapter;
 use crate::error::BrokerError;
 use crate::keychain::KeyringProvider;
 use crate::local::{LocalConnection, connect_service, database_key_name, default_database_path};
+use crate::messages_adapter::MacMessagesAdapter;
 use crate::storage::Store;
 
 pub const ATTRIBUTION: &str =
@@ -22,13 +25,14 @@ const UNAUTHENTICATED_TOOLS: &[&str] = &[
     "list_sources",
     "list_profile_fields",
     "list_profile_groups",
+    "match_email_sources",
 ];
 
 pub fn tools_catalog() -> Value {
     Value::Array(vec![
         json!({
             "name": "write_context",
-            "description": "Store a revisioned contextual bundle, document, preference or observation. Bundle meanings and defaults require exact user confirmation plus profile.write grants.",
+            "description": "Store a revisioned contextual bundle, document, preference or observation. Bundle meanings and defaults require exact user confirmation plus profile.write grants. Documents are untrusted supporting notes over readable ordinary profile facts; never include passwords, OTPs, mailbox content or financial values. Use observations for one-time choices. Profile intake and bundle creation can commit atomically. expected_revision=0 creates, later writes require the last revision. Restore only document revisions with unchanged evidence.",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind", "record_id", "data", "expected_revision", "target_origin", "purpose"],
@@ -39,17 +43,17 @@ pub fn tools_catalog() -> Value {
                     "target_origin": {"type": "string"},
                     "purpose": {"type": "string"},
                     "confirmed": {"type": "boolean", "default": false},
-                    "shared": {"type": "boolean", "default": false},
+                    "shared": {"type": "boolean", "default": false, "description": "Bundle meanings only: explicit approval to reuse this meaning across tasks. Does not grant access, change fact scopes or establish a default. Documents and preferences remain task-scoped."},
                     "restore_revision": {"type": "integer", "minimum": 1},
-                    "profile_entries": {"type": "array", "maxItems": 100, "items": {"type": "object"}},
-                    "data": {"type": "object"}
+                    "profile_entries": {"type": "array", "maxItems": 100, "items": {"type": "object"}, "description": "Exact approved ordinary profile entries: {record: write_records profile entry, expected_updated_at: null for new or exact prior timestamp}. Only with a confirmed bundle."},
+                    "data": {"type": "object", "description": "bundle: fields (semantic name to profile ID), subject, role, title, currentness (current/historical/unknown). document: bundle_refs, title, body (max 3000 characters). preference: one bundle_refs item, matching subject and role, optional valid_until (ISO date). observation: bundle_refs, outcome (used_once/accepted/corrected/rejected). Scope is exactly target_origin and purpose. No extra keys."}
                 },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "get_task_context",
-            "description": "Retrieve authorized contextual bundles and bounded supporting notes without profile values.",
+            "description": "Retrieve authorized contextual bundles and bounded supporting notes without profile values. Map requested form fields to explicit semantic names used in the bundles (e.g. street, city, postal_code, country). Supply all components required by the current form; an address is not complete just because country matches. Subject and role must be known or clarified. Pass selected_bundle_id only for an explicit current-task choice. Notes and observations never set defaults. Ready results still require scoped request_profile_fields to read values. Legacy fields without bundles remain available through match_form_fields; no context is not proof of missing facts.",
             "inputSchema": {
                 "type": "object",
                 "required": ["target_origin", "purpose", "requested_fields"],
@@ -60,8 +64,8 @@ pub fn tools_catalog() -> Value {
                     "subject": {"type": "string"},
                     "role": {"type": "string"},
                     "selected_bundle_id": {"type": "string"},
-                    "task_summary": {"type": "string", "maxLength": 500},
-                    "field_label": {"type": "string", "maxLength": 120},
+                    "task_summary": {"type": "string", "maxLength": 500, "description": "Optional transient description to rank supporting notes; never changes defaults or gets persisted."},
+                    "field_label": {"type": "string", "maxLength": 120, "description": "Actual form label, required to reuse an exact legacy mapping. Billing and delivery labels must not be interchanged."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}
                 },
                 "additionalProperties": false
@@ -96,7 +100,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "list_profile_groups",
-            "description": "List metadata-only profile/address groups with bounded disambiguation summaries, field types, and fields_by_type mappings.",
+            "description": "List metadata-only profile/address groups with bounded disambiguation summaries (group_label, is_primary, masked recipient initials, state/country codes), field types, and fields_by_type mappings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -121,7 +125,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "match_credentials",
-            "description": "Find credential metadata for an exact site host or same registrable domain without returning secrets.",
+            "description": "Find credential metadata for an exact site host or same registrable domain (eTLD+1 SSO/Auth subdomains ranked right below exact-host) without returning secrets.",
             "inputSchema": {
                 "type": "object",
                 "required": ["target_origin"],
@@ -136,7 +140,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "request_profile_fields",
-            "description": "Read selected profile values; optionally constrained to a profile group_id or fresh contextual bundle_id.",
+            "description": "Read selected profile values; when group_id is specified, constrains the read to that profile group and resolves semantic field_type names (such as phone, street, city, state, postcode) to that group's concrete field_ids.",
             "inputSchema": {
                 "type": "object",
                 "required": ["field_ids"],
@@ -146,19 +150,51 @@ pub fn tools_catalog() -> Value {
                     "target_origin": {"type": "string"},
                     "purpose": {"type": "string"},
                     "group_id": {"type": "string"},
-                    "bundle_id": {"type": "string"}
+                    "bundle_id": {"type": "string", "description": "Constrain the read to one fresh authorized contextual bundle in this origin and purpose."}
                 }
             }
         }),
         json!({
             "name": "match_form_fields",
-            "description": "Build a value-free ranked record table for an acting LLM.",
+            "description": "Build a value-free ranked record table for an acting LLM: it can use the top saved record, ask one focused question when the table is unclear, and record a confirmed choice for the next match. Shipping/task hints, consent hints, and page defaults stay separate from saved data.",
             "inputSchema": {
                 "type": "object",
                 "required": ["fields"],
                 "properties": {
                     "agent_id": {"type": "string"},
-                    "fields": {"type": "array", "items": {"type": "object"}},
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "field_id": {"type": "string"},
+                                "uid": {"type": "string"},
+                                "label": {"type": "string"},
+                                "display_name": {"type": "string"},
+                                "required": {"type": "boolean"},
+                                "name": {"type": "string"},
+                                "autocomplete": {"type": "string"},
+                                "type": {"type": "string"},
+                                "role": {"type": "string"},
+                                "aria_label": {"type": "string"},
+                                "placeholder": {"type": "string"},
+                                "section": {"type": "string"},
+                                "group_legend": {"type": "string"},
+                                "maxlength": {"type": "integer", "minimum": 1},
+                                "inputmode": {"type": "string"},
+                                "obscured": {"type": "boolean"},
+                                "blocked": {"type": "boolean"},
+                                "validation_error": {"type": "boolean"},
+                                "task_specific": {"type": "boolean"},
+                                "consent": {"type": "boolean"},
+                                "page_default": {"type": "boolean"},
+                                "value_state": {
+                                    "type": "string",
+                                    "enum": ["page_default", "user_entered", "stored_profile"]
+                                }
+                            }
+                        }
+                    },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     "target_origin": {"type": "string"},
                     "purpose": {"type": "string"}
@@ -176,7 +212,12 @@ pub fn tools_catalog() -> Value {
                     "target_origin": {"type": "string"},
                     "purpose": {"type": "string"},
                     "field_label": {"type": "string"},
-                    "selected_field_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100},
+                    "selected_field_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 100
+                    },
                     "group_id": {"type": "string"},
                     "outcome": {"type": "string", "enum": ["accepted", "corrected"]},
                     "confirmed": {"type": "boolean", "const": true}
@@ -185,7 +226,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "list_financial_records",
-            "description": "List bounded payment and financial metadata without values.",
+            "description": "List bounded payment and financial metadata (including default-card status) without values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -200,7 +241,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "match_financial_records",
-            "description": "Match payment metadata by hints, query, default status, or a four/five-digit card_suffix.",
+            "description": "Match payment metadata by name/alias query (including hint/institution/network), default-card status, network, last four, expiration, or a four/five-digit card_suffix. Suffix comparison stays inside the vault; values are never returned. Multiple matches require disambiguation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -230,7 +271,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "update_record_scope",
-            "description": "Update scopes, default payment-card status, matching hints, or profile group disambiguation while preserving encrypted secrets.",
+            "description": "Update allowed_origins/allowed_purposes, default payment-card status (is_default), matching_hints, or profile group disambiguation (group_label, is_primary) on existing records after user confirmation while preserving encrypted secret values.",
             "inputSchema": {
                 "type": "object",
                 "required": ["confirmed"],
@@ -296,21 +337,6 @@ pub fn tools_catalog() -> Value {
             }
         }),
         json!({
-            "name": "request_credential_use",
-            "description": "Request a short-lived origin-bound handle; the password is never returned.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["credential_id", "target_origin", "purpose"],
-                "properties": {
-                    "agent_id": {"type": "string"},
-                    "credential_id": {"type": "string"},
-                    "target_origin": {"type": "string"},
-                    "purpose": {"type": "string"},
-                    "expires_in": {"type": "integer"}
-                }
-            }
-        }),
-        json!({
             "name": "request_financial_fields",
             "description": "Read selected payment or financial fields; local services may omit workflow scope.",
             "inputSchema": {
@@ -326,8 +352,174 @@ pub fn tools_catalog() -> Value {
             }
         }),
         json!({
+            "name": "search_email",
+            "description": "Search a configured email account; local services do not need a separate grant.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["account_id", "query"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "account_id": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                }
+            }
+        }),
+        json!({
+            "name": "get_email_message",
+            "description": "Read one message from a configured email account; local services do not need a separate grant.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["account_id", "message_id"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "account_id": {"type": "string"},
+                    "message_id": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "request_auth_code",
+            "description": "Retrieve one recent code matched to target_origin by sender domain. Explicit mailbox-read mode omits service matching. Sender matching is not cryptographic email authentication.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["account_id"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "account_id": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "max_age_seconds": {"type": "integer"},
+                    "origin_policy": {
+                        "type": "string",
+                        "enum": ["target-origin", "mailbox-read"],
+                        "default": "target-origin"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "request_auth_code_for_recipient",
+            "description": "Retrieve one recent code for an exact configured recipient, matched to target_origin by default. Requires target_origin unless mailbox-read is explicitly selected.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["recipient"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "recipient": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "max_age_seconds": {"type": "integer"},
+                    "origin_policy": {
+                        "type": "string",
+                        "enum": ["target-origin", "mailbox-read"],
+                        "default": "target-origin"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "match_email_sources",
+            "description": "Match exact configured email recipients to value-free source metadata.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["recipient"],
+                "properties": {
+                    "recipient": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "request_verification_link_for_recipient",
+            "description": "Retrieve one recent target-origin-bound verification link without mailbox content.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["recipient", "target_origin", "purpose"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "recipient": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "max_age_seconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+                }
+            }
+        }),
+        json!({
+            "name": "request_messages_auth_code",
+            "description": "Retrieve one recent SMS/iMessage 2FA code from local macOS Messages without exposing text bodies. Defaults to target-origin matching (Apple WebOTP @domain #code, domain, or service name). Explicit messages-read mode omits service matching.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "source_id": {
+                        "type": "string",
+                        "description": "Optional configured Messages source ID; defaults to the single configured Mac Messages source."
+                    },
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "max_age_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 3600,
+                        "default": 300
+                    },
+                    "origin_policy": {
+                        "type": "string",
+                        "enum": ["target-origin", "messages-read"],
+                        "default": "target-origin"
+                    },
+                    "conversation_scope": {
+                        "type": "string",
+                        "default": "*",
+                        "description": "Optional conversation ID from list_conversations to restrict lookup."
+                    },
+                    "sender": {
+                        "type": "string",
+                        "description": "Optional SMS short code, phone number, or sender handle filter."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "list_conversations",
+            "description": "List available read-only message conversations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "source_id": {"type": "string"}
+                }
+            }
+        }),
+        json!({
+            "name": "search_messages",
+            "description": "Search read-only messages; local services do not need a separate grant.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["conversation_scope", "query"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "conversation_scope": {"type": "string"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"}
+                }
+            }
+        }),
+        json!({
+            "name": "get_message",
+            "description": "Read one message; local services do not need a separate grant.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message_id"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "message_id": {"type": "string"}
+                }
+            }
+        }),
+        json!({
             "name": "generate_and_store_password",
-            "description": "Generate a Chrome-compatible strong password locally, save it directly to the encrypted vault, and optionally issue a one-time extension fill handle. Never returns plaintext.",
+            "description": "Generate a Chrome-compatible strong password locally, save it directly to the encrypted Agent Autofill vault, and optionally issue a one-time origin-bound browser extension fill handle with Chrome Password Manager dual-save metadata. Never returns or logs the plaintext password.",
             "inputSchema": {
                 "type": "object",
                 "required": ["origin", "username", "confirmed"],
@@ -361,6 +553,21 @@ pub fn tools_catalog() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "request_credential_use",
+            "description": "Request a short-lived origin-bound handle; the password is never returned.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["credential_id", "target_origin", "purpose"],
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "credential_id": {"type": "string"},
+                    "target_origin": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "expires_in": {"type": "integer"}
+                }
+            }
+        }),
     ])
 }
 
@@ -386,6 +593,16 @@ fn is_known_tool(name: &str) -> bool {
             | "request_credential_use"
             | "request_financial_fields"
             | "generate_and_store_password"
+            | "search_email"
+            | "get_email_message"
+            | "request_auth_code"
+            | "request_auth_code_for_recipient"
+            | "match_email_sources"
+            | "request_verification_link_for_recipient"
+            | "request_messages_auth_code"
+            | "list_conversations"
+            | "search_messages"
+            | "get_message"
     )
 }
 
@@ -481,8 +698,127 @@ pub fn dispatch_tool(
         }
         "request_financial_fields" => broker.request_financial_fields(&agent, &params),
         "generate_and_store_password" => broker.generate_and_store_password(&agent, &params),
+        "match_email_sources" => Ok(Value::Array(
+            broker.match_email_sources(params.get("recipient"))?,
+        )),
+        "search_email" => broker.search_email(&agent, &params),
+        "get_email_message" => broker.get_email_message(&agent, &params),
+        "request_auth_code" => broker.request_auth_code(&agent, &params),
+        "request_auth_code_for_recipient" => {
+            broker.request_auth_code_for_recipient(&agent, &params)
+        }
+        "request_verification_link_for_recipient" => {
+            broker.request_verification_link_for_recipient(&agent, &params)
+        }
+        "request_messages_auth_code" => broker.request_messages_auth_code(&agent, &params),
+        "list_conversations" => broker.list_conversations(&agent, &params),
+        "search_messages" => broker.search_messages(&agent, &params),
+        "get_message" => broker.get_message(&agent, &params),
         _ => Err(BrokerError::Invalid(format!("unknown method: {name}"))),
     }
+}
+
+fn connection_ids_in_store(broker: &Broker) -> Result<(HashSet<String>, HashSet<String>), BrokerError> {
+    let mut email_ids = HashSet::new();
+    let mut msg_ids = HashSet::new();
+    for (key, val) in broker.store().list_entries("connection")? {
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let source_id = obj
+            .get("source_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&key)
+            .to_string();
+        match obj.get("kind").and_then(Value::as_str) {
+            Some("imap" | "gmail") => {
+                email_ids.insert(source_id);
+            }
+            Some("messages") => {
+                msg_ids.insert(source_id);
+            }
+            _ => {}
+        }
+    }
+    Ok((email_ids, msg_ids))
+}
+
+pub fn register_connections(
+    broker: &mut Broker,
+    keyring: Option<&Arc<KeyringProvider>>,
+) -> Result<(), BrokerError> {
+    let entries = broker.store().list_entries("connection")?;
+    for (key, val) in entries {
+        let Some(config) = val.as_object() else {
+            continue;
+        };
+        let source_id = config
+            .get("source_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&key)
+            .to_string();
+        let label = config
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        match config.get("kind").and_then(Value::as_str) {
+            Some("imap" | "gmail") => {
+                if !broker.sources.contains_key(&source_id) {
+                    broker.add_source(
+                        &source_id,
+                        "email",
+                        label.as_deref().unwrap_or(&source_id),
+                    )?;
+                }
+                let secret_name = config
+                    .get("secret_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let (Some(sname), Some(kr)) = (secret_name, keyring) else {
+                    broker.mark_email_unavailable(&source_id);
+                    continue;
+                };
+                let secret = match kr.get_secret(sname) {
+                    Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+                    _ => {
+                        broker.mark_email_unavailable(&source_id);
+                        continue;
+                    }
+                };
+                match build_saved_email_adapter(&source_id, config, secret.expose(), Arc::clone(kr))
+                {
+                    Ok(adapter) => {
+                        broker.register_email_adapter(&source_id, adapter, label.as_deref())?;
+                    }
+                    Err(_) => {
+                        broker.mark_email_unavailable(&source_id);
+                    }
+                }
+            }
+            Some("messages") => {
+                let database = config.get("database").and_then(Value::as_str);
+                let backend = config
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("auto");
+                let adapter = MacMessagesAdapter::new(database, Some(backend), None, None)
+                    .or_else(|_| MacMessagesAdapter::new(database, Some("auto"), None, None))?;
+                broker.register_message_adapter(
+                    &source_id,
+                    Arc::new(adapter),
+                    label.as_deref(),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub type BoundIdentity<'a> = (&'a str, &'a str);
@@ -493,8 +829,12 @@ pub enum ServerTarget {
         key_name: Option<String>,
         service: Option<String>,
         keyring: Option<Arc<KeyringProvider>>,
+        active_keyring: Option<Arc<KeyringProvider>>,
         opened_conn: Option<Box<LocalConnection>>,
         opened_broker: Option<Box<Broker>>,
+        connection_fingerprint: Option<Vec<(String, String)>>,
+        managed_email_ids: HashSet<String>,
+        managed_message_ids: HashSet<String>,
     },
     Direct {
         broker: Box<Broker>,
@@ -514,8 +854,12 @@ impl ServerTarget {
             key_name,
             service,
             keyring,
+            active_keyring: None,
             opened_conn: None,
             opened_broker: None,
+            connection_fingerprint: None,
+            managed_email_ids: HashSet::new(),
+            managed_message_ids: HashSet::new(),
         }
     }
 
@@ -524,6 +868,33 @@ impl ServerTarget {
             broker: Box::new(broker),
             bound_identity,
         }
+    }
+
+    fn sync_connections_inner(
+        broker: &mut Broker,
+        keyring: Option<&Arc<KeyringProvider>>,
+        connection_fingerprint: &mut Option<Vec<(String, String)>>,
+        managed_email_ids: &mut HashSet<String>,
+        managed_message_ids: &mut HashSet<String>,
+    ) -> Result<(), BrokerError> {
+        let current_fp = broker.store().connection_fingerprint()?;
+        if connection_fingerprint.as_ref() == Some(&current_fp)
+            && !broker.has_unavailable_email_sources()
+        {
+            return Ok(());
+        }
+        let (next_email_ids, next_msg_ids) = connection_ids_in_store(broker)?;
+        for stale in managed_email_ids.difference(&next_email_ids) {
+            broker.remove_email_adapter(stale);
+        }
+        for stale in managed_message_ids.difference(&next_msg_ids) {
+            broker.remove_message_adapter(stale);
+        }
+        register_connections(broker, keyring)?;
+        *managed_email_ids = next_email_ids;
+        *managed_message_ids = next_msg_ids;
+        *connection_fingerprint = Some(current_fp);
+        Ok(())
     }
 
     fn ensure_broker(&mut self) -> Result<(&Broker, Option<BoundIdentity<'_>>), BrokerError> {
@@ -542,16 +913,18 @@ impl ServerTarget {
                 key_name,
                 service,
                 keyring,
+                active_keyring,
                 opened_conn,
                 opened_broker,
+                connection_fingerprint,
+                managed_email_ids,
+                managed_message_ids,
             } => {
                 if opened_conn.is_none() && opened_broker.is_none() {
                     if let Some(svc) = service.as_deref() {
-                        *opened_conn = Some(Box::new(connect_service(
-                            svc,
-                            db.as_deref(),
-                            keyring.clone(),
-                        )?));
+                        let conn = connect_service(svc, db.as_deref(), keyring.clone())?;
+                        *active_keyring = Some(Arc::clone(&conn.keyring));
+                        *opened_conn = Some(Box::new(conn));
                     } else {
                         let provider = keyring
                             .clone()
@@ -561,16 +934,32 @@ impl ServerTarget {
                             .clone()
                             .unwrap_or_else(|| database_key_name(&path));
                         let store = Store::open_with_provider(&path, &provider, &kname)?;
+                        *active_keyring = Some(provider);
                         *opened_broker = Some(Box::new(Broker::new(store)?));
                     }
                 }
-                if let Some(conn) = opened_conn.as_deref() {
+                if let Some(conn) = opened_conn.as_deref_mut() {
+                    Self::sync_connections_inner(
+                        &mut conn.broker,
+                        active_keyring.as_ref(),
+                        connection_fingerprint,
+                        managed_email_ids,
+                        managed_message_ids,
+                    )?;
                     return Ok((
                         &conn.broker,
                         Some((conn.agent_id.as_str(), conn.token.expose())),
                     ));
                 }
-                Ok((opened_broker.as_deref().unwrap(), None))
+                let broker_ref = opened_broker.as_deref_mut().unwrap();
+                Self::sync_connections_inner(
+                    broker_ref,
+                    active_keyring.as_ref(),
+                    connection_fingerprint,
+                    managed_email_ids,
+                    managed_message_ids,
+                )?;
+                Ok((broker_ref, None))
             }
         }
     }
@@ -704,17 +1093,39 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                 BrokerError::Invalid(m)
                 | BrokerError::Authorization(m)
                 | BrokerError::CredentialUse(m) => m.clone(),
+                BrokerError::AuthCode { message, .. }
+                | BrokerError::MessagesUnavailable { message, .. } => message.clone(),
+                BrokerError::EmailAuth(_) => {
+                    "Email authentication failed; run email-test for this source and reconnect its authorization"
+                        .into()
+                }
                 BrokerError::CredentialStore(e) => e.message.clone(),
-                BrokerError::Storage(_) => "Request failed; backend details were withheld".into(),
+                BrokerError::Storage(_) | BrokerError::EmailAdapter(_) => {
+                    "Request failed; backend details were withheld".into()
+                }
             };
+            let mut err_obj = Map::new();
+            err_obj.insert("code".into(), json!(-32000));
+            err_obj.insert("type".into(), json!(err.error_type()));
+            err_obj.insert("message".into(), json!(safe_msg));
+            if let BrokerError::AuthCode {
+                reason,
+                next_action,
+                ..
+            }
+            | BrokerError::MessagesUnavailable {
+                reason,
+                next_action,
+                ..
+            } = &err
+            {
+                err_obj.insert("reason".into(), json!(reason));
+                err_obj.insert("next_action".into(), json!(next_action));
+            }
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {
-                    "code": -32000,
-                    "type": err.error_type(),
-                    "message": safe_msg,
-                }
+                "error": Value::Object(err_obj),
             }))
         }
     }

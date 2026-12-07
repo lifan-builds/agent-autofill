@@ -273,6 +273,10 @@ agent-autofill mcp-install --client cursor
 }
 ```
 
+### Native Rust MCP server (`agent-autofill-rs`)
+
+For ~10x faster cold startup with full 29/29 MCP tool parity, native Gmail OAuth/IMAP/Messages support, and the loopback browser-extension `fill-server`, build the standalone Rust binary (`./scripts/build-rust.sh --install`) and point your MCP client to `agent-autofill-rs serve --service <client>`. It reads the exact same encrypted SQLite Fernet vault (`~/.agent-autofill.sqlite3`) and macOS Keychain (`vault:v1`, Gmail/IMAP OAuth refresh tokens, and local service tokens) with zero migration, while the Python `agent-autofill` CLI continues handling interactive setup and Chrome intake.
+
 ## Documentation map
 
 Start at the [docs hub](docs/index.md), or jump to a specific guide:
@@ -298,6 +302,7 @@ node --test tests/agent_autofill/*.test.cjs
 ruff check agent_autofill tests
 mypy agent_autofill
 python3 -m compileall -q agent_autofill tests
+(cd rust && cargo test && cargo clippy --all-targets -- -D warnings)
 git diff --check
 ```
 

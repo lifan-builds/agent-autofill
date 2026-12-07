@@ -137,7 +137,6 @@ fn full_broker_and_mcp_tool_workflow() {
 
     let mut target = ServerTarget::direct(conn.broker, Some((agent_id.clone(), token.clone())));
 
-    // 1. list_sources
     let sources = call_tool(&mut target, 1, "list_sources", json!({"kind": "email"}));
     assert_eq!(sources.as_array().unwrap().len(), 1);
     assert_eq!(sources[0]["source_id"], "work-mail");
@@ -260,7 +259,6 @@ fn full_broker_and_mcp_tool_workflow() {
     );
     assert_eq!(write_res["records"].as_array().unwrap().len(), 8);
 
-    // 3. list_profile_fields & list_profile_groups
     let pfields = call_tool(&mut target, 3, "list_profile_fields", json!({}));
     assert_eq!(pfields.as_array().unwrap().len(), 6);
     assert!(!pfields.to_string().contains("Lovelace")); // values never exposed

@@ -5,12 +5,13 @@
 
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
-use std::io;
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::broker::Broker;
 use crate::error::BrokerError;
+use crate::fill_server::{REQUEST_TIMEOUT_SECONDS, pair_browser, serve as serve_fill_server};
 use crate::keychain::{KeyringProvider, home_dir};
 use crate::local::{database_key_name, default_database_path};
 use crate::mcp::{ATTRIBUTION, PACKAGE_VERSION, ServerTarget, serve_io};
@@ -32,10 +33,12 @@ Local-first personal information broker (native Rust binary).
 Values stay encrypted locally with zeroize-on-drop memory protection.
 
 commands:
-  serve [--service NAME] [--key-name NAME]   run the native stdio JSON-lines MCP server
-  status [--task TASK] [--json]              show value-free vault readiness summary
-  doctor [--task TASK] [--json]              diagnose vault, Keychain, grants, and fmu-ax peer auth
-  peer-check [--socket PATH]                 verify fmu-ax Unix socket peer UID/PID via LOCAL_PEERPID"
+  serve [--service NAME] [--key-name NAME]          run the native stdio JSON-lines MCP server (29/29 tools)
+  fill-server [--host HOST] [--port PORT]           run the loopback HTTP bridge for the MV3 browser extension
+  pair-browser --agent-id ID --extension-id ID      pair a browser extension session to an active agent
+  status [--task TASK] [--json]                     show value-free vault readiness summary
+  doctor [--task TASK] [--json]                     diagnose vault, Keychain, grants, and fmu-ax peer auth
+  peer-check [--socket PATH]                        verify fmu-ax Unix socket peer UID/PID via LOCAL_PEERPID"
     );
 }
 
@@ -372,6 +375,34 @@ fn print_status_human(snapshot: &Value, title: &str) {
     }
 }
 
+fn read_secret_line(prompt: &str) -> io::Result<String> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = io::stdin().as_raw_fd();
+        let is_tty = unsafe { libc::isatty(fd) == 1 };
+        if is_tty {
+            let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
+                let mut no_echo = orig;
+                no_echo.c_lflag &= !libc::ECHO;
+                let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) };
+                let mut line = String::new();
+                let res = io::stdin().lock().read_line(&mut line);
+                let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+                eprintln!();
+                res?;
+                return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+            }
+        }
+    }
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
 pub fn run_cli(args: Vec<String>) -> i32 {
     let mut db: Option<String> = None;
     let mut idx = 1usize;
@@ -411,28 +442,40 @@ pub fn run_cli(args: Vec<String>) -> i32 {
             let mut key_name: Option<String> = None;
             let mut service: Option<String> = None;
             while idx < args.len() {
-                match args[idx].as_str() {
-                    "--db" if idx + 1 < args.len() => {
-                        db = Some(args[idx + 1].clone());
-                        idx += 2;
-                    }
-                    "--key-name" if idx + 1 < args.len() => {
-                        key_name = Some(args[idx + 1].clone());
-                        idx += 2;
-                    }
-                    "--service" if idx + 1 < args.len() => {
-                        service = Some(args[idx + 1].clone());
-                        idx += 2;
-                    }
-                    "-h" | "--help" => {
-                        println!(
-                            "usage: agent-autofill-rs serve [--db PATH] [--key-name NAME] [--service NAME]"
-                        );
-                        return 0;
-                    }
-                    other => {
-                        eprintln!("error: unknown serve argument: {other}");
-                        return 2;
+                let arg = args[idx].as_str();
+                if let Some(val) = arg.strip_prefix("--db=") {
+                    db = Some(val.to_string());
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--key-name=") {
+                    key_name = Some(val.to_string());
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--service=") {
+                    service = Some(val.to_string());
+                    idx += 1;
+                } else {
+                    match arg {
+                        "--db" if idx + 1 < args.len() => {
+                            db = Some(args[idx + 1].clone());
+                            idx += 2;
+                        }
+                        "--key-name" if idx + 1 < args.len() => {
+                            key_name = Some(args[idx + 1].clone());
+                            idx += 2;
+                        }
+                        "--service" if idx + 1 < args.len() => {
+                            service = Some(args[idx + 1].clone());
+                            idx += 2;
+                        }
+                        "-h" | "--help" => {
+                            println!(
+                                "usage: agent-autofill-rs serve [--db PATH] [--key-name NAME] [--service NAME]"
+                            );
+                            return 0;
+                        }
+                        other => {
+                            eprintln!("error: unknown serve argument: {other}");
+                            return 2;
+                        }
                     }
                 }
             }
@@ -443,6 +486,121 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                 eprintln!("server I/O error: {err}");
                 return 1;
             }
+            0
+        }
+        "fill-server" => {
+            let mut host = "127.0.0.1".to_string();
+            let mut port: u16 = 8766;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--db" if idx + 1 < args.len() => {
+                        db = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--host" if idx + 1 < args.len() => {
+                        host = args[idx + 1].clone();
+                        idx += 2;
+                    }
+                    "--port" if idx + 1 < args.len() => {
+                        match args[idx + 1].parse::<u16>() {
+                            Ok(p) => port = p,
+                            Err(_) => {
+                                eprintln!("error: invalid port: {}", args[idx + 1]);
+                                return 2;
+                            }
+                        }
+                        idx += 2;
+                    }
+                    "-h" | "--help" => {
+                        println!(
+                            "usage: agent-autofill-rs fill-server [--db PATH] [--host 127.0.0.1] [--port 8766]"
+                        );
+                        return 0;
+                    }
+                    other => {
+                        eprintln!("error: unknown fill-server argument: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let provider = Arc::new(KeyringProvider::system());
+            let path = default_database_path(db.as_deref());
+            let key_name = database_key_name(&path);
+            let broker = match Store::open_with_provider(&path, &provider, &key_name)
+                .and_then(Broker::new)
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return 1;
+                }
+            };
+            if let Err(err) = serve_fill_server(broker, &host, port, REQUEST_TIMEOUT_SECONDS) {
+                eprintln!("error: {err}");
+                return 1;
+            }
+            0
+        }
+        "pair-browser" => {
+            let mut agent_id: Option<String> = None;
+            let mut extension_id: Option<String> = None;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--db" if idx + 1 < args.len() => {
+                        db = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--agent-id" if idx + 1 < args.len() => {
+                        agent_id = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "--extension-id" if idx + 1 < args.len() => {
+                        extension_id = Some(args[idx + 1].clone());
+                        idx += 2;
+                    }
+                    "-h" | "--help" => {
+                        println!(
+                            "usage: agent-autofill-rs pair-browser [--db PATH] --agent-id ID --extension-id ID"
+                        );
+                        return 0;
+                    }
+                    other => {
+                        eprintln!("error: unknown pair-browser argument: {other}");
+                        return 2;
+                    }
+                }
+            }
+            let (Some(aid), Some(eid)) = (agent_id, extension_id) else {
+                eprintln!("error: --agent-id and --extension-id are required");
+                return 2;
+            };
+            println!(
+                "This extension session may discover approved login requests for this agent for eight hours."
+            );
+            let code = match read_secret_line("Pairing code from the extension (not echoed): ") {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return 1;
+                }
+            };
+            let provider = Arc::new(KeyringProvider::system());
+            let path = default_database_path(db.as_deref());
+            let key_name = database_key_name(&path);
+            let broker = match Store::open_with_provider(&path, &provider, &key_name)
+                .and_then(Broker::new)
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return 1;
+                }
+            };
+            if let Err(err) = pair_browser(&broker, &aid, &eid, &code) {
+                eprintln!("error: {err}");
+                return 1;
+            }
+            println!("Browser session paired. Refresh requests in the extension.");
             0
         }
         "status" | "doctor" | "quickstart" => {

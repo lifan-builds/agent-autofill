@@ -13,3 +13,10 @@ cargo build --release --locked 2>/dev/null || cargo build --release
 BIN="$ROOT_DIR/rust/target/release/agent-autofill-rs"
 echo "Built $BIN ($(du -h "$BIN" | awk '{print $1}'))"
 "$BIN" --version
+
+if [[ "${1:-}" == "--install" ]]; then
+  INSTALL_DIR="${AGENT_AUTOFILL_BIN_DIR:-$HOME/.local/bin}"
+  mkdir -p "$INSTALL_DIR"
+  install -m 755 "$BIN" "$INSTALL_DIR/agent-autofill-rs"
+  echo "Installed $INSTALL_DIR/agent-autofill-rs"
+fi

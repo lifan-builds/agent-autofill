@@ -669,6 +669,74 @@ impl Store {
         }
     }
 
+    pub fn put_if_absent(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<bool, BrokerError> {
+        let sealed = self.seal(value)?;
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| BrokerError::Storage(format!("sqlite begin failed: {e}")))?;
+        let outcome: Result<bool, BrokerError> = (|| {
+            let exists: Option<i64> = self
+                .conn
+                .query_row(
+                    "select 1 from kv where namespace=?1 and key=?2",
+                    params![namespace, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| BrokerError::Storage(format!("sqlite query failed: {e}")))?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+            self.conn
+                .execute(
+                    "insert into kv(namespace,key,value) values(?1,?2,?3)",
+                    params![namespace, key, sealed],
+                )
+                .map_err(|e| BrokerError::Storage(format!("sqlite insert failed: {e}")))?;
+            Ok(true)
+        })();
+        match outcome {
+            Ok(true) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
+                Ok(true)
+            }
+            Ok(false) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Ok(false)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn connection_fingerprint(&self) -> Result<Vec<(String, String)>, BrokerError> {
+        let mut stmt = self
+            .conn
+            .prepare("select key, value from kv where namespace='connection' order by key")
+            .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| BrokerError::Storage(format!("sqlite query failed: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(
+                row.map_err(|e| BrokerError::Storage(format!("sqlite row failed: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
     pub fn purge_legacy_otp_markers(&self) -> Result<(), BrokerError> {
         self.conn
             .execute("delete from kv where namespace='otp-used'", [])

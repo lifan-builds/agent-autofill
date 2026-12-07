@@ -17,6 +17,26 @@ pub enum BrokerError {
     #[error("{0}")]
     Storage(String),
 
+    #[error("{message}")]
+    AuthCode {
+        reason: String,
+        message: String,
+        next_action: String,
+    },
+
+    #[error("{message}")]
+    MessagesUnavailable {
+        reason: String,
+        message: String,
+        next_action: String,
+    },
+
+    #[error("{0}")]
+    EmailAuth(String),
+
+    #[error("{0}")]
+    EmailAdapter(String),
+
     #[error("{0}")]
     CredentialStore(#[from] CredentialStoreError),
 }
@@ -28,7 +48,35 @@ impl BrokerError {
             Self::Authorization(_) => "AuthorizationError",
             Self::CredentialUse(_) => "CredentialUseError",
             Self::Storage(_) => "ValueError",
+            Self::AuthCode { .. } => "AuthCodeError",
+            Self::MessagesUnavailable { .. } => "MessagesUnavailable",
+            Self::EmailAuth(_) => "IMAPAuthenticationError",
+            Self::EmailAdapter(_) => "IMAPAdapterError",
             Self::CredentialStore(_) => "CredentialStoreError",
+        }
+    }
+
+    pub fn auth_code(
+        reason: impl Into<String>,
+        message: impl Into<String>,
+        next_action: impl Into<String>,
+    ) -> Self {
+        Self::AuthCode {
+            reason: reason.into(),
+            message: message.into(),
+            next_action: next_action.into(),
+        }
+    }
+
+    pub fn messages_unavailable(
+        reason: impl Into<String>,
+        message: impl Into<String>,
+        next_action: impl Into<String>,
+    ) -> Self {
+        Self::MessagesUnavailable {
+            reason: reason.into(),
+            message: message.into(),
+            next_action: next_action.into(),
         }
     }
 }

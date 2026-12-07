@@ -15,7 +15,25 @@ class AgentAutofill < Formula
     end
   end
 
+  def caveats
+    <<~EOS
+      `agent-autofill-rs` reads your existing SQLite Fernet vault (~/.agent-autofill.sqlite3)
+      and macOS Keychain (`vault:v1`, Gmail/IMAP OAuth refresh tokens, and local service tokens)
+      with zero migration required.
+
+      Drop-in MCP server (all 29 tools):
+        agent-autofill-rs serve --service <antigravity|codex|devin>
+
+      Loopback browser-extension fill bridge:
+        agent-autofill-rs fill-server --host 127.0.0.1 --port 8766
+    EOS
+  end
+
   test do
     assert_match "Based on Agent Autofill by lifan-builds", shell_output("#{bin}/agent-autofill-rs --version")
+    rpc = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+    out = pipe_output("#{bin}/agent-autofill-rs serve", "#{rpc}\n")
+    assert_match "request_auth_code_for_recipient", out
+    assert_match "request_messages_auth_code", out
   end
 end

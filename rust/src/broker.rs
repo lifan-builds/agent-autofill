@@ -13,13 +13,16 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::context_memory::{
     CONTEXT_NAMESPACE, authorized_context_fields, get_task_context, is_context_fresh,
     scope_matches, write_context,
 };
+use crate::email_adapter::EmailAdapter;
+use crate::email_mime::EmailMessage;
 use crate::error::BrokerError;
+use crate::messages_adapter::{MessageAdapter, TextMessage};
 use crate::form_classify::{
     build_group_summary, chrome_field_semantic_ci, effective_form_field_label,
     is_ephemeral_locator_uid, masked_recipient_initials, normalize_form_label, safe_country_code,
@@ -318,8 +321,14 @@ type ScopePatchEntry = (String, String, Map<String, Value>, Map<String, Value>);
 type PreparedRecordWrite = (String, String, Map<String, Value>, Option<Map<String, Value>>);
 
 pub struct Broker {
-    store: Store,
-    sources: BTreeMap<String, Value>,
+    pub(crate) store: Store,
+    pub(crate) sources: BTreeMap<String, Value>,
+    pub(crate) email_adapters: HashMap<String, Arc<dyn EmailAdapter>>,
+    pub(crate) unavailable_email_sources: HashSet<String>,
+    pub(crate) removed_email_sources: HashSet<String>,
+    pub(crate) message_adapters: BTreeMap<String, Arc<dyn MessageAdapter>>,
+    pub(crate) memory_emails: HashMap<String, Vec<EmailMessage>>,
+    pub(crate) memory_texts: Vec<TextMessage>,
 }
 
 impl Broker {
@@ -329,7 +338,16 @@ impl Broker {
         for (key, item) in store.list_entries("source")? {
             sources.insert(key, item);
         }
-        Ok(Self { store, sources })
+        Ok(Self {
+            store,
+            sources,
+            email_adapters: HashMap::new(),
+            unavailable_email_sources: HashSet::new(),
+            removed_email_sources: HashSet::new(),
+            message_adapters: BTreeMap::new(),
+            memory_emails: HashMap::new(),
+            memory_texts: Vec::new(),
+        })
     }
 
     pub fn store(&self) -> &Store {
@@ -345,6 +363,61 @@ impl Broker {
         self.store.put("source", source_id, &item)?;
         self.sources.insert(source_id.to_string(), item);
         Ok(())
+    }
+
+    pub fn register_email_adapter(
+        &mut self,
+        source_id: &str,
+        adapter: Arc<dyn EmailAdapter>,
+        label: Option<&str>,
+    ) -> Result<(), BrokerError> {
+        if !self.sources.contains_key(source_id) {
+            self.add_source(source_id, "email", label.unwrap_or(source_id))?;
+        }
+        self.unavailable_email_sources.remove(source_id);
+        self.removed_email_sources.remove(source_id);
+        self.email_adapters.insert(source_id.to_string(), adapter);
+        Ok(())
+    }
+
+    pub fn mark_email_unavailable(&mut self, source_id: &str) {
+        self.email_adapters.remove(source_id);
+        self.unavailable_email_sources.insert(source_id.to_string());
+    }
+
+    pub fn remove_email_adapter(&mut self, source_id: &str) {
+        self.email_adapters.remove(source_id);
+        self.unavailable_email_sources.remove(source_id);
+    }
+
+    pub fn register_message_adapter(
+        &mut self,
+        source_id: &str,
+        adapter: Arc<dyn MessageAdapter>,
+        label: Option<&str>,
+    ) -> Result<(), BrokerError> {
+        if !self.sources.contains_key(source_id) {
+            self.add_source(source_id, "messages", label.unwrap_or(source_id))?;
+        }
+        self.removed_email_sources.remove(source_id);
+        self.message_adapters.insert(source_id.to_string(), adapter);
+        Ok(())
+    }
+
+    pub fn remove_message_adapter(&mut self, source_id: &str) {
+        self.message_adapters.remove(source_id);
+    }
+
+    pub fn has_unavailable_email_sources(&self) -> bool {
+        !self.unavailable_email_sources.is_empty()
+    }
+
+    pub fn set_memory_emails(&mut self, account_id: &str, messages: Vec<EmailMessage>) {
+        self.memory_emails.insert(account_id.to_string(), messages);
+    }
+
+    pub fn set_memory_texts(&mut self, messages: Vec<TextMessage>) {
+        self.memory_texts = messages;
     }
 
     // -- Agent identities & Grants -------------------------------------------
@@ -1796,7 +1869,7 @@ impl Broker {
 
     // -- Credentials ---------------------------------------------------------
 
-    fn credential_defaults(
+    pub(crate) fn credential_defaults(
         &self,
         key: &str,
         item: &Value,
