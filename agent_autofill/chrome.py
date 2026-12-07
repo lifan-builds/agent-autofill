@@ -1351,8 +1351,9 @@ def export_chrome_password_csv(
 
     fd = os.open(str(target), flags, 0o600)
     try:
-        if os.name != "nt":
-            os.fchmod(fd, 0o600)
+        fchmod = getattr(os, "fchmod", None)
+        if os.name != "nt" and fchmod is not None:
+            fchmod(fd, 0o600)
         with os.fdopen(fd, "w", newline="", encoding="utf-8") as handle:
             fd = -1
             writer = csv.writer(handle)
