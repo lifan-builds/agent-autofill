@@ -113,6 +113,27 @@ def test_documented_jal_sender_alias(origin):
     assert b.request_auth_code("service:test", "mail", origin, "login")["code"] == "475196"
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://participant.empower-retirement.com",
+        "https://empower-retirement.com",
+        "https://empower.com",
+    ],
+)
+def test_empower_retirement_sms_brand_alias(origin):
+    from agent_autofill.service_otp import _messages_otp_matches_target
+
+    assert _messages_otp_matches_target("83524", "Empower: Your security code is 5059.", origin)
+    assert not _messages_otp_matches_target("83524", "UnrelatedBank: Your security code is 5059.", origin)
+    b = broker()
+    b.email["mail"] = [
+        message("alerts@empower.com", body="Your Empower verification code is 5059.")
+    ]
+    if "empower-retirement.com" in origin:
+        assert b.request_auth_code("service:test", "mail", origin, "login")["code"] == "5059"
+
+
 @pytest.mark.parametrize(("messages", "reason"), [
     ([], "otp_not_found"), ([message(age=400)], "otp_stale"),
     ([message(body="Your code is 123456 and your code is 654321")], "otp_ambiguous"),

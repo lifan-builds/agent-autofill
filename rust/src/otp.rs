@@ -40,6 +40,7 @@ static OTP_SENDER_DOMAINS: LazyLock<HashMap<&'static str, &'static [&'static str
             ("airfrance.com", &["service-flyingblue.com"][..]),
             ("auth.openai.com", &["tm.openai.com", "tm1.openai.com"][..]),
             ("chatgpt.com", &["tm.openai.com", "tm1.openai.com"][..]),
+            ("empower-retirement.com", &["empower.com"][..]),
             (
                 "facebook.com",
                 &["facebookmail.com", "email.meta.com", "account.meta.com"][..],
@@ -52,6 +53,10 @@ static OTP_SENDER_DOMAINS: LazyLock<HashMap<&'static str, &'static [&'static str
             (
                 "m.facebook.com",
                 &["facebookmail.com", "email.meta.com", "account.meta.com"][..],
+            ),
+            (
+                "participant.empower-retirement.com",
+                &["empower.com", "empower-retirement.com"][..],
             ),
             ("www.airfrance.com", &["service-flyingblue.com"][..]),
             (
@@ -81,6 +86,8 @@ static SMS_OTP_BRAND_ALIASES: LazyLock<HashMap<&'static str, &'static [&'static 
             ("chatgpt.com", &["openai", "chatgpt"][..]),
             ("citi.com", &["citi", "citibank"][..]),
             ("citibank.com", &["citi", "citibank"][..]),
+            ("empower-retirement.com", &["empower", "empower retirement"][..]),
+            ("empower.com", &["empower", "empower retirement"][..]),
             ("facebook.com", &["facebook", "meta"][..]),
             ("fb.com", &["facebook", "meta"][..]),
             ("google.com", &["google"][..]),
@@ -1646,7 +1653,7 @@ impl Broker {
 
 #[cfg(test)]
 mod tests {
-    use super::otp_sender_matches;
+    use super::{messages_otp_matches_target, otp_sender_matches};
 
     #[test]
     fn jal_origins_match_jal_com_sender() {
@@ -1663,5 +1670,35 @@ mod tests {
             );
         }
         assert!(!otp_sender_matches("spoof@evil.example", "https://jallogin.jal.co.jp"));
+    }
+
+    #[test]
+    fn empower_retirement_sms_matches_empower_brand() {
+        for origin in [
+            "https://participant.empower-retirement.com",
+            "https://empower-retirement.com",
+            "https://empower.com",
+        ] {
+            assert!(
+                messages_otp_matches_target(
+                    "83524",
+                    "Empower: Your security code is 5059.",
+                    origin
+                ),
+                "expected {origin} to match Empower SMS"
+            );
+            assert!(
+                !messages_otp_matches_target(
+                    "83524",
+                    "UnrelatedBank: Your security code is 5059.",
+                    origin
+                ),
+                "expected {origin} to reject unrelated SMS"
+            );
+        }
+        assert!(otp_sender_matches(
+            "alerts@empower.com",
+            "https://participant.empower-retirement.com"
+        ));
     }
 }
