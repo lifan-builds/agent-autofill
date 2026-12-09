@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.2
+
+- Deduplicated repeated verification links within the same email and filtered
+  boilerplate same-origin URLs (root/homepage links, static assets, and footer
+  links such as privacy/terms/support/unsubscribe) when resolving an unambiguous
+  verification link in `agent_autofill/service_otp.py`.
+- Added Empower email OTP sender domain aliases (`empower.com` /
+  `empower-retirement.com` for `participant.empower-retirement.com` and
+  `empower-retirement.com`) and SMS brand aliases (`empower`,
+  `empower retirement`) in both the Python and Rust brokers.
+- Simplified POSIX storage permission/symlink probes in
+  `agent_autofill/storage.py` and tightened bundled `agent-autofill` skill docs
+  by moving retrieval, OTP, and dual-save reference details out of `SKILL.md`
+  into modular `references/` files.
+
 ## 0.3.1
 
 - Added JAL OTP sender domain alias (`jal.com`) for `jal.co.jp` and `www.jal.com`
