@@ -60,23 +60,44 @@ fn unix_now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// ureq 2 built with only the `native-tls` feature has no TLS backend unless each agent is given a
+/// connector explicitly; without it every https:// request fails with UnknownScheme.
+fn https_agent(timeout: Duration) -> Result<ureq::Agent, BrokerError> {
+    let tls = TlsConnector::new()
+        .map_err(|_| BrokerError::EmailAdapter("TLS connector could not be created".into()))?;
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(tls))
+        .redirects(0)
+        .timeout(timeout)
+        .build())
+}
+
 fn default_http_post(
     endpoint: &str,
     fields: &[(String, String)],
     timeout: Duration,
 ) -> Result<Value, BrokerError> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(timeout)
-        .build();
+    let agent = https_agent(timeout)?;
     let pairs: Vec<(&str, &str)> = fields
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let resp = agent
-        .post(endpoint)
-        .send_form(&pairs)
-        .map_err(|_| BrokerError::EmailAuth("OAuth token exchange failed".into()))?;
+    let resp = agent.post(endpoint).send_form(&pairs).map_err(|err| {
+        BrokerError::EmailAuth(match err {
+            // OAuth error codes (RFC 6749 section 5.2) are fixed, non-secret strings such as invalid_grant.
+            ureq::Error::Status(code, resp) => {
+                let mut body = Vec::new();
+                let _ = resp.into_reader().take(65_536).read_to_end(&mut body);
+                let oauth_error = serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+                    .filter(|e| e.len() <= 64 && e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                    .unwrap_or_else(|| "unknown".into());
+                format!("OAuth token exchange failed: HTTP {code} {oauth_error}")
+            }
+            ureq::Error::Transport(_) => "OAuth token exchange failed: network error".into(),
+        })
+    })?;
     let mut raw = Vec::new();
     resp.into_reader()
         .take(1_048_576)
@@ -97,10 +118,7 @@ fn default_http_get(
     bearer_token: &str,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), BrokerError> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(timeout)
-        .build();
+    let agent = https_agent(timeout)?;
     let result = agent
         .get(url)
         .set("Authorization", &format!("Bearer {bearer_token}"))
@@ -314,8 +332,7 @@ impl OAuthTokenProvider {
             &self.token_endpoint,
             &fields,
             Duration::from_secs(TOKEN_HTTP_TIMEOUT_SECS),
-        )
-        .map_err(|_| BrokerError::EmailAuth("OAuth token refresh failed".into()))?;
+        )?;
 
         let access_token = decoded
             .get("access_token")
@@ -418,11 +435,7 @@ impl GmailEmailAdapter {
         let token = self
             .oauth_provider
             .get_access_token()
-            .map_err(|_| {
-                GmailGetError::Other(BrokerError::EmailAuth(
-                    "Gmail OAuth authentication failed; reconnect this source".into(),
-                ))
-            })?;
+            .map_err(GmailGetError::Other)?;
         let mut url = format!("{}{path}", self.api_root);
         if !params.is_empty() {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -1215,6 +1228,22 @@ pub fn build_saved_email_adapter(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn https_agent_has_a_tls_backend() {
+        // Without a connector ureq fails every https:// request with UnknownScheme once the TCP
+        // connection is up, which is how every Gmail/OAuth request was failing as "auth failed".
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || drop(listener.accept()));
+        let err = https_agent(Duration::from_secs(2))
+            .unwrap()
+            .get(&format!("https://127.0.0.1:{port}/"))
+            .call()
+            .unwrap_err();
+        assert_ne!(err.kind(), ureq::ErrorKind::UnknownScheme, "{err}");
+    }
+
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use std::sync::atomic::{AtomicUsize, Ordering};

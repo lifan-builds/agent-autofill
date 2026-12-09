@@ -1095,10 +1095,9 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                 | BrokerError::CredentialUse(m) => m.clone(),
                 BrokerError::AuthCode { message, .. }
                 | BrokerError::MessagesUnavailable { message, .. } => message.clone(),
-                BrokerError::EmailAuth(_) => {
-                    "Email authentication failed; run email-test for this source and reconnect its authorization"
-                        .into()
-                }
+                BrokerError::EmailAuth(reason) => format!(
+                    "Email authentication failed ({reason}); run email-test for this source and reconnect its authorization"
+                ),
                 BrokerError::CredentialStore(e) => e.message.clone(),
                 BrokerError::Storage(_) | BrokerError::EmailAdapter(_) => {
                     "Request failed; backend details were withheld".into()
