@@ -417,6 +417,57 @@ def test_request_verification_link_refuses_wrong_origin_ambiguity_and_expiry():
         )
 
 
+def test_request_verification_link_dedups_repeated_url_and_ignores_footer_links():
+    b = Broker(Store(":memory:", key=b"m" * 32))
+    b.add_source("mail", "email", "Owner")
+    b.store.put(
+        "connection",
+        "mail",
+        {"source_id": "mail", "kind": "imap", "username": "owner@example.test"},
+    )
+    magic = "https://ola.cv/auth/session/owner@example.test?expires=1796786260&signature=abc123"
+    body = (
+        f"Welcome to https://ola.cv !\n"
+        f"Sign in: {magic}\n"
+        f"If the button doesn't work, paste {magic}\n"
+        f"Logo: https://ola.cv/logo.png | Privacy: https://ola.cv/privacy\n"
+    )
+    b.email["mail"] = [
+        EmailMessage(
+            "verification-magic-1",
+            "mail",
+            "no-reply@ola.cv",
+            "Sign in to ola.cv",
+            body,
+            datetime.now(UTC).isoformat(),
+        )
+    ]
+    b.grant("codex", "email.verification_link", "mail", "https://ola.cv", "login")
+    res = b.request_verification_link_for_recipient(
+        "codex", "owner@example.test", "https://ola.cv", "login"
+    )
+    assert res["url"] == magic
+
+    # Two distinct verification links on the same origin remain ambiguous.
+    b.email["mail"] = [
+        EmailMessage(
+            "verification-magic-2",
+            "mail",
+            "no-reply@ola.cv",
+            "Sign in",
+            (
+                "Link A: https://ola.cv/auth/session/a?expires=1&signature=aaa\n"
+                "Link B: https://ola.cv/auth/session/b?expires=2&signature=bbb\n"
+            ),
+            datetime.now(UTC).isoformat(),
+        )
+    ]
+    with pytest.raises(BrokerError, match="no unambiguous"):
+        b.request_verification_link_for_recipient(
+            "codex", "owner@example.test", "https://ola.cv", "login"
+        )
+
+
 def test_verification_link_does_not_reuse_an_otp_grant():
     b = Broker(Store(":memory:", key=b"v" * 32))
     b.add_source("mail", "email", "Owner")

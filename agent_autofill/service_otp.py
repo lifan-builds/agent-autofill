@@ -114,6 +114,68 @@ _VERIFICATION_LINK_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 _VERIFICATION_LINK_TRAILING = ".,;:!?)]}>'"
 
+_VERIFICATION_LINK_STATIC_EXTS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".webp",
+    ".ico",
+    ".css",
+    ".js",
+)
+
+_VERIFICATION_LINK_FOOTER_SEGMENTS = frozenset(
+    {
+        "about",
+        "blog",
+        "contact",
+        "docs",
+        "faq",
+        "help",
+        "legal",
+        "preferences",
+        "pricing",
+        "privacy",
+        "security",
+        "settings",
+        "status",
+        "support",
+        "terms",
+        "tos",
+        "unsubscribe",
+    }
+)
+
+_VERIFICATION_LINK_AUTH_RE = re.compile(
+    r"(?:^|[/_.-])(?:verify|verification|confirm|confirmation|activate|activation|"
+    r"auth|login|log-in|signin|sign-in|magic|session|callback|sso|oauth|token|"
+    r"reset|invite|accept|approve|challenge|register|signup|sign-up|validate|redeem)(?:$|[/_.-])",
+    re.IGNORECASE,
+)
+
+_VERIFICATION_LINK_QUERY_RE = re.compile(
+    r"(?:^|&)(?:token|code|signature|sig|expires|key|nonce|oobcode|ticket|hash|"
+    r"secret|auth|jwt|session|verify|confirm|magic|state)=",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_verification_link(link: str) -> bool:
+    parsed = urlparse(link)
+    path = (parsed.path or "").strip()
+    query = (parsed.query or "").strip()
+    lower_path = path.lower()
+    if (not path or path == "/") and not query:
+        return False
+    if lower_path.endswith(_VERIFICATION_LINK_STATIC_EXTS):
+        return False
+    segments = [seg for seg in lower_path.split("/") if seg]
+    if segments and not query and all(seg in _VERIFICATION_LINK_FOOTER_SEGMENTS for seg in segments):
+        return False
+    return bool(_VERIFICATION_LINK_AUTH_RE.search(path) or _VERIFICATION_LINK_QUERY_RE.search(query))
+
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe63\uff0d]")
 
 _UNICODE_SPACE_RE = re.compile(r"[\u00a0\u2009\u202f\u3000]")
@@ -829,14 +891,27 @@ class _OtpMixin:
             if age < 0 or age > max_age_seconds:
                 continue
             text = f"{message.sender} {message.subject} {message.body}"
+            seen_in_message: set[str] = set()
             for raw_link in _VERIFICATION_LINK_PATTERN.findall(text):
                 link = raw_link.rstrip(_VERIFICATION_LINK_TRAILING)
+                if link in seen_in_message:
+                    continue
                 try:
                     link_origin = _normalize_origin(link, "verification link")
                 except BrokerError:
                     continue
                 if _origin_matches(link_origin, target):
+                    seen_in_message.add(link)
                     candidates.append((message, link))
+
+        if len(candidates) > 1:
+            narrowed = [
+                (message, link)
+                for message, link in candidates
+                if _looks_like_verification_link(link)
+            ]
+            if len(narrowed) == 1:
+                candidates = narrowed
 
         if len(candidates) != 1:
             raise BrokerError(
