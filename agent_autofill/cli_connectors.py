@@ -266,7 +266,7 @@ def _resolve_gmail_oauth_client(
             if type(provider) is not GoogleOAuthTokenProvider:
                 continue
             client = GoogleOAuthClient(provider.client_id, provider.client_secret)
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             continue
         unique_clients.setdefault(client.client_id, (source_id, client))
 

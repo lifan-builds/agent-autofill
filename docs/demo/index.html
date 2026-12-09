@@ -918,7 +918,9 @@ await mcp.callTool("grant.revoke", {
           try {
             await navigator.clipboard.writeText(text);
             return true;
-          } catch (_) {}
+          } catch (err) {
+            console.debug("Clipboard API unavailable, falling back to execCommand:", err);
+          }
         }
         const area = document.createElement("textarea");
         area.value = text;

@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 import stat
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,61 @@ if sys.platform == "win32":
     msvcrt = _msvcrt
 else:
     msvcrt = None
+
+_posix_getuid: Callable[[], int] | None
+_posix_fchmod: Callable[[int, int], None] | None
+if sys.platform != "win32":
+    _O_NOFOLLOW = os.O_NOFOLLOW
+    _O_DIRECTORY = os.O_DIRECTORY
+    _O_CLOEXEC = os.O_CLOEXEC
+    _posix_getuid = os.getuid
+    _posix_fchmod = os.fchmod
+else:  # pragma: no cover - Windows lacks POSIX open flags and fchmod/getuid.
+    _O_NOFOLLOW = 0
+    _O_DIRECTORY = 0
+    _O_CLOEXEC = 0
+    _posix_getuid = None
+    _posix_fchmod = None
+
+
+def _check_private_fd_owner_and_mode(
+    fd: int,
+    st: os.stat_result,
+    mode: int,
+    *,
+    label: str,
+    error_cls: type[Exception],
+) -> None:
+    if _posix_getuid is not None and st.st_uid != _posix_getuid():
+        raise error_cls(f"{label} is not owned by the current user")
+    if os.name != "nt" and _posix_fchmod is not None and stat.S_IMODE(st.st_mode) & 0o077:
+        _posix_fchmod(fd, mode)
+
+
+def _open_private_regular_file(
+    path: Path,
+    flags: int,
+    *,
+    mode: int | None,
+    non_regular_msg: str,
+    owner_label: str,
+    error_cls: type[Exception],
+) -> int:
+    if not _O_NOFOLLOW and path.is_symlink():
+        raise OSError(errno.ELOOP, "refusing to follow symlink", str(path))
+    open_flags = flags | _O_NOFOLLOW | _O_CLOEXEC
+    fd = os.open(path, open_flags) if mode is None else os.open(path, open_flags, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise error_cls(non_regular_msg)
+        _check_private_fd_owner_and_mode(
+            fd, st, 0o600, label=owner_label, error_cls=error_cls
+        )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _ensure_private_dir(path: Path) -> Path:
@@ -56,21 +111,14 @@ def _ensure_private_dir(path: Path) -> Path:
         if not stat.S_ISDIR(st.st_mode):
             raise RuntimeError("private application directory is not a directory")
         return path
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = os.open(path, flags)
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_DIRECTORY | _O_CLOEXEC)
     try:
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
             raise RuntimeError("private application directory is not a directory")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise RuntimeError("private application directory is not owned by the current user")
-        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
-            os.fchmod(fd, 0o700)
+        _check_private_fd_owner_and_mode(
+            fd, st, 0o700, label="private application directory", error_cls=RuntimeError
+        )
     finally:
         os.close(fd)
     return path
@@ -87,23 +135,15 @@ def _acquire_lock_file(filename: str):
 
     lock_dir = _vault_lock_dir()
     lock_path = lock_dir / filename
-    if not hasattr(os, "O_NOFOLLOW") and lock_path.is_symlink():
-        raise OSError(errno.ELOOP, "refusing to follow symlink", str(lock_path))
-    flags = (
-        os.O_RDWR
-        | os.O_CREAT
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+    fd = _open_private_regular_file(
+        lock_path,
+        os.O_RDWR | os.O_CREAT,
+        mode=0o600,
+        non_regular_msg="vault lock path is not a regular file",
+        owner_label="vault lock file",
+        error_cls=RuntimeError,
     )
-    fd = os.open(lock_path, flags, 0o600)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise RuntimeError("vault lock path is not a regular file")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise RuntimeError("vault lock file is not owned by the current user")
-        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
-            os.fchmod(fd, 0o600)
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
@@ -128,51 +168,32 @@ def _prepare_private_sqlite_file(db_path: Path) -> None:
     """Pre-create or validate a user-owned 0600 SQLite file before sqlite3.connect."""
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    if not hasattr(os, "O_NOFOLLOW") and db_path.is_symlink():
-        raise OSError(errno.ELOOP, "refusing to follow symlink", str(db_path))
-    flags = (
-        os.O_RDWR
-        | os.O_CREAT
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+    fd = _open_private_regular_file(
+        db_path,
+        os.O_RDWR | os.O_CREAT,
+        mode=0o600,
+        non_regular_msg="database path must be a regular file",
+        owner_label="database file",
+        error_cls=ValueError,
     )
-    fd = os.open(db_path, flags, 0o600)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("database path must be a regular file")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise ValueError("database file is not owned by the current user")
-        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
-            os.fchmod(fd, 0o600)
-    finally:
-        os.close(fd)
+    os.close(fd)
 
 
 def _tighten_existing_private_file(path: Path) -> None:
     """Validate and tighten an existing SQLite sidecar file without following symlinks."""
 
-    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
-        raise OSError(errno.ELOOP, "refusing to follow symlink", str(path))
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
     try:
-        fd = os.open(path, flags)
+        fd = _open_private_regular_file(
+            path,
+            os.O_RDONLY,
+            mode=None,
+            non_regular_msg="database sidecar path must be a regular file",
+            owner_label="database sidecar file",
+            error_cls=ValueError,
+        )
     except FileNotFoundError:
         return
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("database sidecar path must be a regular file")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise ValueError("database sidecar file is not owned by the current user")
-        if os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) & 0o077:
-            os.fchmod(fd, 0o600)
-    finally:
-        os.close(fd)
+    os.close(fd)
 
 
 def _looks_encrypted_audit(value: object) -> bool:

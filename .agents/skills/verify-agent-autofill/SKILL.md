@@ -36,7 +36,7 @@ Verify exit code `0`, valid JSON, and zero raw secret values in output. Under an
 ## Drive
 
 - **Synthetic memory-only demo:** Run `env HOME="$AA_SCRATCH/home" XDG_DATA_HOME="$AA_SCRATCH/data" DISABLE_AUTOUPDATER=1 "$AA_BIN" demo` and confirm clean exit with synthetic profile data.
-- **Stdio MCP handshake:** Pipe JSON-RPC `initialize` + `tools/list` into `env HOME="$AA_SCRATCH/home" XDG_DATA_HOME="$AA_SCRATCH/data" DISABLE_AUTOUPDATER=1 "$AA_BIN" --db "$AA_SCRATCH/vault.db" serve` (and `agent-autofill-rs --db "$AA_SCRATCH/vault.db" serve` when built) and verify all 29 MCP tools register with zero stdout noise.
+- **Stdio MCP handshake:** Pipe JSON-RPC `initialize` + `tools/list` into `env HOME="$AA_SCRATCH/home" XDG_DATA_HOME="$AA_SCRATCH/data" DISABLE_AUTOUPDATER=1 "$AA_BIN" --db "$AA_SCRATCH/vault.db" serve` (and `agent-autofill-rs --db "$AA_SCRATCH/vault.db" serve` when built) and verify every registered MCP tool (`catalog.TOOLS`) appears with zero stdout noise.
 - **Test & lint gates:** `python3 -m pytest -q tests`, `node --test tests/agent_autofill/*.test.cjs`, `mypy agent_autofill`, `ruff check agent_autofill tests`.
 
 See [features/README.md](features/README.md) for per-feature user POV flows.

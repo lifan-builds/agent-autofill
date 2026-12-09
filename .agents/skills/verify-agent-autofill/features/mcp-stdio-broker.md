@@ -2,7 +2,7 @@
 
 ## Sub-features
 - JSON-lines stdio `initialize` handshake & attribution
-- `tools/list` returning the full broker tool catalog (29 tools in Rust/Python)
+- `tools/list` returning the full broker tool catalog (matching `catalog.TOOLS` in Python/Rust)
 - Read-only `list_sources` call against empty isolated vault
 
 ## How to get to it (user POV)
@@ -18,7 +18,7 @@ printf '%s\n' \
     "$AA_BIN" --db "$AA_SCRATCH/vault.db" serve \
   > "$AA_EVIDENCE/mcp-tools.jsonl"
 ```
-Verify: Both JSON-RPC responses parse cleanly and `tools/list` returns all 29 broker tools without stdout noise.
+Verify: Both JSON-RPC responses parse cleanly and `tools/list` returns every registered broker tool (`catalog.TOOLS`) without stdout noise.
 
 ## Gotchas
 - Never log secrets or non-JSON text to stdout in `serve` mode.
