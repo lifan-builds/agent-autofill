@@ -1,0 +1,14 @@
+# Agent Autofill
+
+> Local-first personal data vault and MCP broker for AI agents on macOS with origin-bound credential handoff.
+
+## Links
+- GitHub: https://github.com/lifan-builds/agent-autofill
+- Showcase: https://clifan.com/agent-autofill/
+- Interactive Walkthrough Demo: https://clifan.com/agent-autofill/demo/ (supports `?step=1`..`?step=6`)
+- License: Apache-2.0
+
+## Key Capabilities
+- Stores profile fields, credentials, and financial records locally with encryption; never sends vault values to cloud backends.
+- Exposes value-free inventory and metadata previews to AI agents via MCP, requiring explicit human consent before origin-bound delivery.
+- Supports Chrome profile import, email/Messages verification code retrieval, and per-grant revocation.
