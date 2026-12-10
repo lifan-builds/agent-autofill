@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+- Enabled a TLS backend (`rustls`) on `ureq` agents in the native Rust broker
+  (`agent-autofill-rs`) so Gmail API and Google OAuth email sources work
+  natively without falling back on TLS errors.
+- Added machine-readable `llms.txt` for AI crawler and agent discovery.
+
 ## 0.3.2
 
 - Deduplicated repeated verification links within the same email and filtered
