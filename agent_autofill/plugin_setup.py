@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
-"""Installer for the bundled Agent Autofill skills, Antigravity plugin, and DeepSeek Harness config."""
+"""Install the Agent Autofill skill and register its local MCP server with agent clients."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import json
 import shutil
 import sys
 from pathlib import Path
+
+from .mcp_config import MCP_CONFIG_PATHS, mcp_command, write_mcp_config
 
 BUNDLE_ROOT = Path(__file__).resolve().parent / "bundle"
 SKILLS_SOURCE_DIR = BUNDLE_ROOT / "skills"
@@ -136,17 +138,17 @@ def configure_plugin_setup_parser(parser: argparse.ArgumentParser) -> argparse.A
     parser.add_argument(
         "--claude",
         action="store_true",
-        help="Install the Agent Autofill skill into ~/.claude/skills/",
+        help="Install the Claude Code skill and register MCP in ~/.claude.json",
     )
     parser.add_argument(
         "--codex",
         action="store_true",
-        help="Install the Agent Autofill skill into ~/.codex/skills/",
+        help="Install the Codex skill and register MCP in ~/.codex/config.toml",
     )
     parser.add_argument(
         "--cursor",
         action="store_true",
-        help="Install the Agent Autofill skill into ~/.cursor/skills/",
+        help="Install the Cursor skill and register MCP in ~/.cursor/mcp.json",
     )
     parser.add_argument(
         "--dsh",
@@ -209,7 +211,10 @@ def run_plugin_setup_args(
         or (args.all and (home / ".gemini").exists())
         or (not explicit and (home / ".gemini").exists())
     )
-    do_claude = args.claude or ((args.all or not explicit) and (home / ".claude").exists())
+    do_claude = args.claude or (
+        (args.all or not explicit)
+        and ((home / ".claude").is_dir() or (home / MCP_CONFIG_PATHS["claude"]).is_file())
+    )
     do_codex = args.codex or ((args.all or not explicit) and (home / ".codex").exists())
     do_cursor = args.cursor or ((args.all or not explicit) and (home / ".cursor").exists())
     do_dsh = args.dsh or ((args.all or not explicit) and (home / ".dsh").exists())
@@ -218,6 +223,9 @@ def run_plugin_setup_args(
     written: list[str] = []
     notes: list[str] = []
     services_to_pair: list[str] = []
+    registration_failed = False
+    registration = "Would register" if args.dry_run else "Registered"
+    resolved_db = None if db_path in (None, "agent-autofill.sqlite3") else db_path
 
     if do_shared:
         written.extend(install_skills(home / ".agents" / "skills", dry_run=args.dry_run))
@@ -229,43 +237,58 @@ def run_plugin_setup_args(
         )
         services_to_pair.append("antigravity")
         plugin_dir = home / ".gemini" / "config" / "plugins" / "agent-autofill"
-        if args.dry_run:
-            notes.append(f"Would install Antigravity plugin to {plugin_dir}/.")
-        else:
-            notes.append(
-                f"Antigravity plugin ready ({plugin_dir}/): loads automatically on the next turn."
+        notes.append(f"{registration} Antigravity MCP in {plugin_dir / 'mcp_config.json'}.")
+    for client, label, selected in (
+        ("claude", "Claude Code", do_claude),
+        ("codex", "Codex", do_codex),
+        ("cursor", "Cursor", do_cursor),
+    ):
+        if not selected:
+            continue
+        written.extend(install_skills(home / f".{client}" / "skills", dry_run=args.dry_run))
+        config = home / MCP_CONFIG_PATHS[client]
+        if not args.dry_run:
+            command, server_args = mcp_command(
+                client, use_installed_bin=args.use_installed_bin, db_path=resolved_db,
             )
-    if do_claude:
-        written.extend(install_skills(home / ".claude" / "skills", dry_run=args.dry_run))
-        notes.append(
-            "Claude Code MCP: agent-autofill mcp-install --client claude --write"
-        )
-    if do_codex:
-        written.extend(install_skills(home / ".codex" / "skills", dry_run=args.dry_run))
-        notes.append("Codex MCP: agent-autofill mcp-install --client codex --write")
-    if do_cursor:
-        written.extend(install_skills(home / ".cursor" / "skills", dry_run=args.dry_run))
-        notes.append("Cursor MCP: agent-autofill mcp-install --client cursor --write")
+            try:
+                write_mcp_config(client, config, command, server_args)
+            except (OSError, ValueError):
+                notes.append(
+                    f"{label} skill installed. Could not register MCP in {config}. "
+                    f"Check the file format and permissions, then rerun plugin-setup --{client}."
+                )
+                registration_failed = True
+                continue
+        written.append(str(config))
+        services_to_pair.append(client)
+        notes.append(f"{registration} {label} MCP in {config}.")
     if do_dsh:
         dsh_path = install_dsh_config(
             home, dry_run=args.dry_run, use_installed_bin=args.use_installed_bin
         )
         written.append(dsh_path)
         services_to_pair.append("dsh")
+        notes.append(f"{registration} DeepSeek Harness MCP in {dsh_path}.")
+
+    if not args.skill_only and not services_to_pair and not registration_failed:
         notes.append(
-            f"DeepSeek Harness (dsh) MCP ready ({dsh_path}): hot-reloads without restarting dsh."
+            "No MCP client detected. Select a client with --claude, --codex, --cursor, "
+            "--antigravity, or --dsh to register the server."
         )
 
     if not args.dry_run and not args.no_pair and args.home is None and services_to_pair:
         from .local import connect_service
 
-        resolved_db = None if db_path in (None, "agent-autofill.sqlite3") else db_path
         for svc in services_to_pair:
             try:
                 conn = connect_service(svc, resolved_db)
                 conn.close()
+                notes.append(f"Paired vault service {svc}.")
             except RuntimeError as exc:
                 notes.append(f"Vault pairing skipped for {svc}: {exc}")
+    elif services_to_pair and not args.dry_run:
+        notes.append(f"Vault pairing skipped with {'--home' if args.home is not None else '--no-pair'}.")
 
     action = "Would write" if args.dry_run else "Installed"
     sys.stdout.write(
@@ -277,4 +300,4 @@ def run_plugin_setup_args(
         sys.stdout.write(f"Note: {note}\n")
     if not args.dry_run and getattr(sys.stdout, "isatty", lambda: False)():
         sys.stdout.write("Star on GitHub: https://github.com/lifan-builds/agent-autofill\n")
-    return 0
+    return int(registration_failed)

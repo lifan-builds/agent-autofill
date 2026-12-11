@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import csv
+import secrets
 import sqlite3
 from pathlib import Path
 
@@ -608,7 +609,109 @@ def test_chrome_payment_cards_empty_nickname_with_billing_postal_code_and_cli_fl
     assert read["billing_postal_code"] == "94107"
 
 
-def test_chrome_password_sync_status_and_export_csv(tmp_path):
+@pytest.fixture
+def chrome_safe_storage(monkeypatch):
+    key = secrets.token_urlsafe(24)
+    monkeypatch.setattr(chrome, "_macos_safe_storage_password", lambda: key)
+    return key
+
+
+def test_chrome_password_sync_status_rechecks_rotated_value(tmp_path, chrome_safe_storage):
+    original = "é" + secrets.token_urlsafe(24)
+    old_blob = _encrypt_chrome_password(original, chrome_safe_storage)
+    profile = _password_profile(tmp_path, old_blob)
+    broker = Broker(Store(tmp_path / "vault.db", key=secrets.token_bytes(32)))
+    origin = "https://www.example.com"
+    broker.put_credential("login", "Login", origin, "Ada", original)
+    assert chrome.chrome_password_sync_status(profile, broker)["synced_count"] == 1
+
+    broker.generate_credential_local(origin, "Ada", credential_id="login", overwrite=True)
+    stale = chrome.chrome_password_sync_status(profile, broker)
+    assert [row["credential_id"] for row in stale["pending"]] == ["login"]
+    assert broker.list_credentials()[0]["chrome_sync_status"] == "pending"
+
+    output = tmp_path / "pending.csv"
+    export = chrome.export_chrome_password_csv(profile, broker, output_path=output, approved=True)
+    assert export["credential_ids"] == ["login"]
+    with output.open(encoding="utf-8", newline="") as handle:
+        current = next(csv.DictReader(handle))["password"]
+
+    db = sqlite3.connect(profile / "Login Data For Account")
+    db.execute("create table logins (origin_url text, username_value text, password_value blob)")
+    db.execute("pragma journal_mode=WAL")
+    try:
+        db.execute(
+            "insert into logins values (?, ?, ?)",
+            (origin, "ada", _encrypt_chrome_password(current, chrome_safe_storage)),
+        )
+        db.commit()
+        preview = chrome.chrome_password_sync_status(profile, broker, update_vault=False)
+        assert preview["synced_count"] == 1
+        assert broker.list_credentials()[0]["chrome_sync_status"] == "pending"
+        verified = chrome.chrome_password_sync_status(profile, broker)
+    finally:
+        db.close()
+    assert verified["chrome_entry_count"] == 1
+    assert verified["synced_count"] == 1
+    assert broker.list_credentials()[0]["chrome_sync_status"] == "synced"
+    disclosed = any(value in str((stale, export, preview, verified)) for value in (original, current))
+    assert not disclosed
+
+
+def test_chrome_password_sync_status_skips_unverifiable_rows_without_keychain(tmp_path, monkeypatch):
+    def unexpected_key_lookup():
+        pytest.fail("Verification requested a key for an ineligible Chrome row")
+
+    monkeypatch.setattr(chrome, "_macos_safe_storage_password", unexpected_key_lookup)
+    profile = tmp_path / "Default"
+    profile.mkdir()
+    db = sqlite3.connect(profile / "Login Data")
+    db.execute(
+        "create table logins (origin_url text, username_value text, password_value blob, "
+        "blacklisted_by_user integer)"
+    )
+    origin = "https://example.com"
+    supported = b"v10" + bytes(16)
+    db.executemany(
+        "insert into logins values (?, ?, ?, ?)",
+        [
+            (origin, "ada", None, 0),
+            (origin, "ada", b"v20" + bytes(16), 0),
+            (origin, "ada", b"v10", 0),
+            (origin, "ada", supported, 1),
+            (origin, "other", supported, 0),
+            (origin, "skipped", supported, 0),
+        ],
+    )
+    db.commit()
+    db.close()
+    broker = Broker(Store(tmp_path / "vault.db", key=secrets.token_bytes(32)))
+    broker.generate_credential_local(origin, "ada", credential_id="login")
+    broker.generate_credential_local(origin, "skipped", dual_save_chrome=False)
+    broker.set_credential_chrome_sync_status("login", "synced")
+    status = chrome.chrome_password_sync_status(profile, broker)
+    assert status["synced_count"] == 0
+    assert status["pending_count"] == 1
+    assert status["skipped_count"] == 1
+
+
+def test_chrome_password_sync_status_locked_key_keeps_pending_exportable(tmp_path, monkeypatch):
+    def locked_storage():
+        raise ChromeImportError("Chrome Safe Storage is unavailable")
+
+    monkeypatch.setattr(chrome, "_macos_safe_storage_password", locked_storage)
+    password = secrets.token_urlsafe(24)
+    profile = _password_profile(tmp_path, _encrypt_chrome_password(password, secrets.token_urlsafe(24)))
+    broker = Broker(Store(tmp_path / "vault.db", key=secrets.token_bytes(32)))
+    broker.put_credential("login", "Login", "https://example.com", "ada", password)
+    export = chrome.export_chrome_password_csv(
+        profile, broker, output_path=tmp_path / "pending.csv", approved=True
+    )
+    assert export["credential_ids"] == ["login"]
+    assert broker.list_credentials()[0]["chrome_sync_status"] == "pending"
+
+
+def test_chrome_password_sync_status_and_export_csv(tmp_path, chrome_safe_storage):
     import csv
     import os
     import stat
@@ -621,14 +724,15 @@ def test_chrome_password_sync_status_and_export_csv(tmp_path):
 
     profile = tmp_path / "Default"
     profile.mkdir()
-    # Chrome already has github.com / main-user in Login Data For Account, NOT alt-user.
+    main_password = secrets.token_urlsafe(24)
+    # Only the main account was saved to Chrome.
     db = sqlite3.connect(profile / "Login Data For Account")
     db.execute(
         "create table logins (origin_url text, username_value text, password_value blob, blacklisted_by_user integer)"
     )
     db.execute(
         "insert into logins values (?, ?, ?, 0)",
-        ("https://github.com/login", "main-user", b"v10opaque"),
+        ("https://github.com/login", "main-user", _encrypt_chrome_password(main_password, chrome_safe_storage)),
     )
     db.commit()
     db.close()
@@ -638,7 +742,7 @@ def test_chrome_password_sync_status_and_export_csv(tmp_path):
     broker.enable_trusted_local("service:local")
 
     broker.put_credential(
-        "gh-main", "GitHub Main", "https://github.com", "main-user", "SyntheticMain!99"
+        "gh-main", "GitHub Main", "https://github.com", "main-user", main_password
     )
     gen = broker.generate_and_store_password(
         "service:local",
@@ -664,7 +768,7 @@ def test_chrome_password_sync_status_and_export_csv(tmp_path):
     assert status["skipped_count"] == 1
     assert status["synced"][0]["credential_id"] == "gh-main"
     assert status["pending"][0]["credential_id"] == gen["credential_id"]
-    assert "SyntheticMain!99" not in str(status)
+    assert main_password not in str(status)
 
     # Refuses export without explicit approval
     with pytest.raises(ChromeImportError, match="explicit approval"):
@@ -692,29 +796,33 @@ def test_chrome_password_sync_status_and_export_csv(tmp_path):
     assert rows[0]["password"] not in str(exported)
 
 
-def test_chrome_password_sync_status_paginates_past_100_and_matches_empty_username(tmp_path):
+def test_chrome_password_sync_status_paginates_past_100_and_matches_empty_username(
+    tmp_path, chrome_safe_storage
+):
     from agent_autofill.chrome import chrome_password_sync_status
 
+    password = secrets.token_urlsafe(24)
+    ciphertext = _encrypt_chrome_password(password, chrome_safe_storage)
     profile = tmp_path / "Default"
     profile.mkdir()
     db = sqlite3.connect(profile / "Login Data")
     db.execute(
         "create table logins (origin_url text, username_value text, password_value blob, blacklisted_by_user integer)"
     )
-    db.execute("insert into logins values (?, ?, ?, 0)", ("http://127.0.0.1:8080/", "", b"v10x"))
+    db.execute("insert into logins values (?, ?, ?, 0)", ("http://127.0.0.1:8080/", "", ciphertext))
     for i in range(105):
         db.execute(
             "insert into logins values (?, ?, ?, 0)",
-            (f"https://site-{i:03d}.example.test/login", f"u{i}", b"v10x"),
+            (f"https://site-{i:03d}.example.test/login", f"u{i}", ciphertext),
         )
     db.commit()
     db.close()
 
     broker = Broker(Store(tmp_path / "vault.db", key=b"p" * 32))
-    broker.put_credential("local-empty", "127.0.0.1", "http://127.0.0.1:8080/", "", "Synth!1")
+    broker.put_credential("local-empty", "127.0.0.1", "http://127.0.0.1:8080/", "", password)
     for i in range(105):
         broker.put_credential(
-            f"cred-{i:03d}", f"Site {i}", f"https://site-{i:03d}.example.test", f"u{i}", "Synth!1"
+            f"cred-{i:03d}", f"Site {i}", f"https://site-{i:03d}.example.test", f"u{i}", password
         )
     broker.put_credential(
         "zzz-unsynced", "GitHub Alt", "https://github.com/signup", "lefthand-lab", "Synth!2"

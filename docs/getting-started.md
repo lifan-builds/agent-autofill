@@ -75,15 +75,22 @@ agent-autofill --db ~/.agent-autofill.sqlite3 setup
 ```
 
 The wizard can configure an agent identity, read-only email or Messages
-sources, and Chrome's `Default` profile. Skip any source you do not need yet;
-the local store remains usable. The Chrome intake keeps ambiguous groups held
-until the acting agent asks its classification questions and you approve the
-exact rows to save.
+sources, and a Chrome import. It uses Chrome's `Default` profile unless you
+select another with `--profile-dir`. You can skip any source.
 
-For the recommended ambiguity-aware Chrome seed, use the dedicated
-[Chrome seed onboarding guide](chrome-seed-onboarding.md). It keeps source
-groups intact, asks the agent to consult the classification guide, and holds
-unclear fields for a human answer before the final save review.
+During Chrome review, the wizard lists form autocomplete rows by field name
+and saved login metadata by site. To include credentials from a password CSV,
+supply its path and type `IMPORT` when prompted. The review lists each CSV
+credential by site and ID. Field values, usernames, and passwords stay hidden.
+
+Enter the row numbers you approve, separated by commas, or type `IMPORT ALL`
+to save every listed row. Press Enter to skip the Chrome import and continue
+setup. Only the selected rows are written to the encrypted vault. They replace
+any records with matching IDs.
+
+For structured names, contact details, and addresses, the agent-led intake
+keeps address groups together, asks about ambiguous fields, and shows exact
+ordinary values for approval. See the [Chrome seed onboarding guide](chrome-seed-onboarding.md).
 
 For a selected Chrome profile, keep the intake review-first:
 

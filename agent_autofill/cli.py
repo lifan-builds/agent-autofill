@@ -9,10 +9,7 @@ import getpass
 import json
 import re
 import sys
-import tomllib
 from collections.abc import Callable
-from datetime import date, time
-from io import StringIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -214,7 +211,7 @@ def _print_onboarding_banner() -> None:
         "Private memory for capable agents.",
         "1. Check the encrypted local vault",
         "2. Choose what to remember",
-        "3. Seed ordinary profile data from a selected Chrome profile",
+        "3. Review Chrome rows and choose which to import",
         "4. Review every access grant",
         "Use the agent-led Chrome seed guide for ambiguous fields.",
         "Press Ctrl-C at any prompt to cancel safely.",
@@ -538,69 +535,6 @@ def _interactive_profile(broker: Broker, args: argparse.Namespace) -> bool:
     return True
 
 
-def _toml_value(value: Any) -> str:
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
-    if isinstance(value, list):
-        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
-    if isinstance(value, dict):
-        fields = (f"{_toml_value(k)} = {_toml_value(v)}" for k, v in value.items())
-        return "{" + ", ".join(fields) + "}"
-    if isinstance(value, (date, time)):
-        return value.isoformat()
-    return str(value).lower()
-
-
-def _toml_statements(source: str):
-    lines = iter(StringIO(source))
-    for statement in lines:
-        while True:
-            try:
-                fields = tomllib.loads(statement)
-                break
-            except tomllib.TOMLDecodeError:
-                statement += next(lines)
-        yield statement, fields
-
-
-def _codex_config(source: str, command: str, args: list[str]) -> str:
-    config = tomllib.loads(source)
-    if "mcp_servers" in config:
-        kept = []
-        header = {}
-        in_server = False
-        for statement, fields in _toml_statements(source):
-            if not fields:
-                kept.append(statement)
-                continue
-            if statement.lstrip().startswith("["):
-                header = fields
-                in_server = "agent-autofill" in header.get("mcp_servers", {})
-            else:
-                if not header and "mcp_servers" in fields:
-                    if "." not in statement.partition("=")[0]:
-                        for name, server in fields["mcp_servers"].items():
-                            if name != "agent-autofill":
-                                kept.append(f"mcp_servers.{_toml_value(name)} = {_toml_value(server)}\n")
-                        continue
-                    if "agent-autofill" in fields["mcp_servers"]:
-                        continue
-                if header == {"mcp_servers": {}} and "agent-autofill" in fields:
-                    continue
-            if not in_server:
-                kept.append(statement)
-        source = "".join(kept)
-
-    section = (
-        "[mcp_servers.agent-autofill]\n"
-        f"command = {_toml_value(command)}\n"
-        f"args = {_toml_value(args)}\n"
-    )
-    merged = source.rstrip("\n") + "\n\n" + section if source else section
-    tomllib.loads(merged)
-    return merged
-
-
 def _cmd_update(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     from .update import run_update
 
@@ -712,27 +646,13 @@ def _cmd_connect(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace)
 
 
 def _cmd_mcp_install(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    import platform
-
     from .local import connect_service
+    from .mcp_config import MCP_CONFIG_PATHS, mcp_command, write_mcp_config
 
     service_name = (args.service or args.client).strip()
-    default_paths = {
-        "claude": (
-            Path.home()
-            / "Library/Application Support/Claude/claude_desktop_config.json"
-            if platform.system() == "Darwin"
-            else Path.home() / ".config/Claude/claude_desktop_config.json"
-        ),
-        "cursor": Path.home() / ".cursor/mcp.json",
-        "codex": Path.home() / ".codex/config.toml",
-        "antigravity": Path.home() / ".gemini/config/mcp_config.json",
-    }
-    target_path = (args.config_path or default_paths[args.client]).expanduser()
-    server_args = ["--service", service_name]
-    if args.db != "agent-autofill.sqlite3":
-        server_args.extend(["--db", str(Path(args.db).expanduser().resolve())])
-    server_command = "agent-autofill-server"
+    target_path = (args.config_path or Path.home() / MCP_CONFIG_PATHS[args.client]).expanduser()
+    db_arg = None if args.db == "agent-autofill.sqlite3" else args.db
+    server_command, server_args = mcp_command(service_name, use_installed_bin=True, db_path=db_arg)
     entry = {
         "command": server_command,
         "args": server_args,
@@ -748,28 +668,15 @@ def _cmd_mcp_install(_parser_obj: argparse.ArgumentParser, args: argparse.Namesp
     if not args.write:
         print(json.dumps(result, indent=2))
         return 0
-    db_arg = None if args.db == "agent-autofill.sqlite3" else args.db
     try:
         connection = connect_service(service_name, db_arg)
         connection.close()
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     try:
-        source = target_path.read_text(encoding="utf-8") if target_path.exists() else None
-        if args.client == "codex":
-            contents = _codex_config(source or "", server_command, server_args)
-        else:
-            existing = json.loads(source) if source is not None else {}
-            if not isinstance(existing, dict):
-                existing = {}
-            if not isinstance(existing.get("mcpServers"), dict):
-                existing["mcpServers"] = {}
-            existing["mcpServers"]["agent-autofill"] = entry
-            contents = json.dumps(existing, indent=2) + "\n"
+        write_mcp_config(args.client, target_path, server_command, server_args)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Could not merge MCP config: {target_path}") from exc
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(contents, encoding="utf-8")
     print(json.dumps(result, indent=2))
     _print_tty_star_hint(sys.stderr)
     return 0
@@ -1521,6 +1428,27 @@ def _cmd_chrome(broker: Broker, args: argparse.Namespace) -> int:
     return 0
 
 
+def _review_setup_chrome_rows(labels: list[str]) -> list[int]:
+    if not labels:
+        print("No Chrome rows to import.")
+        return []
+    print("Review the Chrome rows available to import into your local vault.")
+    print("Matching records will be replaced. Field values and passwords stay hidden.")
+    numbers = tuple(str(index) for index in range(1, len(labels) + 1))
+    for number, label in zip(numbers, labels):
+        print(f"  {number}. {label}")
+    choice = input(
+        "Enter reviewed row numbers to import (comma-separated), "
+        "type IMPORT ALL for every listed row, or press Enter to skip: "
+    ).strip()
+    if choice == "IMPORT ALL":
+        return list(range(len(labels)))
+    return [
+        int(number) - 1
+        for number in _setup_parse_selection(choice, "Chrome row numbers", numbers)
+    ]
+
+
 def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
     if args.command in {"start", "onboard"}:
         _print_onboarding_banner()
@@ -1535,6 +1463,7 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
     profile_dir = _default_setup_profile(args.profile_dir)
     result = {"autofill_fields": 0, "login_metadata": 0, "passwords": 0}
     if profile_dir:
+        print(f"Chrome profile for review: {profile_dir}")
         csv_path = (
             args.password_csv
             or input("Path to Chrome password CSV (blank to skip): ").strip()
@@ -1542,11 +1471,12 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
         )
         if csv_path:
             answer = input(
-                "Import passwords into encrypted local vault? type IMPORT to continue: "
+                "Type IMPORT to include CSV passwords in the local import review, "
+                "or press Enter to skip passwords: "
             )
             if answer != "IMPORT":
-                raise SystemExit("Password import cancelled")
-        result = cold_start(profile_dir, broker, csv_path)
+                csv_path = None
+        result = cold_start(profile_dir, broker, csv_path, review=_review_setup_chrome_rows)
     if (
         input("Configure a read-only IMAP mailbox now? [y/N] ").strip().lower()
         == "y"

@@ -11,6 +11,7 @@ metadata listings, audits, or diagnostics.
 import csv
 import hashlib
 import hmac
+import json
 import os
 import platform
 import re
@@ -19,6 +20,8 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -28,7 +31,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .models import now_iso
-from .service import Broker
+from .service import Broker, BrokerError, _normalize_origin
 
 
 class ChromeImportError(RuntimeError):
@@ -1090,9 +1093,11 @@ def sync_chrome_payment_cards(
     }
 
 
-def import_autofill(profile_dir: str | Path, broker: Broker) -> int:
-    profile_dir = _require_default_profile(profile_dir)
-    count = 0
+_ChromeImportRow = tuple[str, str, dict[str, Any]]
+
+
+def _autofill_rows(profile_dir: str | Path) -> list[_ChromeImportRow]:
+    rows = []
     for item in read_autofill(profile_dir):
         # Keep the historical identifier stable.  Only hashes that happen to
         # contain a long digit run need chunking for the broker's financial
@@ -1100,34 +1105,32 @@ def import_autofill(profile_dir: str | Path, broker: Broker) -> int:
         digest = hashlib.sha256(item["name"].encode()).hexdigest()[:20]
         suffix = digest if not re.search(r"\d{8,}", digest) else _opaque_hash_id(item["name"])
         field_id = "autofill:" + suffix
-        broker.put_profile(
-            field_id,
-            "chrome-autofill",
-            item["name"],
-            item["value"],
-            sensitivity="sensitive",
-        )
-        count += 1
-    return count
+        entry = {
+            "field_id": field_id,
+            "category": "chrome-autofill",
+            "display_name": item["name"],
+            "value": item["value"],
+            "sensitivity": "sensitive",
+        }
+        rows.append(("profile", field_id, entry))
+    return rows
 
 
-def import_login_metadata(profile_dir: str | Path, broker: Broker) -> int:
-    profile_dir = _require_default_profile(profile_dir)
-    count = 0
+def _login_metadata_rows(profile_dir: str | Path) -> list[_ChromeImportRow]:
+    rows = []
     for item in read_login_metadata(profile_dir):
         key = hashlib.sha256(
             (item.get("origin_url") or item.get("action_url") or "").encode()
         ).hexdigest()[:20]
-        broker.store.put("chrome-login-metadata", key, item)
-        count += 1
-    return count
+        rows.append(("chrome-login-metadata", key, item))
+    return rows
 
 
-def import_password_csv(csv_path: str | Path, broker: Broker) -> int:
+def _password_csv_rows(csv_path: str | Path) -> list[_ChromeImportRow]:
     path = Path(csv_path)
     if not path.exists():
         raise ChromeImportError(f"password CSV not found: {path}")
-    count = 0
+    rows = []
     with path.open(newline="", encoding="utf-8-sig") as handle:
         for row in csv.DictReader(handle):
             url = (row.get("url") or row.get("URL") or "").strip()
@@ -1137,11 +1140,58 @@ def import_password_csv(csv_path: str | Path, broker: Broker) -> int:
             if not url or not password:
                 continue
             ident = _opaque_hash_id(url, username)
-            broker.put_credential(
-                ident, name, url, username, password, row.get("note", "")
-            )
-            count += 1
-    return count
+            entry = {
+                "credential_id": ident,
+                "name": name,
+                "origin": url,
+                "username": username,
+                "password": password,
+                "note": row.get("note", ""),
+            }
+            rows.append(("credential", ident, entry))
+    return rows
+
+
+def _store_import_rows(broker: Broker, rows: list[_ChromeImportRow]) -> int:
+    records = []
+    for namespace, key, entry in rows:
+        if namespace == "profile":
+            entry = broker._prepare_profile_record(entry)
+        elif namespace == "credential":
+            entry = broker._prepare_credential_record(entry)
+            existing = broker.store.get(namespace, key)
+            if existing:
+                existing = broker._credential_defaults(key, existing)
+                entry["created_at"] = existing.get("created_at", entry["created_at"])
+        records.append((namespace, key, entry))
+    if records:
+        broker.store.put_many(records)
+    return len(records)
+
+
+def import_autofill(profile_dir: str | Path, broker: Broker) -> int:
+    return _store_import_rows(broker, _autofill_rows(profile_dir))
+
+
+def import_login_metadata(profile_dir: str | Path, broker: Broker) -> int:
+    return _store_import_rows(broker, _login_metadata_rows(profile_dir))
+
+
+def import_password_csv(csv_path: str | Path, broker: Broker) -> int:
+    return _store_import_rows(broker, _password_csv_rows(csv_path))
+
+
+def _import_row_label(row: _ChromeImportRow) -> str:
+    namespace, key, entry = row
+    if namespace == "profile":
+        return f"Autofill field {json.dumps(entry['display_name'])}"
+    url = entry.get("origin") or entry.get("origin_url") or entry.get("action_url")
+    try:
+        site = _normalize_origin(url)
+    except (BrokerError, ValueError):
+        site = "unknown site"
+    kind = "CSV credential" if namespace == "credential" else "Login metadata"
+    return f"{kind} {json.dumps(site)} ({key})"
 
 
 def _normalize_chrome_host(url_or_origin: str) -> str:
@@ -1155,8 +1205,8 @@ def _normalize_chrome_host(url_or_origin: str) -> str:
     return host
 
 
-def _read_chrome_login_keys(profile_dir: str | Path) -> set[tuple[str, str]]:
-    """Read (normalized_host, casefolded_username) pairs from Chrome without decrypting secrets."""
+def _read_chrome_login_ciphertexts(profile_dir: str | Path) -> dict[tuple[str, str], set[bytes]]:
+    """Group supported encrypted passwords by login across both Chrome stores."""
 
     profile_path = _require_default_profile(profile_dir)
     db_candidates = [
@@ -1164,9 +1214,9 @@ def _read_chrome_login_keys(profile_dir: str | Path) -> set[tuple[str, str]]:
         profile_path / "Login Data For Account",
     ]
     existing_dbs = [path for path in db_candidates if path.is_file()]
-    keys: set[tuple[str, str]] = set()
+    logins: dict[tuple[str, str], set[bytes]] = {}
     if not existing_dbs:
-        return keys
+        return logins
 
     with tempfile.TemporaryDirectory(prefix="agent-autofill-chrome-keys-") as tmp:
         tmp_dir = Path(tmp)
@@ -1186,24 +1236,39 @@ def _read_chrome_login_keys(profile_dir: str | Path) -> set[tuple[str, str]]:
                     }
                     if not {"origin_url", "username_value"}.issubset(cols):
                         continue
+                    password_column = "password_value" if "password_value" in cols else "null"
                     query = (
-                        "select origin_url, username_value from logins "
+                        f"select origin_url, username_value, {password_column} from logins "
                         "where origin_url is not null and origin_url != ''"
                     )
                     if "blacklisted_by_user" in cols:
                         query += " and (blacklisted_by_user is null or blacklisted_by_user = 0)"
-                    for origin_url, username_value in conn.execute(query).fetchall():
+                    for origin_url, username_value, encrypted in conn.execute(query):
                         host = _normalize_chrome_host(str(origin_url or ""))
                         username = str(username_value or "").strip().casefold()
-                        if host:
-                            keys.add((host, username))
+                        if not host:
+                            continue
+                        ciphertexts = logins.setdefault((host, username), set())
+                        if isinstance(encrypted, bytes) and encrypted.startswith(_CHROME_PASSWORD_PREFIXES):
+                            ciphertext = encrypted[3:]
+                            if ciphertext and len(ciphertext) % 16 == 0:
+                                ciphertexts.add(ciphertext)
                 finally:
                     conn.close()
             except (OSError, sqlite3.Error) as exc:
                 raise ChromeImportError(
                     "Chrome Login Data could not be read; close Chrome and retry"
                 ) from exc
-    return keys
+    return logins
+
+
+def _chrome_password_matches(password: str, key: bytes, ciphertexts: set[bytes]) -> bool:
+    """Compare macOS v10/v11 ciphertext without decrypting Chrome's passwords."""
+    padder = padding.PKCS7(algorithms.AES.block_size).padder()
+    padded = padder.update(password.encode("utf-8")) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(b" " * 16)).encryptor()
+    expected = encryptor.update(padded) + encryptor.finalize()
+    return any(hmac.compare_digest(expected, ciphertext) for ciphertext in ciphertexts)
 
 
 def _iter_all_credential_metadata(broker: Broker) -> list[dict[str, Any]]:
@@ -1231,30 +1296,52 @@ def chrome_password_sync_status(
     """Compare Agent Autofill credentials against Chrome Password Manager without exposing secrets."""
 
     profile_path = _require_default_profile(profile_dir)
-    chrome_keys = _read_chrome_login_keys(profile_path)
+    chrome_logins = _read_chrome_login_ciphertexts(profile_path)
     synced: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
-    for meta in _iter_all_credential_metadata(broker):
-        cid = str(meta["credential_id"])
-        host = _normalize_chrome_host(str(meta.get("origin") or ""))
-        username = str(meta.get("username") or "").strip().casefold()
-        current_status = str(meta.get("chrome_sync_status") or "pending")
+    @cache
+    def comparison_key() -> bytes | None:
+        try:
+            return _macos_chrome_key(_macos_safe_storage_password())
+        except ChromeImportError:
+            return None
+
+    rows = broker.store.db.execute(
+        "select key, value from kv where namespace='credential' order by key"
+    ).fetchall()
+    for row in rows:
+        cid = row["key"]
+        stored = broker.store._open(row["value"])
+        credential = broker._credential_defaults(cid, stored)
+        host = _normalize_chrome_host(str(credential["origin"] or ""))
+        username = str(credential["username"] or "").strip().casefold()
+        current_status = credential["chrome_sync_status"]
         summary = {
             "credential_id": cid,
-            "name": meta.get("name", cid),
-            "origin": meta.get("origin", ""),
-            "username": meta.get("username", ""),
+            "name": credential["name"],
+            "origin": credential["origin"],
+            "username": credential["username"],
             "chrome_sync_status": current_status,
         }
         if current_status == "skipped":
             skipped.append(summary)
             continue
-        in_chrome = bool(host and (host, username) in chrome_keys)
+        ciphertexts = chrome_logins.get((host, username))
+        password = credential["password"]
+        in_chrome = False
+        if ciphertexts and isinstance(password, str) and password and (key := comparison_key()) is not None:
+            in_chrome = _chrome_password_matches(password, key, ciphertexts)
         desired_status = "synced" if in_chrome else "pending"
         if update_vault and current_status != desired_status:
-            broker.set_credential_chrome_sync_status(cid, desired_status)
+            updated = broker.store.update_if(
+                "credential", cid,
+                lambda current: current == stored,
+                lambda current: {**current, "chrome_sync_status": desired_status, "updated_at": now_iso()},
+            )
+            if not updated:
+                raise ChromeImportError("Vault credential changed during Chrome verification; retry")
         summary["chrome_sync_status"] = desired_status
         if in_chrome:
             synced.append(summary)
@@ -1264,7 +1351,7 @@ def chrome_password_sync_status(
     return {
         "status": "ok",
         "profile": str(profile_path),
-        "chrome_entry_count": len(chrome_keys),
+        "chrome_entry_count": len(chrome_logins),
         "synced_count": len(synced),
         "pending_count": len(pending),
         "skipped_count": len(skipped),
@@ -1408,14 +1495,21 @@ def export_chrome_password_csv(
 
 
 def cold_start(
-    profile_dir: str | Path, broker: Broker, password_csv: str | Path | None = None
+    profile_dir: str | Path,
+    broker: Broker,
+    password_csv: str | Path | None = None,
+    *,
+    review: Callable[[list[str]], list[int]] | None = None,
 ) -> dict:
-    profile_dir = _require_default_profile(profile_dir)
-    result = {
-        "autofill_fields": import_autofill(profile_dir, broker),
-        "login_metadata": import_login_metadata(profile_dir, broker),
-        "passwords": 0,
-    }
+    rows = _autofill_rows(profile_dir) + _login_metadata_rows(profile_dir)
     if password_csv is not None:
-        result["passwords"] = import_password_csv(password_csv, broker)
-    return result
+        rows.extend(_password_csv_rows(password_csv))
+    if review is not None:
+        selected = review([_import_row_label(row) for row in rows])
+        rows = [rows[index] for index in selected]
+    _store_import_rows(broker, rows)
+    return {
+        "autofill_fields": sum(namespace == "profile" for namespace, _, _ in rows),
+        "login_metadata": sum(namespace == "chrome-login-metadata" for namespace, _, _ in rows),
+        "passwords": sum(namespace == "credential" for namespace, _, _ in rows),
+    }

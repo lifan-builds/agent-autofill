@@ -589,7 +589,7 @@ def _parser() -> argparse.ArgumentParser:
     onboard.add_argument("--approved", action="store_true", help="host assertion that the user approved the displayed proposal")
     mcp_install = sub.add_parser(
         "mcp-install",
-        help="print or write the local MCP server configuration for Claude, Cursor, Codex, or Antigravity",
+        help="print or write the local MCP server configuration for Claude Code, Cursor, Codex, or Antigravity",
     )
     mcp_install.add_argument(
         "--client",
@@ -615,7 +615,7 @@ def _parser() -> argparse.ArgumentParser:
 
     plugin_setup = sub.add_parser(
         "plugin-setup",
-        help="install the bundled Agent Autofill skills, native Antigravity plugin, or DeepSeek Harness config",
+        help="install the Agent Autofill skill and register its MCP server with selected clients",
     )
     configure_plugin_setup_parser(plugin_setup)
     update_cmd = sub.add_parser(

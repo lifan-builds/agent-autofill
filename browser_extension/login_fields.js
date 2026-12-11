@@ -43,9 +43,9 @@ function loginPage(action, expectedOrigin, username, password, options) {
   const user = usernames[0];
   let targetPasswords = passwords;
   if (isNewPasswordMode) {
-    if (fillMode === "password_change" && passwords.length >= 2) {
-      const nonCurrent = passwords.filter((el) => el.autocomplete !== "current-password");
-      if (nonCurrent.length >= 1 && nonCurrent.length <= 2) targetPasswords = nonCurrent;
+    if (fillMode === "password_change" && passwords.length) {
+      targetPasswords = passwords.filter((el) => !/(^|\s)current-password(\s|$)/i.test(el.autocomplete));
+      if (!targetPasswords.length) return {state: "missing"};
     }
     if (targetPasswords.length > 2) return {state: "ambiguous"};
     if (targetPasswords.length === 2 && targetPasswords[0].form !== targetPasswords[1].form) {

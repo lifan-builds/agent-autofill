@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
+import tomllib
+from pathlib import Path
+from unittest.mock import Mock, call
 
 from agent_autofill import cli
 from agent_autofill.plugin_setup import SKILL_NAMES
@@ -62,6 +64,84 @@ def test_plugin_setup_dry_run_and_use_installed_bin(tmp_path: Path, capsys) -> N
         ).read_text(encoding="utf-8")
     )
     assert mcp_cfg["mcpServers"]["agent-autofill"]["command"] == "agent-autofill-server"
+
+
+def test_plugin_setup_all_registers_and_pairs_detected_clients(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    connect = Mock()
+    monkeypatch.setattr("agent_autofill.local.connect_service", connect)
+    claude = tmp_path / ".claude.json"
+    codex = tmp_path / ".codex/config.toml"
+    cursor = tmp_path / ".cursor/mcp.json"
+    codex.parent.mkdir()
+    cursor.parent.mkdir()
+    (tmp_path / ".gemini").mkdir()
+    (tmp_path / ".dsh").mkdir()
+    json_config = {"projects": {"example": {}}, "mcpServers": {"other": {"command": "keep"}}}
+    claude.write_text(json.dumps(json_config))
+    cursor.write_text(json.dumps(json_config))
+    codex.write_text('[mcp_servers.other]\ncommand = "keep"\n')
+
+    for _ in range(2):
+        assert cli.main(["plugin-setup", "--all"]) == 0
+        output = capsys.readouterr().out
+        for client, path in (("claude", claude), ("codex", codex), ("cursor", cursor)):
+            assert str(path) in output
+            assert (tmp_path / f".{client}/skills/agent-autofill/SKILL.md").is_file()
+            entry = {
+                "command": "uvx",
+                "args": ["--from", "agent-autofill", "agent-autofill-server", "--service", client],
+            }
+            if client == "codex":
+                assert tomllib.loads(path.read_text())["mcp_servers"] == {
+                    "other": {"command": "keep"}, "agent-autofill": entry,
+                }
+            else:
+                expected = {
+                    **json_config,
+                    "mcpServers": {**json_config["mcpServers"], "agent-autofill": entry},
+                }
+                assert json.loads(path.read_text()) == expected
+        assert "mcp-install --client" not in output
+        assert connect.call_args_list == [
+            call(client, None) for client in ("antigravity", "claude", "codex", "cursor", "dsh")
+        ]
+        connect.reset_mock()
+
+
+def test_plugin_setup_explicit_client_dry_run_and_pairing_options(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    connect = Mock()
+    monkeypatch.setattr("agent_autofill.local.connect_service", connect)
+    db = tmp_path / "my-vault.db"
+    command = ["--db", str(db), "plugin-setup", "--cursor", "--use-installed-bin"]
+    config = tmp_path / ".cursor/mcp.json"
+    assert cli.main([*command, "--dry-run"]) == 0
+    assert str(config) in capsys.readouterr().out
+    assert not config.exists()
+    assert not config.parent.exists()
+    assert cli.main([*command, "--no-pair"]) == 0
+    assert json.loads(config.read_text())["mcpServers"]["agent-autofill"] == {
+        "command": "agent-autofill-server", "args": ["--service", "cursor", "--db", str(db.resolve())],
+    }
+    other_home = tmp_path / "alternate"
+    assert cli.main([*command, "--home", str(other_home)]) == 0
+    assert (other_home / ".cursor/mcp.json").is_file()
+    assert not (tmp_path / ".claude.json").exists()
+    connect.assert_not_called()
+
+
+def test_plugin_setup_reports_invalid_config_and_registers_other_client(tmp_path, capsys):
+    claude = tmp_path / ".claude.json"
+    original = '{"mcpServers": ["private-config-value"]}'
+    claude.write_text(original)
+    assert cli.main(["plugin-setup", "--claude", "--cursor", "--home", str(tmp_path)]) == 1
+    output = capsys.readouterr().out
+    assert str(claude) in output and "private-config-value" not in output
+    assert claude.read_text() == original
+    assert (tmp_path / ".cursor/mcp.json").is_file()
 
 
 def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:

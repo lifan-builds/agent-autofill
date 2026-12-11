@@ -128,6 +128,22 @@ test('password_change mode skips current-password input and fills only new/confi
   assert.equal(f.pass[2].value, 'Synthetic!Rotated99');
 });
 
+test('rotation rejects current-password-only forms at preflight and delivery', () => {
+  const options = {fillMode: 'password_change'};
+  for (const [users, autocomplete] of [
+    [0, 'current-password'],
+    [1, 'section-login current-password webauthn'],
+  ]) {
+    const f = fixture({users});
+    f.pass[0].autocomplete = autocomplete;
+    assert.equal(f.run('check', 'https://example.test', null, null, options).state, 'missing');
+    assert.equal(f.run('fill', 'https://example.test', 'user', 'synthetic', options).state, 'missing');
+    assert.equal(f.pass[0].value, '');
+    assert.deepEqual(f.pass[0].events, []);
+    for (const field of f.user) assert.deepEqual(field.events, []);
+  }
+});
+
 test('chrome_save mode stores credential via PasswordCredential without requiring password inputs', () => {
   const stored = [];
   const f = fixture({users: 0, passwords: 0});

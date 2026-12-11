@@ -27,13 +27,17 @@
 
 ## Quickstart
 
-Install the local MCP server + skill for **Claude Code, Antigravity, Codex, or Cursor** in one command, then verify the read, one-time handoff, and revocation boundaries in 10 seconds (memory-only; touches no Keychain, vault, browser, mail, or Messages data):
+Register the local MCP server and install its skill for each detected client, including **Claude Code, Antigravity, Codex, Cursor, and DeepSeek Harness**.
 
 ```bash
-# 1. Install local MCP server + skill across detected clients
 uvx --from agent-autofill agent-autofill plugin-setup --all
+```
 
-# 2. Verify in 10 seconds (synthetic, memory-only)
+Setup prints each client's MCP config path and vault pairing status. For Claude Code it uses the user-scoped `~/.claude.json`. For Codex and Cursor it merges the server into `~/.codex/config.toml` and `~/.cursor/mcp.json`. If your client hasn't created a config directory yet, select it explicitly, for example with `plugin-setup --codex`.
+
+Run the 10-second demo to exercise an approved read, a one-time login handoff, and revocation with synthetic, memory-only data.
+
+```bash
 uvx agent-autofill demo
 ```
 
@@ -59,7 +63,7 @@ Install Agent Autofill (https://github.com/lifan-builds/agent-autofill) by runni
 # Antigravity (native plugin + skill + Keychain-paired MCP server):
 uvx --from agent-autofill agent-autofill plugin-setup --antigravity
 
-# Individual clients (--claude, --codex, --cursor, --dsh, --all):
+# Register MCP and install the skill for one client (--claude, --codex, --cursor, or --dsh)
 uvx --from agent-autofill agent-autofill plugin-setup --claude
 
 # Unified 'Agent Hands + Vault' bundle (faster-mac-use background Chrome/AX + Agent Autofill):

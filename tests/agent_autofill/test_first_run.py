@@ -137,6 +137,7 @@ def first_run(tmp_path, monkeypatch, capsys):
         [
             "fixture-agent",
             "",
+            "IMPORT ALL",
             "y",
             "personal",
             "imap.example.test",

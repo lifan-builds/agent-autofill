@@ -1428,6 +1428,32 @@ def test_mcp_install_prints_and_writes_client_config(monkeypatch, tmp_path, caps
     assert saved["mcpServers"]["agent-autofill"]["command"] == "agent-autofill-server"
 
 
+def test_mcp_install_claude_targets_code_user_scope(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    connect = Mock()
+    monkeypatch.setattr("agent_autofill.local.connect_service", connect)
+    config = tmp_path / ".claude.json"
+    existing = {"projects": {"example": {}}, "mcpServers": {"other": {"command": "keep"}}}
+    config.write_text(json.dumps(existing))
+    command = ["mcp-install", "--client", "claude"]
+
+    assert cli.main(command) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["config_path"] == str(config)
+    assert preview["written"] is False
+    assert json.loads(config.read_text()) == existing
+    connect.assert_not_called()
+
+    assert cli.main([*command, "--write"]) == 0
+    assert json.loads(capsys.readouterr().out)["written"] is True
+    expected = {"command": "agent-autofill-server", "args": ["--service", "claude"]}
+    existing["mcpServers"]["agent-autofill"] = expected
+    assert json.loads(config.read_text()) == existing
+    assert not list(tmp_path.rglob("claude_desktop_config.json"))
+    connect.assert_called_once_with("claude", None)
+
+
 def test_mcp_install_codex_preview_and_write(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
