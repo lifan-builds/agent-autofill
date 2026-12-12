@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import hashes, padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from agent_autofill import chrome
+from agent_autofill import chrome, cli
 from agent_autofill.chrome import (
     ChromeImportError,
     cold_start,
@@ -115,6 +115,44 @@ def test_chrome_cold_start_imports_forms_and_only_login_metadata(tmp_path):
         )["has_encrypted_password"]
         is True
     )
+
+
+@pytest.mark.parametrize(
+    ("choice", "expected_counts"),
+    [("", (0, 0, 0)), ("2", (0, 1, 0)), ("1,3", (1, 0, 1))],
+)
+def test_chrome_import_only_writes_reviewed_rows(
+    tmp_path, monkeypatch, capsys, choice, expected_counts
+):
+    profile = _profile(tmp_path)
+    csv_path = tmp_path / "passwords.csv"
+    password = secrets.token_hex()
+    csv_path.write_text(f"url,username,password\nhttps://example.org,alice,{password}\n")
+    broker = Broker(Store(":memory:", key=b"k" * 32))
+    monkeypatch.setattr(cli, "_broker", lambda _path: broker)
+    monkeypatch.setattr("builtins.input", lambda _prompt: choice)
+
+    args = [
+        "chrome",
+        "import",
+        "--profile-dir",
+        str(profile),
+        "--password-csv",
+        str(csv_path),
+        "--allow-password-import",
+    ]
+    assert cli.main(args) == 0
+
+    output = capsys.readouterr().out
+    assert "1. Autofill field" in output
+    assert "2. Login metadata" in output
+    assert "3. CSV credential" in output
+    assert "Ada" not in output and password not in output
+    assert (
+        broker.store.count("profile"),
+        broker.store.count("chrome-login-metadata"),
+        broker.store.count("credential"),
+    ) == expected_counts
 
 
 def test_chrome_password_csv_is_encrypted_and_metadata_only_listing(tmp_path):

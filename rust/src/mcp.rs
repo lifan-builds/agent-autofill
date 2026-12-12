@@ -1013,6 +1013,13 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             return Ok(None);
         }
 
+        #[cfg(target_os = "macos")]
+        let _keychain_lock = if method == "tools/call" || is_known_tool(method) {
+            crate::keychain::MacOsKeychain::disable_user_interaction()?
+        } else {
+            None
+        };
+
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -1120,6 +1127,12 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             {
                 err_obj.insert("reason".into(), json!(reason));
                 err_obj.insert("next_action".into(), json!(next_action));
+            } else if let BrokerError::CredentialStore(e) = &err {
+                err_obj.insert("reason".into(), json!(e.code));
+                err_obj.insert("next_action".into(), json!(e.next_action));
+                if let Some(status) = e.os_status {
+                    err_obj.insert("os_status".into(), json!(status));
+                }
             }
             Some(json!({
                 "jsonrpc": "2.0",
@@ -1147,4 +1160,67 @@ pub fn serve_io<R: BufRead, W: Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::CredentialStoreError;
+    use crate::keychain::KeychainBackend;
+    #[cfg(target_os = "macos")]
+    use security_framework::os::macos::keychain::SecKeychain;
+    use zeroize::Zeroizing;
+
+    struct InteractionRequired;
+
+    impl KeychainBackend for InteractionRequired {
+        fn get_password(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<Zeroizing<String>>, CredentialStoreError> {
+            #[cfg(target_os = "macos")]
+            assert!(!SecKeychain::user_interaction_allowed().unwrap());
+            Err(CredentialStoreError::from_macos_status(-25308))
+        }
+
+        fn set_password(&self, _: &str, _: &str, _: &str) -> Result<(), CredentialStoreError> {
+            panic!("unexpected Keychain write")
+        }
+
+        fn delete_password(&self, _: &str, _: &str) -> Result<(), CredentialStoreError> {
+            panic!("unexpected Keychain deletion")
+        }
+    }
+
+    #[test]
+    fn unattended_keychain_read_returns_interaction_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        Store::open_with_key(&path, &[1; 32]).unwrap();
+        let provider = KeyringProvider::with_backend("test", Arc::new(InteractionRequired));
+        let mut target = ServerTarget::lazy(
+            Some(path.to_string_lossy().into_owned()),
+            None,
+            None,
+            Some(Arc::new(provider)),
+        );
+        #[cfg(target_os = "macos")]
+        let before = SecKeychain::user_interaction_allowed().unwrap();
+        for request in [
+            json!({"id": 1, "method": "tools/call", "params": {"name": "match_credentials"}}),
+            json!({"id": 2, "method": "match_credentials"}),
+        ] {
+            let response = handle_jsonrpc_line(&request.to_string(), &mut target).unwrap();
+            let error = &response["error"];
+            assert_eq!(error["code"], -32000);
+            assert_eq!(error["type"], "CredentialStoreError");
+            assert_eq!(error["reason"], "keychain_interaction_unavailable");
+            assert_eq!(error["os_status"], -25308);
+            let next_action = error["next_action"].as_str().unwrap();
+            assert!(next_action.contains("interactive"));
+            #[cfg(target_os = "macos")]
+            assert_eq!(SecKeychain::user_interaction_allowed().unwrap(), before);
+        }
+    }
 }

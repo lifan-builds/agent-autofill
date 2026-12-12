@@ -87,17 +87,21 @@ def test_cli_does_not_report_empty_inventory_or_generic_fix(monkeypatch, capsys,
     assert "synthetic-private" not in output
 
 
-def test_missing_default_keychain_stops_before_password_access(monkeypatch):
+@pytest.mark.parametrize(("status", "code"), [
+    (-25307, "keychain_not_found"),
+    (-25308, "keychain_interaction_unavailable"),
+])
+def test_default_keychain_failure_stops_before_password_access(monkeypatch, status, code):
     backend = type("Backend", (), {"__module__": "keyring.backends.macOS"})()
     monkeypatch.setattr(storage.sys, "platform", "darwin")
     monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
     monkeypatch.setattr(keyring, "get_password", lambda *_: pytest.fail("unexpected password read"))
     monkeypatch.setattr(keyring, "set_password", lambda *_: pytest.fail("unexpected password write"))
-    monkeypatch.setattr(storage, "_macos_default_keychain_status", lambda: -25307)
+    monkeypatch.setattr(storage, "_macos_default_keychain_status", lambda: status)
     with pytest.raises(CredentialStoreError) as caught:
-        KeyringProvider()._keyring()
-    assert caught.value.code == "keychain_not_found"
-    assert caught.value.os_status == -25307
+        KeyringProvider().load_existing("synthetic-database")
+    assert caught.value.code == code
+    assert caught.value.os_status == status
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")

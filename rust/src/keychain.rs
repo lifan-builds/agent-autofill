@@ -7,6 +7,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use rand::RngCore;
 use rand::rngs::OsRng;
+#[cfg(target_os = "macos")]
+use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -182,8 +184,20 @@ pub struct MacOsKeychain;
 
 #[cfg(target_os = "macos")]
 impl MacOsKeychain {
+    pub(crate) fn disable_user_interaction()
+    -> Result<Option<KeychainUserInteractionLock>, CredentialStoreError> {
+        // The framework lock always enables UI on drop. Preserve an existing restriction.
+        SecKeychain::user_interaction_allowed()
+            .and_then(|allowed| {
+                allowed
+                    .then(SecKeychain::disable_user_interaction)
+                    .transpose()
+            })
+            .map_err(|err| CredentialStoreError::from_macos_status(err.code()))
+    }
+
     fn ensure_default_keychain() -> Result<(), CredentialStoreError> {
-        security_framework::os::macos::keychain::SecKeychain::default()
+        SecKeychain::default()
             .map(|_| ())
             .map_err(|err| CredentialStoreError::from_macos_status(err.code()))
     }

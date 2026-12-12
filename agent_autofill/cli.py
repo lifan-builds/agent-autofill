@@ -1423,12 +1423,12 @@ def _cmd_chrome(broker: Broker, args: argparse.Namespace) -> int:
         raise SystemExit(
             "Refusing password import: re-run with --allow-password-import after confirming the CSV is user-exported"
         )
-    result = cold_start(profile_dir, broker, args.password_csv)
+    result = cold_start(profile_dir, broker, args.password_csv, review=_review_chrome_rows)
     print(json.dumps(result, indent=2))
     return 0
 
 
-def _review_setup_chrome_rows(labels: list[str]) -> list[int]:
+def _review_chrome_rows(labels: list[str]) -> list[int]:
     if not labels:
         print("No Chrome rows to import.")
         return []
@@ -1476,7 +1476,7 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
             )
             if answer != "IMPORT":
                 csv_path = None
-        result = cold_start(profile_dir, broker, csv_path, review=_review_setup_chrome_rows)
+        result = cold_start(profile_dir, broker, csv_path, review=_review_chrome_rows)
     if (
         input("Configure a read-only IMAP mailbox now? [y/N] ").strip().lower()
         == "y"
