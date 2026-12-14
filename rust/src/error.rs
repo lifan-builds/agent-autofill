@@ -112,12 +112,12 @@ impl CredentialStoreError {
     pub fn from_macos_status(status: i32) -> Self {
         match status {
             -25293 => {
-                let next_action = "Run `agent-autofill doctor` in an interactive Terminal using the same \
-                    installation. Check the agent-autofill vault item's Access Control and \
-                    the executable's signing identity. This error alone does not \
-                    mean the Keychain is locked or the executable is unsigned. If Apple's \
-                    `security show-keychain-info ~/Library/Keychains/login.keychain-db` \
-                    also fails, see the macOS authentication recovery steps in troubleshooting."
+                let next_action = "Verify the exact agent-autofill-rs executable used by the client. \
+                    Run that binary's doctor command in an interactive Terminal with the same \
+                    database to review macOS consent. Keychain permission for Python does not \
+                    authorize Rust. Headless access requires prior approval for this executable; \
+                    a rebuild can change its signing identity. This status alone does not mean \
+                    the Keychain is locked."
                     .to_string();
                 let msg = format!(
                     "macOS Keychain authentication failed (OSStatus -25293) for this process. {next_action}"
@@ -140,8 +140,8 @@ impl CredentialStoreError {
                 }
             }
             -25308 => {
-                let next_action = "Unlock the login Keychain and run `agent-autofill doctor` from an \
-                    interactive logged-in macOS session where a permission prompt can appear."
+                let next_action = "Run the same agent-autofill-rs executable's doctor command with the same \
+                    database in an interactive logged-in session to review macOS consent."
                     .to_string();
                 let msg = format!(
                     "macOS Keychain interaction is unavailable (OSStatus -25308). {next_action}"
