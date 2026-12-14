@@ -1223,7 +1223,7 @@ pub fn serve_io<R: BufRead, W: Write>(
 mod tests {
     use super::*;
     use crate::error::CredentialStoreError;
-    use crate::keychain::KeychainBackend;
+    use crate::keychain::{DEFAULT_SERVICE, KeychainBackend, VAULT_ACCOUNT};
     #[cfg(target_os = "macos")]
     use security_framework::os::macos::keychain::SecKeychain;
     use zeroize::Zeroizing;
@@ -1233,9 +1233,10 @@ mod tests {
     impl KeychainBackend for Denied {
         fn get_password(
             &self,
-            _: &str,
-            _: &str,
+            service: &str,
+            account: &str,
         ) -> Result<Option<Zeroizing<String>>, CredentialStoreError> {
+            assert_eq!((service, account), (DEFAULT_SERVICE, VAULT_ACCOUNT));
             #[cfg(target_os = "macos")]
             assert!(!SecKeychain::user_interaction_allowed().unwrap());
             Err(CredentialStoreError::from_macos_status(self.0))
@@ -1254,13 +1255,14 @@ mod tests {
     fn unattended_keychain_reads_preserve_denial_and_ui_policy() {
         check_denial(-25293, "keychain_auth_failed");
         check_denial(-25308, "keychain_interaction_unavailable");
+        check_denial(-128, "keychain_request_cancelled");
     }
 
     fn check_denial(status: i32, reason: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.db");
         Store::open_with_key(&path, &[1; 32]).unwrap();
-        let provider = KeyringProvider::with_backend("test", Arc::new(Denied(status)));
+        let provider = KeyringProvider::with_backend(DEFAULT_SERVICE, Arc::new(Denied(status)));
         let mut target = ServerTarget::lazy(
             Profile::Core,
             Some(path.to_string_lossy().into_owned()),
@@ -1289,9 +1291,11 @@ mod tests {
             assert_eq!(error["reason"], reason);
             assert_eq!(error["os_status"], status);
             let next_action = error["next_action"].as_str().unwrap();
-            assert!(next_action.contains("interactive"));
+            assert!(next_action.contains("noninteractive"));
             assert!(next_action.contains("agent-autofill-rs"));
-            assert!(next_action.contains("authorize-keychain"));
+            assert!(next_action.contains("check-keychain"));
+            assert!(next_action.contains("do not repeat"));
+            assert!(!next_action.contains("authorize-keychain"));
             assert!(!next_action.contains("doctor"));
             #[cfg(target_os = "macos")]
             assert_eq!(SecKeychain::user_interaction_allowed().unwrap(), before);

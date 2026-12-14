@@ -637,6 +637,10 @@ fn consent_help_and_invalid_options_never_open_a_database_or_echo_inputs() {
         (vec!["--db", "private-sentinel", "authorize-keychain"], 2),
         (vec!["authorize-keychain", "--db", "private-sentinel"], 2),
         (vec!["authorize-keychain", "private-sentinel"], 2),
+        (vec!["check-keychain", "--help"], 0),
+        (vec!["--db", "private-sentinel", "check-keychain"], 2),
+        (vec!["check-keychain", "--db", "private-sentinel"], 2),
+        (vec!["check-keychain", "private-sentinel"], 2),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_agent-autofill-rs"))
             .current_dir(dir.path())

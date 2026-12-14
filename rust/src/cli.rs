@@ -34,7 +34,8 @@ Values stay encrypted locally with zeroize-on-drop memory protection.
 
 commands:
   serve [--service NAME] [--key-name NAME] [--profile core|full]  run the stdio MCP server
-  authorize-keychain                               request macOS access to the existing vault item once
+  check-keychain                                   check macOS vault access without prompts
+  authorize-keychain                               request access once and verify in a fresh process
   fill-server [--host HOST] [--port PORT]           run the loopback HTTP bridge for the MV3 browser extension
   pair-browser --agent-id ID --extension-id ID      pair a browser extension session to an active agent
   status [--task TASK] [--json]                     show value-free vault readiness summary
@@ -406,30 +407,69 @@ fn read_secret_line(prompt: &str) -> io::Result<String> {
 
 // Use the same read as load_vault, without its missing-item default, cache or any DB setup.
 #[cfg(any(target_os = "macos", test))]
-fn authorize_keychain(backend: &dyn crate::keychain::KeychainBackend) -> (i32, &'static str) {
+fn read_existing_item(backend: &dyn crate::keychain::KeychainBackend) -> Result<(), &'static str> {
     use crate::keychain::{DEFAULT_SERVICE, VAULT_ACCOUNT};
 
     match backend.get_password(DEFAULT_SERVICE, VAULT_ACCOUNT) {
-        Ok(Some(item)) if !item.is_empty() => (
-            0,
-            "Vault item read succeeded for this call. Verify headless access separately in a new MCP process.",
-        ),
-        Ok(_) => (
-            1,
-            "Existing vault item missing or empty. Nothing was created.",
-        ),
+        Ok(Some(item)) if !item.is_empty() => Ok(()),
+        Ok(_) => Err("Existing vault item missing or empty. Nothing was created."),
         Err(err) => match err.os_status {
-            Some(-128) => (1, "Keychain request cancelled."),
-            Some(-25293) => (
-                1,
-                "Keychain access denied. Check the requesting executable.",
-            ),
-            Some(-25308) => (
-                1,
-                "Keychain interaction unavailable. Run in a logged-in macOS Terminal.",
-            ),
-            _ => (1, "Could not read the existing Keychain item."),
+            Some(-128) => Err("Keychain request cancelled."),
+            Some(-25293) => Err("Keychain access denied. Check the requesting executable."),
+            Some(-25308) => Err("Keychain interaction unavailable."),
+            _ => Err("Could not read the existing Keychain item."),
         },
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn authorize_keychain(
+    backend: &dyn crate::keychain::KeychainBackend,
+    verify: impl FnOnce() -> io::Result<bool>,
+) -> (i32, &'static str) {
+    // The zeroizing item has been dropped before starting the independent check.
+    if let Err(message) = read_existing_item(backend) {
+        return (1, message);
+    }
+    match verify() {
+        Ok(true) => (0, "A fresh process read the vault item without prompting."),
+        Ok(false) => (
+            1,
+            "The first read succeeded, but a fresh process could not read without prompting. \
+             Do not repeat authorization. Review this executable's access to the vault item.",
+        ),
+        Err(_) => (
+            1,
+            "The first read succeeded, but headless access is unverified. \
+             Run check-keychain with this executable.",
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_in_fresh_process(path: &std::path::Path, original: &std::fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+
+    // An update while the consent prompt was open could replace the executable.
+    let current = path.metadata()?;
+    if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+        return Err(io::Error::other("executable changed"));
+    }
+    let mut child = Command::new(path);
+    child.arg("check-keychain").env_clear();
+    if let Some(home) = std::env::var_os("HOME") {
+        child.env("HOME", home);
+    }
+    let status = child
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(io::Error::other("headless check did not complete")),
     }
 }
 
@@ -468,22 +508,47 @@ pub fn run_cli(args: Vec<String>) -> i32 {
     idx += 1;
 
     match cmd {
-        "authorize-keychain" => {
-            const USAGE: &str = "usage: agent-autofill-rs authorize-keychain";
+        "authorize-keychain" | "check-keychain" => {
+            let usage = format!("usage: agent-autofill-rs {cmd}");
             if db.is_none() && matches!(&args[idx..], [arg] if arg == "-h" || arg == "--help") {
-                println!(
-                    "{USAGE}\nRequests one read of the existing macOS vault item. macOS may prompt."
-                );
+                println!("{usage}");
+                if cmd == "check-keychain" {
+                    println!("Reads the existing macOS vault item once without prompting.");
+                } else {
+                    println!(
+                        "Requests one read, then checks without prompts in a fresh process. macOS may prompt on the first read."
+                    );
+                }
                 return 0;
             }
             if db.is_some() || idx != args.len() {
-                eprintln!("{USAGE}");
+                eprintln!("{usage}");
                 return 2;
             }
             #[cfg(target_os = "macos")]
-            let (code, message) = authorize_keychain(&crate::keychain::MacOsKeychain);
+            let (code, message) = if cmd == "check-keychain" {
+                use crate::keychain::MacOsKeychain;
+                let Ok(_lock) = MacOsKeychain::disable_user_interaction() else {
+                    eprintln!("error: Could not disable Keychain interaction. No read attempted.");
+                    return 1;
+                };
+                match read_existing_item(&MacOsKeychain) {
+                    Ok(()) => (0, "Vault item readable without prompting in this process."),
+                    Err(message) => (1, message),
+                }
+            } else {
+                let executable =
+                    std::env::current_exe().and_then(|path| Ok((path.metadata()?, path)));
+                let Ok((original, path)) = executable else {
+                    eprintln!("error: Cannot identify this executable. No read attempted.");
+                    return 1;
+                };
+                authorize_keychain(&crate::keychain::MacOsKeychain, || {
+                    verify_in_fresh_process(&path, &original)
+                })
+            };
             #[cfg(not(target_os = "macos"))]
-            let (code, message) = (1, "authorize-keychain requires macOS.");
+            let (code, message) = (1, "Keychain access requires macOS.");
             if code == 0 {
                 println!("{message}");
             } else {
@@ -766,7 +831,7 @@ pub fn run_cli(args: Vec<String>) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::authorize_keychain;
+    use super::{authorize_keychain, read_existing_item};
     use crate::error::CredentialStoreError;
     use crate::keychain::{DEFAULT_SERVICE, KeychainBackend, VAULT_ACCOUNT};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -805,9 +870,8 @@ mod tests {
     }
 
     #[test]
-    fn consent_reads_only_the_existing_item_once_and_redacts_results() {
+    fn failed_consent_stops_before_verification_and_redacts_results() {
         for (result, expected, hint) in [
-            (Ok(Some("private-sentinel")), 0, "for this call"),
             (Ok(None), 1, "missing"),
             (Ok(Some("")), 1, "empty"),
             (Err(-25293), 1, "denied"),
@@ -819,11 +883,66 @@ mod tests {
                 reads: AtomicUsize::new(0),
                 result,
             };
-            let (code, message) = authorize_keychain(&backend);
+            let (code, message) = authorize_keychain(&backend, || panic!("unexpected check"));
             assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
             assert_eq!(code, expected);
             assert!(message.contains(hint));
             assert!(!message.contains("private-sentinel"));
         }
+    }
+
+    #[test]
+    fn one_read_does_not_establish_headless_access() {
+        for (result, expected, hint) in [
+            (Err(-25293), 1, "Do not repeat"),
+            (Err(-25308), 1, "Do not repeat"),
+            (Ok(None), 1, "Do not repeat"),
+            (Ok(Some("private-sentinel")), 0, "without prompting"),
+        ] {
+            let first = ReadOnce {
+                reads: AtomicUsize::new(0),
+                result: Ok(Some("private-sentinel")),
+            };
+            let fresh = ReadOnce {
+                reads: AtomicUsize::new(0),
+                result,
+            };
+            let (code, message) = authorize_keychain(&first, || {
+                assert_eq!(first.reads.load(Ordering::SeqCst), 1);
+                Ok(read_existing_item(&fresh).is_ok())
+            });
+            assert_eq!(first.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(fresh.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(code, expected);
+            assert!(message.contains(hint));
+            assert!(!message.contains("private-sentinel"));
+        }
+    }
+
+    #[test]
+    fn failed_spawn_leaves_headless_access_unverified() {
+        let backend = ReadOnce {
+            reads: AtomicUsize::new(0),
+            result: Ok(Some("private-sentinel")),
+        };
+        let (code, message) =
+            authorize_keychain(&backend, || Err(std::io::Error::other("private-sentinel")));
+        assert_eq!(code, 1);
+        assert!(message.contains("unverified"));
+        assert!(message.contains("check-keychain"));
+        assert!(!message.contains("private-sentinel"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verification_rejects_a_replaced_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("candidate");
+        std::fs::write(&path, []).unwrap();
+        let original = path.metadata().unwrap();
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        std::fs::write(&path, []).unwrap();
+        let err = super::verify_in_fresh_process(&path, &original).unwrap_err();
+        assert_eq!(err.to_string(), "executable changed");
     }
 }

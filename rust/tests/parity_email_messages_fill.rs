@@ -359,7 +359,8 @@ fn email_and_messages_mcp_tools_end_to_end_including_fmu_socket_and_chat_db() {
     let sock_path = dir.path().join("fmu-ax.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let ax_thread = thread::spawn(move || {
-        for _ in 0..3 {
+        // List, OTP, search and get all consult the AX adapter before the database.
+        for _ in 0..4 {
             let (mut conn, _) = listener.accept().unwrap();
             let mut req = String::new();
             let _ = conn.read_to_string(&mut req);
@@ -444,8 +445,14 @@ fn email_and_messages_mcp_tools_end_to_end_including_fmu_socket_and_chat_db() {
     );
 
     // Register AX socket adapter AND DB adapter
-    let ax_adapter =
-        MacMessagesAdapter::new(None, Some("ax"), Some(sock_path.clone()), None).unwrap();
+    // A missing fixture response must fail the test without invoking an installed FMU.
+    let ax_adapter = MacMessagesAdapter::new(
+        None,
+        Some("ax"),
+        Some(sock_path),
+        Some(dir.path().join("no-fmu")),
+    )
+    .unwrap();
     let db_adapter =
         MacMessagesAdapter::new(Some(chat_db.to_str().unwrap()), Some("db"), None, None).unwrap();
     broker

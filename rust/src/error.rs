@@ -110,9 +110,9 @@ impl CredentialStoreError {
     }
 
     pub fn from_macos_status(status: i32) -> Self {
-        const CONSENT: &str = "Verify the exact agent-autofill-rs executable used by the client. \
-            Run that executable with authorize-keychain in an interactive macOS Terminal. \
-            A successful read only confirms this call. Verify access in a fresh MCP process.";
+        const CONSENT: &str = "Run check-keychain with the exact agent-autofill-rs executable \
+            used by the client for a noninteractive check. If you already chose Always Allow, \
+            do not repeat authorization. Review this executable's access to the vault item.";
         match status {
             -25293 => {
                 let next_action =
@@ -150,8 +150,7 @@ impl CredentialStoreError {
                 }
             }
             -128 => {
-                let next_action =
-                    "Retry when ready to respond to the macOS Keychain prompt.".to_string();
+                let next_action = CONSENT.to_string();
                 let msg = format!(
                     "The macOS Keychain request was cancelled (OSStatus -128). {next_action}"
                 );
