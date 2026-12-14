@@ -1291,6 +1291,8 @@ mod tests {
             let next_action = error["next_action"].as_str().unwrap();
             assert!(next_action.contains("interactive"));
             assert!(next_action.contains("agent-autofill-rs"));
+            assert!(next_action.contains("authorize-keychain"));
+            assert!(!next_action.contains("doctor"));
             #[cfg(target_os = "macos")]
             assert_eq!(SecKeychain::user_interaction_allowed().unwrap(), before);
         }

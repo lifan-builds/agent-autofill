@@ -34,6 +34,7 @@ Values stay encrypted locally with zeroize-on-drop memory protection.
 
 commands:
   serve [--service NAME] [--key-name NAME] [--profile core|full]  run the stdio MCP server
+  authorize-keychain                               request macOS access to the existing vault item once
   fill-server [--host HOST] [--port PORT]           run the loopback HTTP bridge for the MV3 browser extension
   pair-browser --agent-id ID --extension-id ID      pair a browser extension session to an active agent
   status [--task TASK] [--json]                     show value-free vault readiness summary
@@ -403,6 +404,35 @@ fn read_secret_line(prompt: &str) -> io::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+// Use the same read as load_vault, without its missing-item default, cache or any DB setup.
+#[cfg(any(target_os = "macos", test))]
+fn authorize_keychain(backend: &dyn crate::keychain::KeychainBackend) -> (i32, &'static str) {
+    use crate::keychain::{DEFAULT_SERVICE, VAULT_ACCOUNT};
+
+    match backend.get_password(DEFAULT_SERVICE, VAULT_ACCOUNT) {
+        Ok(Some(item)) if !item.is_empty() => (
+            0,
+            "Vault item read succeeded for this call. Verify headless access separately in a new MCP process.",
+        ),
+        Ok(_) => (
+            1,
+            "Existing vault item missing or empty. Nothing was created.",
+        ),
+        Err(err) => match err.os_status {
+            Some(-128) => (1, "Keychain request cancelled."),
+            Some(-25293) => (
+                1,
+                "Keychain access denied. Check the requesting executable.",
+            ),
+            Some(-25308) => (
+                1,
+                "Keychain interaction unavailable. Run in a logged-in macOS Terminal.",
+            ),
+            _ => (1, "Could not read the existing Keychain item."),
+        },
+    }
+}
+
 pub fn run_cli(args: Vec<String>) -> i32 {
     let mut db: Option<String> = None;
     let mut idx = 1usize;
@@ -438,6 +468,29 @@ pub fn run_cli(args: Vec<String>) -> i32 {
     idx += 1;
 
     match cmd {
+        "authorize-keychain" => {
+            const USAGE: &str = "usage: agent-autofill-rs authorize-keychain";
+            if db.is_none() && matches!(&args[idx..], [arg] if arg == "-h" || arg == "--help") {
+                println!(
+                    "{USAGE}\nRequests one read of the existing macOS vault item. macOS may prompt."
+                );
+                return 0;
+            }
+            if db.is_some() || idx != args.len() {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+            #[cfg(target_os = "macos")]
+            let (code, message) = authorize_keychain(&crate::keychain::MacOsKeychain);
+            #[cfg(not(target_os = "macos"))]
+            let (code, message) = (1, "authorize-keychain requires macOS.");
+            if code == 0 {
+                println!("{message}");
+            } else {
+                eprintln!("error: {message}");
+            }
+            code
+        }
         "serve" => {
             let mut profile = Profile::Core;
             let mut key_name: Option<String> = None;
@@ -707,6 +760,70 @@ pub fn run_cli(args: Vec<String>) -> i32 {
         other => {
             eprintln!("error: unknown command '{other}'. Run with --help for usage.");
             2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::authorize_keychain;
+    use crate::error::CredentialStoreError;
+    use crate::keychain::{DEFAULT_SERVICE, KeychainBackend, VAULT_ACCOUNT};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zeroize::Zeroizing;
+
+    struct ReadOnce {
+        reads: AtomicUsize,
+        result: Result<Option<&'static str>, i32>,
+    }
+
+    impl KeychainBackend for ReadOnce {
+        fn get_password(
+            &self,
+            service: &str,
+            account: &str,
+        ) -> Result<Option<Zeroizing<String>>, CredentialStoreError> {
+            assert_eq!((service, account), (DEFAULT_SERVICE, VAULT_ACCOUNT));
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.result
+                .map(|value| value.map(|s| Zeroizing::new(s.to_owned())))
+                .map_err(|status| {
+                    let mut error = CredentialStoreError::from_macos_status(status);
+                    error.message = "private-sentinel".into();
+                    error.next_action = "private-sentinel".into();
+                    error
+                })
+        }
+
+        fn set_password(&self, _: &str, _: &str, _: &str) -> Result<(), CredentialStoreError> {
+            panic!("unexpected Keychain write")
+        }
+
+        fn delete_password(&self, _: &str, _: &str) -> Result<(), CredentialStoreError> {
+            panic!("unexpected Keychain deletion")
+        }
+    }
+
+    #[test]
+    fn consent_reads_only_the_existing_item_once_and_redacts_results() {
+        for (result, expected, hint) in [
+            (Ok(Some("private-sentinel")), 0, "for this call"),
+            (Ok(None), 1, "missing"),
+            (Ok(Some("")), 1, "empty"),
+            (Err(-25293), 1, "denied"),
+            (Err(-128), 1, "cancelled"),
+            (Err(-25308), 1, "interaction unavailable"),
+            (Err(-1), 1, "Could not read"),
+        ] {
+            let backend = ReadOnce {
+                reads: AtomicUsize::new(0),
+                result,
+            };
+            let (code, message) = authorize_keychain(&backend);
+            assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(code, expected);
+            assert!(message.contains(hint));
+            assert!(!message.contains("private-sentinel"));
         }
     }
 }

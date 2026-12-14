@@ -13,15 +13,23 @@ not zero. This does not establish that saved data is missing.
 
 ## Keychain is unavailable
 
-For native stdio MCP, check the exact `agent-autofill-rs` binary used by the client.
-The server runs without interactive Keychain prompts. If Python succeeds but Rust
-reports `keychain_auth_failed` or `keychain_interaction_unavailable`, verify the
-service and database, then review macOS consent for that specific Rust executable
-in an interactive session. Use its `doctor` command with the same database.
-Python access does not transfer to Rust. An ad hoc signature can change on rebuild.
-The server returns the OS status and stops the operation without a fallback.
+Native stdio MCP disables Keychain prompts and fails closed. For
+`keychain_auth_failed` or `keychain_interaction_unavailable`, verify the executable
+your client uses, then run that exact file in a logged-in macOS Terminal:
 
-Read the failure category before changing settings:
+```sh
+/absolute/path/to/agent-autofill-rs authorize-keychain
+```
+
+This requests one read of the existing `agent-autofill` / `vault:v1` item.
+It prints only a status and never opens the database. If macOS prompts, check
+the app and item. Choose **Always Allow** only if you intend to grant ongoing
+access to the whole vault item. Cancellation, denial or a missing item returns
+a nonzero exit code. Success confirms only this read. Verify unattended access
+with an approved read in a fresh MCP process. Python permission does not transfer
+to Rust, and rebuilding can change an ad hoc signature.
+
+For the Python CLI, read the failure category before changing settings:
 
 - `keychain_auth_failed` / `-25293`: macOS denied this process's vault request.
   The Keychain may already be unlocked. Run the same installed

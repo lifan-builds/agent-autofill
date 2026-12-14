@@ -628,3 +628,29 @@ fn router_rejects_invalid_envelopes_and_unauthorized_writes() {
     assert_eq!(denied["error"]["message"], "agent authentication failed");
     assert!(!denied.to_string().contains("private-sentinel"));
 }
+
+#[test]
+fn consent_help_and_invalid_options_never_open_a_database_or_echo_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (vec!["authorize-keychain", "--help"], 0),
+        (vec!["--db", "private-sentinel", "authorize-keychain"], 2),
+        (vec!["authorize-keychain", "--db", "private-sentinel"], 2),
+        (vec!["authorize-keychain", "private-sentinel"], 2),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-autofill-rs"))
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stderr.is_empty(), code == 0);
+        assert_eq!(output.stdout.is_empty(), code != 0);
+        for stream in [output.stdout, output.stderr] {
+            assert!(!String::from_utf8_lossy(&stream).contains("private-sentinel"));
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+}

@@ -110,15 +110,13 @@ impl CredentialStoreError {
     }
 
     pub fn from_macos_status(status: i32) -> Self {
+        const CONSENT: &str = "Verify the exact agent-autofill-rs executable used by the client. \
+            Run that executable with authorize-keychain in an interactive macOS Terminal. \
+            A successful read only confirms this call. Verify access in a fresh MCP process.";
         match status {
             -25293 => {
-                let next_action = "Verify the exact agent-autofill-rs executable used by the client. \
-                    Run that binary's doctor command in an interactive Terminal with the same \
-                    database to review macOS consent. Keychain permission for Python does not \
-                    authorize Rust. Headless access requires prior approval for this executable; \
-                    a rebuild can change its signing identity. This status alone does not mean \
-                    the Keychain is locked."
-                    .to_string();
+                let next_action =
+                    format!("{CONSENT} This status alone does not mean the Keychain is locked.");
                 let msg = format!(
                     "macOS Keychain authentication failed (OSStatus -25293) for this process. {next_action}"
                 );
@@ -140,9 +138,7 @@ impl CredentialStoreError {
                 }
             }
             -25308 => {
-                let next_action = "Run the same agent-autofill-rs executable's doctor command with the same \
-                    database in an interactive logged-in session to review macOS consent."
-                    .to_string();
+                let next_action = CONSENT.to_string();
                 let msg = format!(
                     "macOS Keychain interaction is unavailable (OSStatus -25308). {next_action}"
                 );
