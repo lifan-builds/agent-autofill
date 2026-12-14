@@ -14,7 +14,7 @@ use crate::error::BrokerError;
 use crate::fill_server::{REQUEST_TIMEOUT_SECONDS, pair_browser, serve as serve_fill_server};
 use crate::keychain::{KeyringProvider, home_dir};
 use crate::local::{database_key_name, default_database_path};
-use crate::mcp::{ATTRIBUTION, PACKAGE_VERSION, ServerTarget, serve_io};
+use crate::mcp::{ATTRIBUTION, PACKAGE_VERSION, Profile, ServerTarget, serve_io};
 use crate::peer_auth::{default_fmu_socket_path, verify_fmu_socket};
 use crate::scope::parse_iso_datetime;
 use crate::storage::Store;
@@ -33,7 +33,7 @@ Local-first personal information broker (native Rust binary).
 Values stay encrypted locally with zeroize-on-drop memory protection.
 
 commands:
-  serve [--service NAME] [--key-name NAME]          run the native stdio JSON-lines MCP server (29/29 tools)
+  serve [--service NAME] [--key-name NAME] [--profile core|full]  run the stdio MCP server
   fill-server [--host HOST] [--port PORT]           run the loopback HTTP bridge for the MV3 browser extension
   pair-browser --agent-id ID --extension-id ID      pair a browser extension session to an active agent
   status [--task TASK] [--json]                     show value-free vault readiness summary
@@ -439,11 +439,28 @@ pub fn run_cli(args: Vec<String>) -> i32 {
 
     match cmd {
         "serve" => {
+            let mut profile = Profile::Core;
             let mut key_name: Option<String> = None;
             let mut service: Option<String> = None;
             while idx < args.len() {
                 let arg = args[idx].as_str();
-                if let Some(val) = arg.strip_prefix("--db=") {
+                if arg == "--profile" || arg.starts_with("--profile=") {
+                    let value = if arg == "--profile" {
+                        idx += 1;
+                        args.get(idx).map(String::as_str)
+                    } else {
+                        arg.strip_prefix("--profile=")
+                    };
+                    profile = match value {
+                        Some("full") => Profile::Full,
+                        Some("core") => Profile::Core,
+                        _ => {
+                            eprintln!("error: --profile must be core or full");
+                            return 2;
+                        }
+                    };
+                    idx += 1;
+                } else if let Some(val) = arg.strip_prefix("--db=") {
                     db = Some(val.to_string());
                     idx += 1;
                 } else if let Some(val) = arg.strip_prefix("--key-name=") {
@@ -468,7 +485,7 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                         }
                         "-h" | "--help" => {
                             println!(
-                                "usage: agent-autofill-rs serve [--db PATH] [--key-name NAME] [--service NAME]"
+                                "usage: agent-autofill-rs serve [--db PATH] [--key-name NAME] [--service NAME] [--profile core|full]"
                             );
                             return 0;
                         }
@@ -479,7 +496,7 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                     }
                 }
             }
-            let mut target = ServerTarget::lazy(db, key_name, service, None);
+            let mut target = ServerTarget::lazy(profile, db, key_name, service, None);
             let stdin = io::stdin();
             let stdout = io::stdout();
             if let Err(err) = serve_io(stdin.lock(), stdout.lock(), &mut target) {

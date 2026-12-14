@@ -5,7 +5,7 @@ use agent_autofill_rs::broker::{Broker, generate_strong_password};
 use agent_autofill_rs::cli::build_status_snapshot;
 use agent_autofill_rs::keychain::{DEFAULT_SERVICE, KeyringProvider, MemoryKeychain};
 use agent_autofill_rs::local::connect_service;
-use agent_autofill_rs::mcp::{ServerTarget, handle_jsonrpc_line, serve_io};
+use agent_autofill_rs::mcp::{ServerTarget, handle_jsonrpc_line, serve_io, tools_catalog};
 use agent_autofill_rs::storage::Store;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
@@ -77,25 +77,8 @@ fn mcp_protocol_lifecycle_and_error_handling() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    for expected in [
-        "get_task_context",
-        "write_context",
-        "list_sources",
-        "list_profile_fields",
-        "list_profile_groups",
-        "list_credentials",
-        "match_credentials",
-        "list_financial_records",
-        "match_financial_records",
-        "write_records",
-        "update_record_scope",
-        "match_form_fields",
-        "request_profile_fields",
-        "request_credential_fields",
-        "request_credential",
-        "request_financial_fields",
-        "generate_and_store_password",
-    ] {
+    assert_eq!(names.len(), 11);
+    for expected in ["list_sources", "match_form_fields", "request_auth_code", "autofill_tools"] {
         assert!(names.contains(&expected), "missing MCP tool: {expected}");
     }
 
@@ -145,8 +128,8 @@ fn full_broker_and_mcp_tool_workflow() {
     let write_res = call_tool(
         &mut target,
         2,
-        "write_records",
-        json!({
+        "autofill_tools",
+        json!({"action": "call", "name": "write_records", "arguments": {
             "target_origin": "https://shop.example.test",
             "purpose": "checkout",
             "confirmed": true,
@@ -255,7 +238,7 @@ fn full_broker_and_mcp_tool_workflow() {
                     }
                 }
             ]
-        }),
+        }}),
     );
     assert_eq!(write_res["records"].as_array().unwrap().len(), 8);
 
@@ -557,7 +540,7 @@ fn stdio_loop_and_compiled_binary_smoke() {
         .collect();
     assert_eq!(replies.len(), 2);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-    assert!(replies[1]["result"]["tools"].as_array().unwrap().len() >= 17);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 11);
 }
 
 #[cfg(target_os = "macos")]
@@ -579,4 +562,69 @@ fn status_under_empty_home_reports_missing_keychain() {
     assert_eq!(snapshot["broker"]["status"], "unavailable");
     assert_eq!(snapshot["keychain"]["code"], "keychain_not_found");
     assert_eq!(snapshot["keychain"]["os_status"], -25307);
+}
+
+#[test]
+fn router_discovery_and_dispatch_match_every_operation() {
+    let store = Store::open_in_memory(Some(&[b'm'; 32])).unwrap();
+    let broker = Broker::new(store).unwrap();
+    let token = broker.create_agent("service:test").unwrap();
+    broker.enable_trusted_local("service:test").unwrap();
+    let mut target = ServerTarget::direct(broker, Some(("service:test".into(), token.expose().into())));
+    let tools = tools_catalog();
+    let names = call_tool(&mut target, 1, "autofill_tools", json!({"action": "list"}));
+    assert_eq!(names.as_array().unwrap().len(), 29);
+    for (i, tool) in tools.as_array().unwrap().iter().enumerate() {
+        let name = tool["name"].as_str().unwrap();
+        assert_eq!(names[i], name);
+        let described = call_tool(
+            &mut target,
+            2,
+            "autofill_tools",
+            json!({"action": "describe", "name": name}),
+        );
+        assert_eq!(described, *tool);
+        let direct = rpc(&mut target, json!({
+            "id": 3, "method": "tools/call", "params": {"name": name}
+        }));
+        let routed = rpc(&mut target, json!({
+            "id": 3, "method": "tools/call", "params": {"name": "autofill_tools",
+                "arguments": {"action": "call", "name": name, "arguments": {}}}
+        }));
+        assert_eq!(routed, direct, "{name}");
+        assert!(!routed.to_string().contains("unknown method"));
+        if name == "write_records" {
+            assert_eq!(routed["error"]["message"], "confirmed must be true");
+        }
+    }
+}
+
+#[test]
+fn router_rejects_invalid_envelopes_and_unauthorized_writes() {
+    let store = Store::open_in_memory(Some(&[b'm'; 32])).unwrap();
+    let mut target = ServerTarget::direct(Broker::new(store).unwrap(), None);
+    for args in [
+        json!({}),
+        json!({"action": "list", "name": "write_records"}),
+        json!({"action": "call", "name": "private-sentinel"}),
+        json!({"action": "call", "name": "autofill_tools"}),
+        json!({"action": "call", "name": "list_sources", "arguments": []}),
+        json!({"action": "call", "name": "write_records", "confirmed": true}),
+        json!({"action": "describe", "name": "list_sources", "arguments": {}}),
+        json!({"action": "invalid", "name": "list_sources"}),
+    ] {
+        let reply = rpc(&mut target, json!({
+            "id": 1, "method": "tools/call",
+            "params": {"name": "autofill_tools", "arguments": args}
+        }));
+        assert_eq!(reply["error"]["code"], -32000);
+        assert!(!reply.to_string().contains("private-sentinel"));
+    }
+    let denied = rpc(&mut target, json!({
+        "id": 2, "method": "tools/call", "params": {"name": "autofill_tools",
+            "arguments": {"action": "call", "name": "write_records",
+                "arguments": {"confirmed": true, "agent_token": "private-sentinel"}}}
+    }));
+    assert_eq!(denied["error"]["message"], "agent authentication failed");
+    assert!(!denied.to_string().contains("private-sentinel"));
 }

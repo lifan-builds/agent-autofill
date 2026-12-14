@@ -638,6 +638,7 @@ def _parser() -> argparse.ArgumentParser:
         help="skip resyncing installed Antigravity/DSH plugins and skills after upgrading",
     )
     serve = sub.add_parser("serve", help="run the local JSON-lines MCP transport")
+    serve.add_argument("--profile", choices=("core", "full"), default="core")
     serve.add_argument(
         "--service",
         help="bind the server to a stable local service identity recovered from Keychain",

@@ -8,6 +8,8 @@ license: MIT
 
 Local-first information and policy broker. Returns scoped records/fields; never drives browsers, clicks external submits, sends outbound messages, or executes purchases.
 
+If an operation below is absent from the MCP list, use `autofill_tools` with `{"action":"list"}`, then `{"action":"describe","name":"<operation>"}`. After the usual permission and confirmation checks, use `{"action":"call","name":"<operation>","arguments":{...}}`.
+
 On-demand references:
 - [Form memory](references/form-memory.md): `match_form_fields` preflight, JIT capture, learned mappings, submission gate.
 - [Retrieval & 2FA OTP](references/retrieval-and-otp.md): credential/financial matching, Email & Mac Messages OTP policies, IMAP `search_email`.
