@@ -8,7 +8,7 @@ use agent_autofill_rs::broker::Broker;
 use agent_autofill_rs::email_mime::EmailMessage;
 use agent_autofill_rs::fill_server::{pair_browser, start_background};
 use agent_autofill_rs::keychain::{KeyringProvider, MemoryKeychain};
-use agent_autofill_rs::mcp::{ServerTarget, handle_jsonrpc_line, tools_catalog};
+use agent_autofill_rs::mcp::{Profile, ServerTarget, handle_jsonrpc_line, tools_catalog};
 use agent_autofill_rs::messages_adapter::{MacMessagesAdapter, TextMessage};
 use agent_autofill_rs::storage::Store;
 use chrono::{Duration, Local, Utc};
@@ -84,10 +84,23 @@ fn mcp_tools_list_matches_python_catalog_29_of_29_exactly() {
         );
     }
 
+    let core = Command::new("python3")
+        .arg("-c")
+        .arg("import json; from agent_autofill.catalog import core_tools; print(json.dumps(core_tools()))")
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(core.status.success());
+    let mut target = ServerTarget::lazy(Profile::Core, None, None, None, None);
+    let frame = rpc(&mut target, json!({"id": 2, "method": "tools/list"}));
+    assert_eq!(frame["result"]["tools"], serde_json::from_slice::<Value>(&core.stdout).unwrap());
+    let full = json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": py_tools}});
+    assert!(frame.to_string().len() <= full.to_string().len() * 3 / 10);
+
     // Also verify compiled binary stdio `tools/list` matches Python `agent_autofill.server` live.
     let bin = env!("CARGO_BIN_EXE_agent-autofill-rs");
     let mut rs_child = Command::new(bin)
-        .args(["serve"])
+        .args(["serve", "--profile", "full"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -346,7 +359,8 @@ fn email_and_messages_mcp_tools_end_to_end_including_fmu_socket_and_chat_db() {
     let sock_path = dir.path().join("fmu-ax.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let ax_thread = thread::spawn(move || {
-        for _ in 0..3 {
+        // List, OTP, search and get all consult the AX adapter before the database.
+        for _ in 0..4 {
             let (mut conn, _) = listener.accept().unwrap();
             let mut req = String::new();
             let _ = conn.read_to_string(&mut req);
@@ -431,8 +445,14 @@ fn email_and_messages_mcp_tools_end_to_end_including_fmu_socket_and_chat_db() {
     );
 
     // Register AX socket adapter AND DB adapter
-    let ax_adapter =
-        MacMessagesAdapter::new(None, Some("ax"), Some(sock_path.clone()), None).unwrap();
+    // A missing fixture response must fail the test without invoking an installed FMU.
+    let ax_adapter = MacMessagesAdapter::new(
+        None,
+        Some("ax"),
+        Some(sock_path),
+        Some(dir.path().join("no-fmu")),
+    )
+    .unwrap();
     let db_adapter =
         MacMessagesAdapter::new(Some(chat_db.to_str().unwrap()), Some("db"), None, None).unwrap();
     broker
@@ -841,6 +861,7 @@ fn lazy_server_target_dynamically_syncs_gmail_oauth_and_messages_connections() {
     }
 
     let mut target = ServerTarget::lazy(
+        Profile::Core,
         Some(db_path.to_string_lossy().into_owned()),
         None,
         Some("antigravity".into()),

@@ -692,7 +692,8 @@ def test_oauth_sso_subdomain_credential_matching_and_tenant_isolation():
         )
 
 
-def test_mcp_jsonrpc_stdio_end_to_end_all_five_fixes(monkeypatch, capsys):
+@pytest.mark.parametrize("profile", ["core", "full"])
+def test_mcp_jsonrpc_stdio_end_to_end_all_five_fixes(monkeypatch, capsys, profile):
     b = broker()
     # 1. Self profile + two Chrome structured address groups
     b.put_profile("self-name", "identity", "Full name", "Alice Vance")
@@ -863,12 +864,18 @@ def test_mcp_jsonrpc_stdio_end_to_end_all_five_fixes(monkeypatch, capsys):
             },
         },
     ]
+    if profile == "core":
+        for request in rpc_requests[2:]:
+            request["params"] = {
+                "name": "autofill_tools",
+                "arguments": {"action": "call", **request["params"]},
+            }
     monkeypatch.setattr(
         server.sys,
         "stdin",
         io.StringIO("\n".join(json.dumps(r) for r in rpc_requests) + "\n"),
     )
-    server.main(["--service", "test"])
+    server.main(["--service", "test", "--profile", profile])
 
     out = capsys.readouterr().out
     replies = {
@@ -879,7 +886,7 @@ def test_mcp_jsonrpc_stdio_end_to_end_all_five_fixes(monkeypatch, capsys):
         assert "error" not in reply, f"Request {req_id} failed: {reply}"
 
     tool_names = {t["name"] for t in replies[2]["result"]["tools"]}
-    assert "update_record_scope" in tool_names
+    assert ("update_record_scope" if profile == "full" else "autofill_tools") in tool_names
 
     def payload(req_id: int):
         res = replies[req_id]["result"]

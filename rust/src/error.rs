@@ -110,15 +110,13 @@ impl CredentialStoreError {
     }
 
     pub fn from_macos_status(status: i32) -> Self {
+        const CONSENT: &str = "Run check-keychain with the exact agent-autofill-rs executable \
+            used by the client for a noninteractive check. If you already chose Always Allow, \
+            do not repeat authorization. Review this executable's access to the vault item.";
         match status {
             -25293 => {
-                let next_action = "Run `agent-autofill doctor` in an interactive Terminal using the same \
-                    installation. Check the agent-autofill vault item's Access Control and \
-                    the executable's signing identity. This error alone does not \
-                    mean the Keychain is locked or the executable is unsigned. If Apple's \
-                    `security show-keychain-info ~/Library/Keychains/login.keychain-db` \
-                    also fails, see the macOS authentication recovery steps in troubleshooting."
-                    .to_string();
+                let next_action =
+                    format!("{CONSENT} This status alone does not mean the Keychain is locked.");
                 let msg = format!(
                     "macOS Keychain authentication failed (OSStatus -25293) for this process. {next_action}"
                 );
@@ -140,9 +138,7 @@ impl CredentialStoreError {
                 }
             }
             -25308 => {
-                let next_action = "Unlock the login Keychain and run `agent-autofill doctor` from an \
-                    interactive logged-in macOS session where a permission prompt can appear."
-                    .to_string();
+                let next_action = CONSENT.to_string();
                 let msg = format!(
                     "macOS Keychain interaction is unavailable (OSStatus -25308). {next_action}"
                 );
@@ -154,8 +150,7 @@ impl CredentialStoreError {
                 }
             }
             -128 => {
-                let next_action =
-                    "Retry when ready to respond to the macOS Keychain prompt.".to_string();
+                let next_action = CONSENT.to_string();
                 let msg = format!(
                     "The macOS Keychain request was cancelled (OSStatus -128). {next_action}"
                 );

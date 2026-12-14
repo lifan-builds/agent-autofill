@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
+import hashlib
 import io
 import json
 from datetime import UTC
@@ -56,6 +57,8 @@ def test_server_redacts_unexpected_backend_errors_and_continues(monkeypatch, cap
     monkeypatch.setattr(server.sys, "stdin", io.StringIO(
         '{"id": 1, "method": "list_sources"}\n'
         '{"id": 2, "method": "tools/list"}\n'
+        '{"id": 3, "method": "tools/call", "params": {"name": "autofill_tools",'
+        ' "arguments": {"action": "call", "name": "list_sources"}}}\n'
     ))
     connection.agent_id = "synthetic-test"
     connection.token = None
@@ -64,6 +67,7 @@ def test_server_redacts_unexpected_backend_errors_and_continues(monkeypatch, cap
 
     captured = capsys.readouterr()
     replies = [json.loads(line) for line in captured.out.splitlines()]
+    assert replies[2]["error"] == replies[0]["error"]
     message = replies[0]["error"]["message"]
     if auth_failure:
         assert "Email authentication failed" in message
@@ -514,7 +518,7 @@ def test_mcp_introspection_succeeds_without_touching_os_credential_store(
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, 6]
     assert replies[0]["result"]["serverInfo"]["name"] == "agent-autofill"
     assert replies[1]["result"] == {}
-    assert len(replies[2]["result"]["tools"]) == len(TOOLS)
+    assert len(replies[2]["result"]["tools"]) == 11
     assert replies[3]["result"] == {"resources": []}
     assert replies[4]["result"] == {"resourceTemplates": []}
     assert replies[5]["result"] == {"prompts": []}
@@ -751,3 +755,115 @@ def test_transport_dispatches_generate_and_store_password_without_plaintext():
     )
     assert len(consumed["password"]) == 18
     assert consumed["password"] not in json.dumps(out)
+
+
+def _tool_request(tool, **arguments):
+    return {"method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+
+def _exchange(monkeypatch, capsys, requests, *options):
+    lines = (json.dumps({"id": 2, "jsonrpc": "2.0", **req}) for req in requests)
+    monkeypatch.setattr(server.sys, "stdin", io.StringIO("\n".join(lines)))
+    server.main(list(options))
+    captured = capsys.readouterr()
+    assert not captured.err
+    return [json.loads(line) for line in captured.out.splitlines()]
+
+
+def _payload(reply):
+    return json.loads(reply["result"]["content"][0]["text"])
+
+
+def test_core_budget_and_full_compatibility(monkeypatch, capsys):
+    request = [{"method": "tools/list"}]
+    core, = _exchange(monkeypatch, capsys, request)
+    full, = _exchange(monkeypatch, capsys, request, "--profile", "full")
+    assert full["result"]["tools"] == TOOLS
+    assert len(TOOLS) == 29
+    assert {t["name"] for t in core["result"]["tools"]} == {
+        "match_credentials", "request_credential", "request_profile_fields", "match_form_fields",
+        "list_sources", "search_email", "match_email_sources", "request_auth_code",
+        "request_auth_code_for_recipient", "request_messages_auth_code", "autofill_tools",
+    }
+
+    def wire(reply):
+        return json.dumps(reply, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+    assert len(wire(core)) <= 0.30 * len(wire(full))
+    # Pin o200k_base measurements to exact frames so offline CI needs no tokenizer download.
+    # Remeasure via len(tiktoken.get_encoding("o200k_base").encode(wire(reply).decode())).
+    measured = {
+        "e931ae17e4407101d0fd47a7d1c9a339d5052ea74a71dd489b330271edd38244": 1127,
+        "7d1bdebfa9b1722aa806e461a1dfe0776e7cbfb8acdff1e76cad77efcb6a40e0": 3979,
+    }
+    assert measured[hashlib.sha256(wire(core)).hexdigest()] <= (
+        0.30 * measured[hashlib.sha256(wire(full)).hexdigest()]
+    )
+
+
+def test_router_discovery_and_rejection_are_vault_free(monkeypatch, capsys):
+    monkeypatch.setattr(server, "KeyringProvider", lambda: pytest.fail("unexpected vault access"))
+    invalid = [
+        {}, {"action": "list", "arguments": {}}, {"action": "bad", "name": "list_sources"},
+        {"action": "describe", "name": "private-sentinel"},
+        {"action": "call", "name": "autofill_tools"}, {"action": "call", "name": []},
+        {"action": "call", "name": "list_sources", "arguments": []},
+        {"action": "call", "name": "write_records", "confirmed": True},
+        {"action": "describe", "name": "list_sources", "arguments": {}},
+    ]
+    requests = [_tool_request("autofill_tools", action="list")]
+    requests.extend(_tool_request("autofill_tools", action="describe", name=t["name"]) for t in TOOLS)
+    requests.extend(_tool_request("autofill_tools", **args) for args in invalid)
+    listing, *rest = _exchange(monkeypatch, capsys, requests)
+    assert _payload(listing) == [t["name"] for t in TOOLS]
+    assert [_payload(r) for r in rest[:len(TOOLS)]] == TOOLS
+    assert len(rest) == len(TOOLS) + len(invalid)
+    assert all(r["error"]["code"] == -32000 for r in rest[len(TOOLS):])
+    assert "private-sentinel" not in str(rest)
+
+
+def test_router_matches_every_direct_dispatch_and_denies_unconfirmed_writes(monkeypatch, capsys):
+    broker = Broker(Store(":memory:", key=b"j" * 32))
+    connection = SimpleNamespace(
+        broker=broker, agent_id="service:test", token=broker.create_agent("service:test"),
+        keyring=None, close=broker.store.db.close,
+    )
+    broker.enable_trusted_local(connection.agent_id)
+    monkeypatch.setattr(server, "connect_service", lambda *_: connection)
+    requests = []
+    for tool in TOOLS:
+        name = tool["name"]
+        requests.append(_tool_request(name))
+        requests.append(_tool_request("autofill_tools", action="call", name=name, arguments={}))
+    replies = _exchange(monkeypatch, capsys, requests, "--service", "test")
+    assert len(replies) == 2 * len(TOOLS)
+    assert replies[::2] == replies[1::2]
+    for tool, reply in zip(TOOLS, replies[1::2]):
+        if tool["name"] == "write_records":
+            assert "confirmed" in reply["error"]["message"]
+        assert "unknown method" not in str(reply)
+
+
+def test_router_cannot_replace_bound_identity_or_grant_write_access(monkeypatch, capsys):
+    broker = Broker(Store(":memory:", key=b"j" * 32))
+    connection = SimpleNamespace(
+        broker=broker, agent_id="limited", token=broker.create_agent("limited"),
+        keyring=None, close=broker.store.db.close,
+    )
+    broker.create_agent("service:privileged")
+    broker.enable_trusted_local("service:privileged")
+    monkeypatch.setattr(server, "connect_service", lambda *_: connection)
+    arguments = {
+        "agent_id": "service:privileged", "confirmed": True,
+        "target_origin": "https://example.test", "purpose": "checkout",
+        "entries": [{"record_type": "profile", "field_id": "city",
+                     "display_name": "City", "category": "address", "value": "private-sentinel"}],
+    }
+    requests = [
+        _tool_request("write_records", **arguments),
+        _tool_request("autofill_tools", action="call", name="write_records", arguments=arguments),
+    ]
+    direct, routed = _exchange(monkeypatch, capsys, requests, "--service", "limited")
+    assert direct == routed
+    assert routed["error"]["type"] == "AuthorizationError"
+    assert "private-sentinel" not in str(routed)

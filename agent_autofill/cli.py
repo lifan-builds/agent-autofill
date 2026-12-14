@@ -599,7 +599,7 @@ def _cmd_review(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) 
 def _cmd_serve(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     from .server import main as serve_main
 
-    server_args = []
+    server_args = ["--profile", args.profile]
     if args.service:
         server_args.extend(["--service", args.service])
         if args.db != "agent-autofill.sqlite3":

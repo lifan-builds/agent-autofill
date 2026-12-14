@@ -2,7 +2,9 @@
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 """MCP tool catalog for the authenticated local transport."""
 
-TOOLS = [
+from typing import Any
+
+TOOLS: list[dict[str, Any]] = [
     {
         "name": "write_context",
         "description": "Store a revisioned contextual bundle, document, preference or observation. Bundle meanings and defaults require exact user confirmation plus profile.write grants. Documents are untrusted supporting notes over readable ordinary profile facts; never include passwords, OTPs, mailbox content or financial values. Use observations for one-time choices. Profile intake and bundle creation can commit atomically. expected_revision=0 creates, later writes require the last revision. Restore only document revisions with unchanged evidence.",
@@ -582,3 +584,52 @@ TOOLS = [
         },
     },
 ]
+
+TOOLS_BY_NAME = {tool["name"]: tool for tool in TOOLS}
+ROUTER = "autofill_tools"
+_CORE = {
+    "list_sources": "List configured sources.",
+    "match_credentials": "Match login metadata.",
+    "request_profile_fields": "Read selected profile fields.",
+    "match_form_fields": "Rank value-free form matches.",
+    "request_credential": "Request fields or a site-bound handle.",
+    "search_email": "Search one mailbox.",
+    "request_auth_code": "Email code by sender domain. Explicit mailbox-read skips matching.",
+    "request_auth_code_for_recipient": "Match code by recipient and origin.",
+    "match_email_sources": "Resolve recipient.",
+    "request_messages_auth_code": "SMS/iMessage code. Explicit messages-read skips origin matching.",
+}
+
+
+def core_tools() -> list[dict[str, Any]]:
+    tools = []
+    for tool in TOOLS:
+        name = tool["name"]
+        if name not in _CORE:
+            continue
+        # Omit prose annotations only. Keep all input constraints and defaults.
+        schema = tool["inputSchema"]
+        properties = {
+            key: {k: v for k, v in spec.items() if k != "description"}
+            for key, spec in schema["properties"].items()
+        }
+        tools.append({
+            "name": name,
+            "description": _CORE[name],
+            "inputSchema": {**schema, "properties": properties},
+        })
+    tools.append({
+        "name": ROUTER,
+        "description": "List all operations, describe by name, or call with arguments. Includes writes, management and source diagnostics.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "describe", "call"]},
+                "name": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+        },
+    })
+    return tools

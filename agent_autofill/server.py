@@ -13,7 +13,7 @@ from importlib.metadata import version
 from typing import Any
 
 from . import ATTRIBUTION
-from .catalog import TOOLS
+from .catalog import ROUTER, TOOLS, TOOLS_BY_NAME, core_tools
 from .local import LocalConnection, connect_service, default_database_path
 from .service import AuthCodeError, Broker, BrokerError
 from .storage import KeyringProvider, Store
@@ -240,6 +240,7 @@ def main(argv=None):
         "--service",
         help="bind this process to a stable local service identity and recover its token from Keychain",
     )
+    parser.add_argument("--profile", choices=("core", "full"), default="core")
     args = parser.parse_args(argv)
     maybe_sync_installed_integrations_on_version_change()
     connection = None
@@ -309,6 +310,25 @@ def main(argv=None):
         _sync_connections(broker)
         return broker, connection
 
+    def _invoke(tool: str, arguments: dict[str, Any]) -> Any:
+        if tool == ROUTER:
+            action = arguments.get("action")
+            if action == "list" and arguments.keys() == {"action"}:
+                return list(TOOLS_BY_NAME)
+            name = arguments.get("name")
+            if not isinstance(name, str) or name not in TOOLS_BY_NAME:
+                raise BrokerError("unknown operation")
+            if action == "describe" and arguments.keys() == {"action", "name"}:
+                return TOOLS_BY_NAME[name]
+            if action != "call" or arguments.keys() - {"action", "name", "arguments"}:
+                raise BrokerError("invalid router arguments")
+            tool = name
+            arguments = arguments.get("arguments", {})
+            if not isinstance(arguments, dict):
+                raise BrokerError("tool arguments must be an object")
+        active_broker, active_conn = _ensure_broker()
+        return _call(active_broker, tool, arguments, active_conn)
+
     try:
         for line in sys.stdin:
             req = {}
@@ -350,7 +370,7 @@ def main(argv=None):
                 elif name == "ping":
                     result = {}
                 elif name == "tools/list":
-                    result = {"tools": TOOLS}
+                    result = {"tools": TOOLS if args.profile == "full" else core_tools()}
                 elif name == "resources/list":
                     result = {"resources": []}
                 elif name == "resources/templates/list":
@@ -363,27 +383,13 @@ def main(argv=None):
                         raise BrokerError("tool name must be a string")
                     if not isinstance(p.get("arguments", {}), dict):
                         raise BrokerError("tool arguments must be an object")
-                    arguments = dict(p.get("arguments", {}))
-                    active_broker, active_conn = _ensure_broker()
+                    payload = _invoke(tool_name, p.get("arguments", {}))
                     result = {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(
-                                    _call(
-                                        active_broker,
-                                        tool_name,
-                                        arguments,
-                                        active_conn,
-                                    )
-                                ),
-                            }
-                        ],
+                        "content": [{"type": "text", "text": json.dumps(payload)}],
                         "isError": False,
                     }
-                elif any(tool["name"] == name for tool in TOOLS):
-                    active_broker, active_conn = _ensure_broker()
-                    result = _call(active_broker, name, p, connection=active_conn)
+                elif name in TOOLS_BY_NAME or name == ROUTER:
+                    result = _invoke(name, p)
                 else:
                     if req_id is not None:
                         print(json.dumps({

@@ -283,6 +283,24 @@ agent-autofill mcp-install --client cursor
 }
 ```
 
+### Find an MCP operation
+
+The default Core profile advertises ten tools for form matching, profile and login reads,
+source discovery, email search and codes, plus `autofill_tools`. Pass these arguments
+to `autofill_tools` to find and use any of the 29 operations.
+
+| Goal | Arguments |
+| --- | --- |
+| List names | `{"action":"list"}` |
+| Inspect a schema | `{"action":"describe","name":"write_records"}` |
+| Run a metadata query | `{"action":"call","name":"list_profile_groups","arguments":{}}` |
+
+Discovery works before the vault opens. Calls use the same identity, grants and confirmation
+checks as direct calls. Treat the router as write-capable when configuring client approvals.
+For clients that need all original tool names or per-tool approval rules, append
+`--profile full` to `agent-autofill-server`, `agent-autofill serve` or `agent-autofill-rs serve`
+and reconnect. Keep the existing service and database settings.
+
 ### Native Rust MCP server (`agent-autofill-rs`)
 
 For ~10x faster cold startup with full 29/29 MCP tool parity, native Gmail OAuth/IMAP/Messages support, and the loopback browser-extension `fill-server`, build the standalone Rust binary (`./scripts/build-rust.sh --install`) and point your MCP client to `agent-autofill-rs serve --service <client>`. It reads the exact same encrypted SQLite Fernet vault (`~/.agent-autofill.sqlite3`) and macOS Keychain (`vault:v1`, Gmail/IMAP OAuth refresh tokens, and local service tokens) with zero migration, while the Python `agent-autofill` CLI continues handling interactive setup and Chrome intake.

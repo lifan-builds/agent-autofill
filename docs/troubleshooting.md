@@ -13,7 +13,32 @@ not zero. This does not establish that saved data is missing.
 
 ## Keychain is unavailable
 
-Read the failure category before changing settings:
+Native stdio MCP disables Keychain prompts and fails closed. For
+`keychain_auth_failed` or `keychain_interaction_unavailable`, check the exact
+executable your client uses in the same macOS login session. This check cannot
+prompt:
+
+```sh
+/absolute/path/to/agent-autofill-rs check-keychain
+```
+
+If you already chose **Always Allow** and the check fails, stop. Repeating
+authorization can cause more prompts. Review whether macOS permits this exact
+build to read the item. Python permission does not transfer to Rust, and
+rebuilding can change an ad hoc signature.
+
+For first-time consent only, run the same executable with `authorize-keychain`
+in Terminal when you are ready for a system prompt. Check the app and item.
+**Always Allow** grants ongoing access to the whole item when effective.
+After one successful read, the command starts the same executable with
+`check-keychain`. Exit 0 means a fresh process could read without prompting
+in this session. Cancellation, denial, a missing item or an unverified check
+returns nonzero.
+
+Both commands read only the existing `agent-autofill` / `vault:v1` item and
+print only status. Neither opens the database nor tests mail access.
+
+For the Python CLI, read the failure category before changing settings:
 
 - `keychain_auth_failed` / `-25293`: macOS denied this process's vault request.
   The Keychain may already be unlocked. Run the same installed

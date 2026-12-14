@@ -6,7 +6,7 @@
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::broker::Broker;
 use crate::email_adapter::build_saved_email_adapter;
@@ -571,39 +571,62 @@ pub fn tools_catalog() -> Value {
     ])
 }
 
-fn is_known_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "write_context"
-            | "get_task_context"
-            | "list_sources"
-            | "list_profile_fields"
-            | "list_profile_groups"
-            | "match_form_fields"
-            | "record_form_mapping_feedback"
-            | "list_credentials"
-            | "match_credentials"
-            | "list_financial_records"
-            | "match_financial_records"
-            | "write_records"
-            | "update_record_scope"
-            | "request_profile_fields"
-            | "request_credential_fields"
-            | "request_credential"
-            | "request_credential_use"
-            | "request_financial_fields"
-            | "generate_and_store_password"
-            | "search_email"
-            | "get_email_message"
-            | "request_auth_code"
-            | "request_auth_code_for_recipient"
-            | "match_email_sources"
-            | "request_verification_link_for_recipient"
-            | "request_messages_auth_code"
-            | "list_conversations"
-            | "search_messages"
-            | "get_message"
-    )
+const ROUTER: &str = "autofill_tools";
+static TOOLS: LazyLock<Value> = LazyLock::new(tools_catalog);
+
+#[derive(Clone, Copy)]
+pub enum Profile {
+    Core,
+    Full,
+}
+
+fn catalog() -> &'static [Value] {
+    TOOLS.as_array().unwrap()
+}
+
+fn core_tools() -> Vec<Value> {
+    let mut tools = Vec::new();
+    for tool in catalog() {
+        let description = match tool["name"].as_str().unwrap() {
+            "list_sources" => "List configured sources.",
+            "match_credentials" => "Match login metadata.",
+            "request_profile_fields" => "Read selected profile fields.",
+            "match_form_fields" => "Rank value-free form matches.",
+            "request_credential" => "Request fields or a site-bound handle.",
+            "search_email" => "Search one mailbox.",
+            "request_auth_code" => "Email code by sender domain. Explicit mailbox-read skips matching.",
+            "request_auth_code_for_recipient" => "Match code by recipient and origin.",
+            "match_email_sources" => "Resolve recipient.",
+            "request_messages_auth_code" => "SMS/iMessage code. Explicit messages-read skips origin matching.",
+            _ => continue,
+        };
+        let mut entry = tool.clone();
+        entry["description"] = json!(description);
+        // Keep every constraint and default, dropping only property prose.
+        for spec in entry["inputSchema"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            spec.as_object_mut().unwrap().remove("description");
+        }
+        tools.push(entry);
+    }
+    tools.push(json!({
+        "name": ROUTER,
+        "description": "List all operations, describe by name, or call with arguments. Includes writes, management and source diagnostics.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "describe", "call"]},
+                "name": {"type": "string"},
+                "arguments": {"type": "object"}
+            }
+        }
+    }));
+    tools
 }
 
 pub fn dispatch_tool(
@@ -825,6 +848,7 @@ pub type BoundIdentity<'a> = (&'a str, &'a str);
 
 pub enum ServerTarget {
     Lazy {
+        profile: Profile,
         db: Option<String>,
         key_name: Option<String>,
         service: Option<String>,
@@ -844,12 +868,14 @@ pub enum ServerTarget {
 
 impl ServerTarget {
     pub fn lazy(
+        profile: Profile,
         db: Option<String>,
         key_name: Option<String>,
         service: Option<String>,
         keyring: Option<Arc<KeyringProvider>>,
     ) -> Self {
         Self::Lazy {
+            profile,
             db,
             key_name,
             service,
@@ -868,6 +894,42 @@ impl ServerTarget {
             broker: Box::new(broker),
             bound_identity,
         }
+    }
+
+    fn invoke(&mut self, name: &str, mut args: Map<String, Value>) -> Result<Value, BrokerError> {
+        let (operation, arguments) = if name == ROUTER {
+            let action = args.remove("action");
+            let action = action.as_ref().and_then(Value::as_str);
+            if action == Some("list") && args.is_empty() {
+                return Ok(Value::Array(
+                    catalog().iter().map(|t| t["name"].clone()).collect(),
+                ));
+            }
+            let requested = args.remove("name");
+            let tool = catalog()
+                .iter()
+                .find(|t| Some(&t["name"]) == requested.as_ref())
+                .ok_or_else(|| BrokerError::Invalid("unknown operation".into()))?;
+            if action == Some("describe") && args.is_empty() {
+                return Ok(tool.clone());
+            }
+            let nested = args.remove("arguments");
+            if action != Some("call") || !args.is_empty() {
+                return Err(BrokerError::Invalid("invalid router arguments".into()));
+            }
+            let nested = match nested {
+                Some(Value::Object(obj)) => obj,
+                None => Map::new(),
+                _ => return Err(BrokerError::Invalid("tool arguments must be an object".into())),
+            };
+            (tool["name"].as_str().unwrap(), nested)
+        } else {
+            (name, args)
+        };
+        #[cfg(target_os = "macos")]
+        let _keychain_lock = crate::keychain::MacOsKeychain::disable_user_interaction()?;
+        let (broker, bound) = self.ensure_broker()?;
+        dispatch_tool(broker, operation, arguments, bound)
     }
 
     fn sync_connections_inner(
@@ -909,6 +971,7 @@ impl ServerTarget {
                     .map(|(a, t)| (a.as_str(), t.as_str())),
             )),
             Self::Lazy {
+                profile: _,
                 db,
                 key_name,
                 service,
@@ -1013,13 +1076,6 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             return Ok(None);
         }
 
-        #[cfg(target_os = "macos")]
-        let _keychain_lock = if method == "tools/call" || is_known_tool(method) {
-            crate::keychain::MacOsKeychain::disable_user_interaction()?
-        } else {
-            None
-        };
-
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -1035,7 +1091,10 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                 },
             }),
             "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools_catalog() }),
+            "tools/list" => match target {
+                ServerTarget::Lazy { profile: Profile::Full, .. } => json!({"tools": catalog()}),
+                _ => json!({"tools": core_tools()}),
+            },
             "resources/list" => json!({ "resources": [] }),
             "resources/templates/list" => json!({ "resourceTemplates": [] }),
             "prompts/list" => json!({ "prompts": [] }),
@@ -1053,8 +1112,7 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                         })?
                         .clone(),
                 };
-                let (broker, bound) = target.ensure_broker()?;
-                let payload = dispatch_tool(broker, tool_name, arguments, bound)?;
+                let payload = target.invoke(tool_name, arguments)?;
                 let text = serde_json::to_string(&payload).map_err(|_| {
                     BrokerError::Storage("failed to serialize tool response".into())
                 })?;
@@ -1063,9 +1121,8 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                     "isError": false,
                 })
             }
-            other if is_known_tool(other) => {
-                let (broker, bound) = target.ensure_broker()?;
-                dispatch_tool(broker, other, params, bound)?
+            other if other == ROUTER || catalog().iter().any(|t| t["name"] == other) => {
+                target.invoke(other, params)?
             }
             _ => {
                 if req_id.is_null() {
@@ -1166,22 +1223,23 @@ pub fn serve_io<R: BufRead, W: Write>(
 mod tests {
     use super::*;
     use crate::error::CredentialStoreError;
-    use crate::keychain::KeychainBackend;
+    use crate::keychain::{DEFAULT_SERVICE, KeychainBackend, VAULT_ACCOUNT};
     #[cfg(target_os = "macos")]
     use security_framework::os::macos::keychain::SecKeychain;
     use zeroize::Zeroizing;
 
-    struct InteractionRequired;
+    struct Denied(i32);
 
-    impl KeychainBackend for InteractionRequired {
+    impl KeychainBackend for Denied {
         fn get_password(
             &self,
-            _: &str,
-            _: &str,
+            service: &str,
+            account: &str,
         ) -> Result<Option<Zeroizing<String>>, CredentialStoreError> {
+            assert_eq!((service, account), (DEFAULT_SERVICE, VAULT_ACCOUNT));
             #[cfg(target_os = "macos")]
             assert!(!SecKeychain::user_interaction_allowed().unwrap());
-            Err(CredentialStoreError::from_macos_status(-25308))
+            Err(CredentialStoreError::from_macos_status(self.0))
         }
 
         fn set_password(&self, _: &str, _: &str, _: &str) -> Result<(), CredentialStoreError> {
@@ -1194,12 +1252,19 @@ mod tests {
     }
 
     #[test]
-    fn unattended_keychain_read_returns_interaction_unavailable() {
+    fn unattended_keychain_reads_preserve_denial_and_ui_policy() {
+        check_denial(-25293, "keychain_auth_failed");
+        check_denial(-25308, "keychain_interaction_unavailable");
+        check_denial(-128, "keychain_request_cancelled");
+    }
+
+    fn check_denial(status: i32, reason: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.db");
         Store::open_with_key(&path, &[1; 32]).unwrap();
-        let provider = KeyringProvider::with_backend("test", Arc::new(InteractionRequired));
+        let provider = KeyringProvider::with_backend(DEFAULT_SERVICE, Arc::new(Denied(status)));
         let mut target = ServerTarget::lazy(
+            Profile::Core,
             Some(path.to_string_lossy().into_owned()),
             None,
             None,
@@ -1207,18 +1272,33 @@ mod tests {
         );
         #[cfg(target_os = "macos")]
         let before = SecKeychain::user_interaction_allowed().unwrap();
+        let discovery = json!({"id": 0, "method": "tools/call", "params": {
+            "name": ROUTER, "arguments": {"action": "describe", "name": "write_records"}
+        }});
+        let response = handle_jsonrpc_line(&discovery.to_string(), &mut target).unwrap();
+        assert_eq!(response["result"]["isError"], false);
         for request in [
-            json!({"id": 1, "method": "tools/call", "params": {"name": "match_credentials"}}),
-            json!({"id": 2, "method": "match_credentials"}),
+            json!({"id": 1, "method": "tools/call", "params": {"name": "request_auth_code"}}),
+            json!({"id": 2, "method": "search_email"}),
+            json!({"id": 3, "method": "tools/call", "params": {
+                "name": ROUTER, "arguments": {"action": "call", "name": "search_email"}
+            }}),
+            json!({"id": 4, "method": "tools/call", "params": {"name": "match_credentials"}}),
+            json!({"id": 5, "method": "match_credentials"}),
         ] {
             let response = handle_jsonrpc_line(&request.to_string(), &mut target).unwrap();
             let error = &response["error"];
             assert_eq!(error["code"], -32000);
             assert_eq!(error["type"], "CredentialStoreError");
-            assert_eq!(error["reason"], "keychain_interaction_unavailable");
-            assert_eq!(error["os_status"], -25308);
+            assert_eq!(error["reason"], reason);
+            assert_eq!(error["os_status"], status);
             let next_action = error["next_action"].as_str().unwrap();
-            assert!(next_action.contains("interactive"));
+            assert!(next_action.contains("noninteractive"));
+            assert!(next_action.contains("agent-autofill-rs"));
+            assert!(next_action.contains("check-keychain"));
+            assert!(next_action.contains("do not repeat"));
+            assert!(!next_action.contains("authorize-keychain"));
+            assert!(!next_action.contains("doctor"));
             #[cfg(target_os = "macos")]
             assert_eq!(SecKeychain::user_interaction_allowed().unwrap(), before);
         }
