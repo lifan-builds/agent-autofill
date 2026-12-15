@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,12 @@ from .storage import (
     KeyringProvider,
     macos_keychain_non_interactive,
 )
+
+_posix_getuid: Callable[[], int] | None
+if sys.platform != "win32":
+    _posix_getuid = os.getuid
+else:  # pragma: no cover - Windows lacks os.getuid.
+    _posix_getuid = None
 
 PERMISSION_STATES: tuple[str, ...] = (
     "not_needed",
@@ -738,7 +745,7 @@ def probe_vault_file(db_path: str | Path | None = None) -> dict[str, Any]:
             "next_action": f"Point --db to a regular user-owned 0600 file instead of {resolved_path}.",
         }
     if os.name != "nt":
-        if st.st_uid != os.getuid():
+        if _posix_getuid is not None and st.st_uid != _posix_getuid():
             return {
                 "state": "denied",
                 "path": str(resolved_path),

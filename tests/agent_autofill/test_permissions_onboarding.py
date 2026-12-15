@@ -215,9 +215,9 @@ def test_af_t3_host_mismatch_detects_rust_codex_config_from_python_doctor(
 ):
     codex_dir = tmp_path / ".codex"
     codex_dir.mkdir()
-    rust_bin = "/opt/homebrew/bin/agent-autofill-rs"
+    rust_bin = str(tmp_path / "bin" / "agent-autofill-rs")
     (codex_dir / "config.toml").write_text(
-        f'[mcp_servers.agent-autofill]\ncommand = "{rust_bin}"\nargs = ["serve", "--service", "codex"]\n',
+        f"[mcp_servers.agent-autofill]\ncommand = {json.dumps(rust_bin)}\nargs = [\"serve\", \"--service\", \"codex\"]\n",
         encoding="utf-8",
     )
     claude_cfg = tmp_path / ".claude.json"
