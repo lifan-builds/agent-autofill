@@ -10,9 +10,12 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from .models import TextMessage
 
@@ -22,18 +25,23 @@ _APPLE_SECOND_MIN = 100_000_000  # ~2004 in Apple epoch seconds
 _DEFAULT_FMU_SOCK = "/tmp/fmu-ax.sock"
 _VALID_BACKENDS = {"auto", "ax", "db"}
 
+_AX_SETTINGS_HINT = (
+    "System Settings > Privacy & Security > Accessibility "
+    "(or System & App Protection Overrides if macOS routes there)"
+)
 _AX_APP_NEXT_ACTION = (
     "Open the Messages app on this Mac (it can stay in the background) and enable "
     "iPhone Settings > Apps > Messages > Text Message Forwarding for SMS 2FA, then "
     "run 'agent-autofill messages-test'"
 )
 _AX_PERMISSION_NEXT_ACTION = (
-    "Grant Accessibility permission for faster-mac-use (fmu-ax) in "
-    "System Settings > Privacy & Security > Accessibility, then run 'agent-autofill messages-test'"
+    f"Check {_AX_SETTINGS_HINT}, verify the app macOS identifies "
+    "(possibly your terminal, IDE, or fmu-ax) and allow it only if trusted, "
+    "keep Messages.app open in the background, then run 'agent-autofill messages-test'"
 )
 _AX_FMU_NEXT_ACTION = (
-    "Ensure faster-mac-use (agy-cua / fmu-ax) is running with Messages.app open, "
-    "or pass an explicit readable database to 'agent-autofill messages-add --database ...'"
+    "Start faster-mac-use (fmu-ax) with Messages.app open in the background "
+    "(zero Full Disk Access required), then run 'agent-autofill messages-test'"
 )
 _DB_NOT_FOUND_NEXT_ACTION = (
     "Open Messages on this Mac (and enable iPhone Settings > Apps > Messages > "
@@ -43,6 +51,206 @@ _DB_DENIED_NEXT_ACTION = (
     "Use the default faster-mac-use AX backend (no Full Disk Access required) with Messages.app open, "
     "or grant read access to the configured Messages database"
 )
+
+_MENUBAR_STATUS_FIELD_RE = re.compile(r'(?:^|\s)(\w+)=(?:"[^"]*"|(\S+))(?=\s|$)')
+
+
+def parse_menubar_status(status_line: str) -> dict[str, bool | None]:
+    """Strictly parse unquoted axTrusted and stopped fields from # fmu-menubar."""
+
+    first_line = status_line.splitlines()[0].strip() if status_line else ""
+    if not first_line.startswith("# fmu-menubar "):
+        return {"valid": False, "ax_trusted": None, "stopped": None}
+    fields = {
+        match.group(1): match.group(2)
+        for match in _MENUBAR_STATUS_FIELD_RE.finditer(first_line[len("# fmu-menubar ") :])
+    }
+    raw_ax = fields.get("axTrusted")
+    ax_trusted = True if raw_ax == "true" else False if raw_ax == "false" else None
+    raw_stopped = fields.get("stopped")
+    stopped = True if raw_stopped == "true" else False if raw_stopped == "false" else None
+    return {"valid": True, "ax_trusted": ax_trusted, "stopped": stopped}
+
+
+def parse_menubar_ax_trusted(status_line: str) -> bool | None:
+    """Return True/False only when # fmu-menubar explicitly sets unquoted axTrusted=true|false."""
+
+    return parse_menubar_status(status_line)["ax_trusted"]
+
+
+def _is_messages_app_running() -> bool:
+    """Check whether Messages.app is currently running without launching or activating it."""
+
+    if sys.platform != "darwin":
+        return False
+    try:
+        proc = subprocess.run(
+            ["pgrep", "-x", "Messages"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _query_fmu_socket_readonly(sock_path: Path, payload: bytes) -> tuple[bool, str | None]:
+    """Send a lightweight status query over a local non-symlink Unix socket.
+
+    Returns ``(socket_present, response_text)``. Never cold-starts ``fmu`` or
+    opens ``chat.db``.
+    """
+
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None or os.name == "nt":
+        return False, None
+    try:
+        st = os.lstat(sock_path)
+    except OSError:
+        return False, None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+        return False, None
+    sock = socket.socket(af_unix, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(2.0)
+        sock.connect(str(sock_path))
+        sock.sendall(payload)
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        chunks: list[bytes] = []
+        while True:
+            buf = sock.recv(8192)
+            if not buf:
+                break
+            chunks.append(buf)
+        decoded = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        return True, decoded or None
+    except OSError:
+        return True, None
+    finally:
+        sock.close()
+
+
+def probe_messages_ax_status(
+    fmu_socket: str | Path | None = None,
+) -> dict[str, Any]:
+    """Side-effect-free Messages AX readiness probe.
+
+    Inspects ``/tmp/fmu-ax.sock`` via ``{"statusBar": true}`` (strict unquoted
+    ``axTrusted`` parse) and checks ``Messages.app`` process presence ONLY.
+    Never sends ``snapshot``, never cold-starts ``fmu``, and never touches
+    ``~/Library/Messages/chat.db``.
+    """
+
+    sock_path = Path(fmu_socket or os.environ.get("FMU_AX_SOCK", _DEFAULT_FMU_SOCK))
+    if sys.platform != "darwin":
+        return {
+            "state": "unsupported",
+            "messages_status": "unsupported",
+            "backend": "ax",
+            "socket_path": str(sock_path),
+            "fmu_socket_present": False,
+            "ax_trusted": None,
+            "fmu_stopped": False,
+            "messages_app_running": False,
+            "fda_required": False,
+            "summary": "Mac Messages 2FA requires macOS",
+            "next_action": "",
+        }
+    socket_present, raw_status = _query_fmu_socket_readonly(
+        sock_path, b'{"statusBar":true}\n'
+    )
+    app_running = _is_messages_app_running()
+    if not socket_present or not raw_status:
+        return {
+            "state": "needs_action",
+            "messages_status": "unavailable",
+            "backend": "ax",
+            "socket_path": str(sock_path),
+            "fmu_socket_present": socket_present,
+            "ax_trusted": None,
+            "fmu_stopped": False,
+            "messages_app_running": app_running,
+            "fda_required": False,
+            "summary": "faster-mac-use AX helper is not running (zero Full Disk Access required)",
+            "next_action": _AX_FMU_NEXT_ACTION,
+        }
+    parsed = parse_menubar_status(raw_status)
+    ax_trusted = parsed["ax_trusted"]
+    stopped = bool(parsed["stopped"])
+    if not parsed["valid"] or ax_trusted is None:
+        return {
+            "state": "unknown",
+            "messages_status": "unavailable",
+            "backend": "ax",
+            "socket_path": str(sock_path),
+            "fmu_socket_present": True,
+            "ax_trusted": None,
+            "fmu_stopped": stopped,
+            "messages_app_running": app_running,
+            "fda_required": False,
+            "summary": "faster-mac-use AX helper did not report a valid axTrusted status",
+            "next_action": "Restart faster-mac-use (fmu-ax) and rerun 'agent-autofill doctor --task messages'",
+        }
+    if stopped:
+        return {
+            "state": "needs_action",
+            "messages_status": "paused",
+            "backend": "ax",
+            "socket_path": str(sock_path),
+            "fmu_socket_present": True,
+            "ax_trusted": ax_trusted,
+            "fmu_stopped": True,
+            "messages_app_running": app_running,
+            "fda_required": False,
+            "summary": "faster-mac-use is currently paused by the user",
+            "next_action": "Click Resume in the faster-mac-use menu bar item, then recheck",
+        }
+    if not ax_trusted:
+        return {
+            "state": "denied",
+            "messages_status": "accessibility-denied",
+            "backend": "ax",
+            "socket_path": str(sock_path),
+            "fmu_socket_present": True,
+            "ax_trusted": False,
+            "fmu_stopped": False,
+            "messages_app_running": app_running,
+            "fda_required": False,
+            "summary": "macOS Accessibility permission is not yet granted for faster-mac-use",
+            "next_action": _AX_PERMISSION_NEXT_ACTION,
+        }
+    if not app_running:
+        return {
+            "state": "needs_action",
+            "messages_status": "app-not-running",
+            "backend": "ax",
+            "socket_path": str(sock_path),
+            "fmu_socket_present": True,
+            "ax_trusted": True,
+            "fmu_stopped": False,
+            "messages_app_running": False,
+            "fda_required": False,
+            "summary": "Accessibility is ready, but Messages.app is not running",
+            "next_action": _AX_APP_NEXT_ACTION,
+        }
+    return {
+        "state": "ready",
+        "messages_status": "available",
+        "backend": "ax",
+        "socket_path": str(sock_path),
+        "fmu_socket_present": True,
+        "ax_trusted": True,
+        "fmu_stopped": False,
+        "messages_app_running": True,
+        "fda_required": False,
+        "summary": "Messages.app and zero-FDA faster-mac-use Accessibility are ready",
+        "next_action": "",
+    }
 
 _AX_STATICTEXT_RE = re.compile(r'^@\S+\s+statictext\s+"(.*)"\s*$')
 _AX_TIME_12H_RE = re.compile(r"^(\d{1,2}):(\d{2})[\s\u202f\u00a0]*(AM|PM)$", re.IGNORECASE)

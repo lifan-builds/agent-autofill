@@ -35,7 +35,9 @@ from .service import Broker, BrokerError, _normalize_origin
 
 
 class ChromeImportError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason: str = "chrome_import_error"):
+        self.reason = reason
+        super().__init__(message)
 
 
 _CHROME_SAFE_STORAGE_SERVICE = "Chrome Safe Storage"
@@ -210,9 +212,15 @@ def read_login_metadata(profile_dir: str | Path) -> list[dict]:
             snapshot.unlink(missing_ok=True)
 
 
-def _macos_safe_storage_password() -> str:
+_CHROME_SAFE_STORAGE_TIMEOUT_SECONDS = 60.0
+
+
+def _macos_safe_storage_password(timeout: float | None = None) -> str:
     """Read Chrome's encryption secret from the macOS credential store."""
 
+    effective_timeout = (
+        _CHROME_SAFE_STORAGE_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    )
     if platform.system() == "Darwin":
         try:
             result = subprocess.run(
@@ -228,17 +236,44 @@ def _macos_safe_storage_password() -> str:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=effective_timeout,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
             raise ChromeImportError(
-                "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry"
+                f"Timed out after {int(effective_timeout)}s waiting for macOS Keychain "
+                "approval for Chrome Safe Storage; no passwords were imported. "
+                "Retry when ready to respond to the prompt.",
+                reason="keychain_timeout",
+            ) from exc
+        except OSError as exc:
+            raise ChromeImportError(
+                "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry",
+                reason="keychain_unavailable",
             ) from exc
         value = result.stdout.rstrip("\r\n") if result.returncode == 0 else ""
         if value:
             return value
+        stderr_lower = (result.stderr or "").lower()
+        if (
+            result.returncode == 128
+            or "user canceled" in stderr_lower
+            or "user cancelled" in stderr_lower
+            or "-128" in stderr_lower
+        ):
+            raise ChromeImportError(
+                "Chrome Safe Storage Keychain request was cancelled (OSStatus -128); "
+                "no passwords were imported. Retry when ready.",
+                reason="keychain_cancelled",
+            )
+        if result.returncode == 44 or "could not be found" in stderr_lower:
+            raise ChromeImportError(
+                "Chrome Safe Storage Keychain item was not found; open Chrome once "
+                "or verify your login Keychain and retry.",
+                reason="keychain_item_not_found",
+            )
         raise ChromeImportError(
-            "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry"
+            "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry",
+            reason="keychain_unavailable",
         )
 
     try:
@@ -249,11 +284,13 @@ def _macos_safe_storage_password() -> str:
         )
     except Exception as exc:
         raise ChromeImportError(
-            "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry"
+            "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry",
+            reason="keychain_unavailable",
         ) from exc
     if not isinstance(keychain_value, str) or not keychain_value:
         raise ChromeImportError(
-            "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry"
+            "Chrome Safe Storage is unavailable; unlock macOS Keychain and retry",
+            reason="keychain_unavailable",
         )
     return keychain_value
 
@@ -277,9 +314,17 @@ def _decrypt_macos_password(value: object, key: bytes) -> str:
 
     if isinstance(value, memoryview):
         value = value.tobytes()
+    if isinstance(value, bytes) and value.startswith(b"v20"):
+        raise ChromeImportError(
+            "Chrome v20 / Passkey password encryption is unsupported (fail-closed); "
+            "no plaintext was written",
+            reason="unsupported_encryption",
+        )
     if not isinstance(value, bytes) or not value.startswith(_CHROME_PASSWORD_PREFIXES):
         raise ChromeImportError(
-            "Chrome password encryption is unsupported; export passwords from Chrome and retry"
+            "Chrome password encryption is unsupported (fail-closed); "
+            "export passwords from Chrome and retry",
+            reason="unsupported_encryption",
         )
     ciphertext = value[3:]
     if not ciphertext or len(ciphertext) % 16:

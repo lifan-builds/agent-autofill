@@ -16,9 +16,23 @@ from typing import Any, cast
 
 from .chrome import ChromeImportError, default_profile
 from .form_policy import get_form_submission_policy
-from .messages_adapter import MacMessagesAdapter, MessagesUnavailable
+from .messages_adapter import (
+    MacMessagesAdapter,
+    MessagesUnavailable,
+    probe_messages_ax_status,
+)
+from .permissions import (
+    DIAGNOSTIC_KEYCHAIN_COMMAND,
+    EXPLICITLY_EXCLUDED_PERMISSIONS,
+    PERMISSION_STATES,
+    TOUCH_ID_NOTE,
+    classify_keychain_error,
+    inspect_mcp_clients,
+    probe_browser_import,
+    probe_vault_file,
+)
 from .service import Broker
-from .storage import CredentialStoreError
+from .storage import CredentialStoreError, macos_keychain_non_interactive
 from .update import get_update_status, parse_version_tuple
 
 
@@ -41,13 +55,22 @@ def _installation_status() -> dict[str, str]:
     }
 
 
-def _keychain_status(broker: Broker) -> dict[str, str]:
-    """Return a value-free check of the OS credential-store boundary."""
+def _keychain_status(broker: Broker) -> dict[str, Any]:
+    """Return a value-free, non-interactive check of the OS credential-store boundary."""
 
     provider = getattr(broker, "_keyring_provider", None)
+    executable = sys.executable
+    resolved_executable = str(Path(sys.executable).resolve())
     if provider is None:
         return {
             "status": "not-configured",
+            "permission_state": "not_needed",
+            "allow_retry": False,
+            "executable": executable,
+            "resolved_executable": resolved_executable,
+            "runtime": "python",
+            "touch_id_supported": False,
+            "touch_id_note": TOUCH_ID_NOTE,
             "summary": "This broker was opened with an explicit test key",
             "next_action": "Use the normal encrypted database path for Keychain-backed operation",
         }
@@ -55,21 +78,59 @@ def _keychain_status(broker: Broker) -> dict[str, str]:
     if not callable(loader):
         return {
             "status": "unknown",
+            "permission_state": "unknown",
+            "allow_retry": False,
+            "executable": executable,
+            "resolved_executable": resolved_executable,
+            "runtime": "python",
+            "touch_id_supported": False,
+            "touch_id_note": TOUCH_ID_NOTE,
             "summary": "The configured credential-store provider cannot be checked",
             "next_action": "Check the operating-system credential store before saving connector data",
         }
     try:
-        loader()
+        if getattr(provider, "_backend", None) is None:
+            with macos_keychain_non_interactive():
+                loader()
+        else:
+            loader()
     except CredentialStoreError as error:
+        classified = classify_keychain_error(
+            error,
+            executable=executable,
+            resolved_executable=resolved_executable,
+            runtime="python",
+        )
         return {
             "status": "needs-attention",
+            "permission_state": classified["state"],
+            "allow_retry": classified["allow_retry"],
+            "executable": executable,
+            "resolved_executable": resolved_executable,
+            "runtime": "python",
+            "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+            "touch_id_supported": False,
+            "touch_id_note": TOUCH_ID_NOTE,
             "summary": str(error),
             "code": error.code,
-            "next_action": error.next_action,
+            "os_status": error.os_status,
+            "next_action": (
+                classified["next_action"]
+                if classified["state"] == "blocked_os_auth"
+                else error.next_action
+            ),
         }
     except Exception:  # noqa: BLE001 - provider errors must remain value-free
         return {
             "status": "needs-attention",
+            "permission_state": "unknown",
+            "allow_retry": False,
+            "executable": executable,
+            "resolved_executable": resolved_executable,
+            "runtime": "python",
+            "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+            "touch_id_supported": False,
+            "touch_id_note": TOUCH_ID_NOTE,
             "summary": (
                 "The operating-system credential store is unavailable or "
                 "blocked for this process"
@@ -81,21 +142,83 @@ def _keychain_status(broker: Broker) -> dict[str, str]:
         }
     return {
         "status": "ready",
+        "permission_state": "ready",
+        "allow_retry": False,
+        "executable": executable,
+        "resolved_executable": resolved_executable,
+        "runtime": "python",
+        "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+        "touch_id_supported": False,
+        "touch_id_note": TOUCH_ID_NOTE,
         "summary": "The operating-system credential store is available",
         "next_action": "",
     }
 
 
-def _startup_failure_snapshot(error: RuntimeError) -> dict[str, object]:
+def _startup_failure_snapshot(
+    error: RuntimeError,
+    *,
+    home: Path | None = None,
+    db_path: str | Path | None = None,
+    always_allow_already_selected: bool = False,
+) -> dict[str, object]:
     """Render a safe status response when the encrypted broker cannot open."""
 
     message = str(error).strip() or "The encrypted broker could not be opened"
+    executable = sys.executable
+    resolved_executable = str(Path(sys.executable).resolve())
     next_action = (
         "Unlock the login Keychain and rerun this command in a host process "
         "with Keychain access"
     )
     if isinstance(error, CredentialStoreError):
+        classified = classify_keychain_error(
+            error,
+            always_allow_already_selected=always_allow_already_selected,
+            executable=executable,
+            resolved_executable=resolved_executable,
+            runtime="python",
+        )
         next_action = error.next_action
+        if always_allow_already_selected:
+            next_action = classified["next_action"]
+    else:
+        classified = {
+            "state": "blocked_os_auth" if always_allow_already_selected else "unknown",
+            "allow_retry": False,
+            "executable": executable,
+            "resolved_executable": resolved_executable,
+            "runtime": "python",
+            "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+            "touch_id_supported": False,
+            "touch_id_note": TOUCH_ID_NOTE,
+            "summary": message,
+            "next_action": next_action,
+        }
+    mcp_clients = inspect_mcp_clients(
+        home=home,
+        active_runtime="python",
+        active_executable=executable,
+        active_resolved_executable=resolved_executable,
+    )
+    keychain_payload: dict[str, Any] = {
+        "status": "needs-attention",
+        "permission_state": classified["state"],
+        "allow_retry": classified["allow_retry"],
+        "executable": executable,
+        "resolved_executable": resolved_executable,
+        "runtime": "python",
+        "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+        "touch_id_supported": False,
+        "touch_id_note": TOUCH_ID_NOTE,
+        "summary": message,
+        "next_action": next_action,
+        **(
+            {"code": error.code, "os_status": error.os_status}
+            if isinstance(error, CredentialStoreError)
+            else {}
+        ),
+    }
     return {
         "status": "needs-attention",
         "installation": _installation_status(),
@@ -105,13 +228,7 @@ def _startup_failure_snapshot(error: RuntimeError) -> dict[str, object]:
             "summary": "The encrypted local broker could not be opened",
         },
         "inventory_status": "unknown",
-        "keychain": {
-            "status": "needs-attention",
-            "summary": message,
-            "next_action": next_action,
-            **({"code": error.code, "os_status": error.os_status}
-               if isinstance(error, CredentialStoreError) else {}),
-        },
+        "keychain": keychain_payload,
         "next_action": next_action,
         "stored": {
             "sources": None,
@@ -146,6 +263,18 @@ def _startup_failure_snapshot(error: RuntimeError) -> dict[str, object]:
             "chrome_profiles": None,
             "chrome_status": "unknown",
             "messages_status": "unknown",
+        },
+        "permissions": {
+            "protocol_version": 1,
+            "states": list(PERMISSION_STATES),
+            "vault": probe_vault_file(db_path),
+            "keychain": {
+                **classified,
+                "summary": message,
+                "next_action": next_action,
+            },
+            "mcp_clients": mcp_clients,
+            "explicitly_excluded": EXPLICITLY_EXCLUDED_PERMISSIONS,
         },
     }
 
@@ -202,22 +331,35 @@ def _source_statuses(broker: Broker) -> list[dict[str, str]]:
             else:
                 conn = broker.store.get("connection", source_key)
                 if isinstance(conn, dict) and conn.get("kind") == "messages":
-                    try:
-                        check = MacMessagesAdapter(
-                            conn.get("database"),
-                            backend=conn.get("backend", "auto"),
-                        ).check_connection()
-                        status = "ready"
-                        backend = check.get("backend") if isinstance(check, dict) else None
-                        summary = (
-                            "Read-only Mac Messages access is ready (via faster-mac-use AX)"
-                            if backend == "ax"
-                            else "Read-only Mac Messages database is accessible"
-                        )
-                    except MessagesUnavailable as exc:
-                        status = "needs-attention"
-                        summary = str(exc)
-                        next_action = exc.next_action
+                    explicit_db = conn.get("database")
+                    configured_backend = str(conn.get("backend", "auto") or "auto").strip().lower()
+                    if explicit_db or configured_backend == "db":
+                        try:
+                            check = MacMessagesAdapter(
+                                explicit_db,
+                                backend=configured_backend,
+                            ).check_connection()
+                            status = "ready"
+                            backend = check.get("backend") if isinstance(check, dict) else None
+                            summary = (
+                                "Read-only Mac Messages access is ready (via faster-mac-use AX)"
+                                if backend == "ax"
+                                else "Read-only Mac Messages database is accessible"
+                            )
+                        except MessagesUnavailable as exc:
+                            status = "needs-attention"
+                            summary = str(exc)
+                            next_action = exc.next_action
+                    else:
+                        probe = probe_messages_ax_status()
+                        if probe["state"] == "ready":
+                            status = "ready"
+                            summary = "Read-only Mac Messages access is ready (via faster-mac-use AX)"
+                            next_action = ""
+                        else:
+                            status = "needs-attention"
+                            summary = str(probe["summary"])
+                            next_action = str(probe["next_action"])
                 else:
                     next_action = "Run messages-test to check local Messages access"
         statuses.append(
@@ -278,7 +420,12 @@ def _grant_attention(grants: list[dict]) -> dict[str, int]:
 
 
 def _local_source_snapshot() -> dict[str, object]:
-    """Probe optional local source presence without opening provider data."""
+    """Probe optional local source presence without opening provider data.
+
+    Messages readiness uses the side-effect-free AX statusBar + process probe
+    ONLY — never sending ``snapshot``, never cold-starting ``fmu``, and never
+    touching ``~/Library/Messages/chat.db``.
+    """
 
     try:
         default_profile()
@@ -290,28 +437,22 @@ def _local_source_snapshot() -> dict[str, object]:
     except OSError:
         chrome_count = 0
         chrome_status = "unavailable"
-    try:
-        MacMessagesAdapter().check_connection()
-        messages_status = "available"
-    except MessagesUnavailable as exc:
-        if exc.reason == "messages_not_found":
-            messages_status = "not-found"
-        elif exc.reason == "messages_app_not_running":
-            messages_status = "app-not-running"
-        elif exc.reason == "messages_accessibility_denied":
-            messages_status = "accessibility-denied"
-        elif exc.reason == "messages_permission_denied":
-            messages_status = "permission-denied"
-        else:
-            messages_status = "unavailable"
+    messages_probe = probe_messages_ax_status()
     return {
         "chrome_profiles": chrome_count,
         "chrome_status": chrome_status,
-        "messages_status": messages_status,
+        "messages_status": messages_probe["messages_status"],
+        "messages_permission_state": messages_probe["state"],
+        "messages_probe": messages_probe,
     }
 
 
-def _status_snapshot(broker: Broker, task: str = "profile") -> dict[str, object]:
+def _status_snapshot(
+    broker: Broker,
+    task: str = "profile",
+    *,
+    home: Path | None = None,
+) -> dict[str, object]:
     """Build the shared value-free status projection for CLI commands."""
 
     if task not in {"profile", "login", "email", "messages"}:
@@ -333,8 +474,24 @@ def _status_snapshot(broker: Broker, task: str = "profile") -> dict[str, object]
     submission_policy = get_form_submission_policy(broker)
     attention: list[str] = []
     keychain = _keychain_status(broker)
+    local_sources = _local_source_snapshot()
+    messages_probe = cast(dict[str, Any], local_sources["messages_probe"])
+    browser_probe = probe_browser_import()
+    mcp_clients = inspect_mcp_clients(
+        home=home,
+        active_runtime="python",
+        active_executable=str(keychain.get("executable", sys.executable)),
+        active_resolved_executable=str(
+            keychain.get("resolved_executable", Path(sys.executable).resolve())
+        ),
+    )
     if keychain["status"] in {"needs-attention", "unknown"}:
-        attention.append(keychain["next_action"])
+        attention.append(str(keychain["next_action"]))
+    if (
+        mcp_clients["state"] == "host_mismatch"
+        and (getattr(broker, "_keyring_provider", None) is not None or home is not None)
+    ):
+        attention.append(str(mcp_clients["next_action"]))
     attention.extend(
         item["next_action"]
         for item in source_statuses
@@ -356,6 +513,58 @@ def _status_snapshot(broker: Broker, task: str = "profile") -> dict[str, object]
     if task == "login" and not stored["credentials"]:
         attention.append("Add one website credential through the approved local import flow")
     status = "needs-attention" if attention else "ready"
+    email_items = [item for item in source_statuses if item["kind"] == "email"]
+    mail_ready_count = sum(item["status"] == "ready" for item in email_items)
+    keychain_perm_state = str(keychain.get("permission_state", "unknown"))
+    if keychain_perm_state == "ready" and mcp_clients["state"] == "host_mismatch":
+        keychain_perm_state = "host_mismatch"
+    permissions_block: dict[str, Any] = {
+        "protocol_version": 1,
+        "states": list(PERMISSION_STATES),
+        "vault": {
+            "state": "ready",
+            "summary": "Encrypted local broker opened successfully",
+            "next_action": "",
+        },
+        "keychain": {
+            "state": keychain_perm_state,
+            "code": keychain.get("code", "ok" if keychain["status"] == "ready" else "unknown"),
+            "os_status": keychain.get("os_status"),
+            "allow_retry": bool(keychain.get("allow_retry", False)),
+            "executable": keychain.get("executable"),
+            "resolved_executable": keychain.get("resolved_executable"),
+            "runtime": "python",
+            "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+            "touch_id_supported": False,
+            "touch_id_note": TOUCH_ID_NOTE,
+            "summary": keychain["summary"],
+            "next_action": (
+                mcp_clients["next_action"]
+                if keychain_perm_state == "host_mismatch"
+                else keychain["next_action"]
+            ),
+        },
+        "browser_import": browser_probe,
+        "messages": messages_probe,
+        "mail": {
+            "state": "ready" if mail_ready_count > 0 else "needs_action",
+            "configured_count": len(email_items),
+            "ready_count": mail_ready_count,
+            "apple_mail_supported": False,
+            "summary": (
+                f"{mail_ready_count} of {len(email_items)} email source(s) ready"
+                if email_items
+                else "No email source configured (Gmail / IMAP / Thunderbird supported; no Apple Mail)"
+            ),
+            "next_action": (
+                ""
+                if mail_ready_count > 0
+                else "Connect Gmail, IMAP, or Thunderbird when email 2FA is needed"
+            ),
+        },
+        "mcp_clients": mcp_clients,
+        "explicitly_excluded": EXPLICITLY_EXCLUDED_PERMISSIONS,
+    }
     return {
         "task": task,
         "installation": _installation_status(),
@@ -389,7 +598,8 @@ def _status_snapshot(broker: Broker, task: str = "profile") -> dict[str, object]
         },
         "form_submission": submission_policy.to_dict(),
         "attention": attention,
-        "local_sources": _local_source_snapshot(),
+        "local_sources": local_sources,
+        "permissions": permissions_block,
     }
 
 
@@ -462,8 +672,13 @@ def _print_status(
     print(
         "Local sources: "
         f"{local_sources['chrome_profiles']} Chrome profile(s) ({local_sources['chrome_status']}), "
-        f"Messages database ({local_sources['messages_status']})"
+        f"Messages AX ({local_sources['messages_status']})"
     )
+    permissions = snapshot.get("permissions")
+    if isinstance(permissions, dict):
+        mcp_clients = permissions.get("mcp_clients")
+        if isinstance(mcp_clients, dict) and mcp_clients.get("state") == "host_mismatch":
+            print(f"Host mismatch: {mcp_clients.get('summary', '')}")
     grants = cast(dict[str, Any], snapshot["grants"])
     print(
         "Grants: "

@@ -207,13 +207,14 @@ def _print_fix(message: str) -> None:
 
 def _print_onboarding_banner() -> None:
     _print_box(
-        "✦ Agent Autofill · first run",
-        "Private memory for capable agents.",
-        "1. Check the encrypted local vault",
-        "2. Choose what to remember",
-        "3. Review Chrome rows and choose which to import",
-        "4. Review every access grant",
-        "Use the agent-led Chrome seed guide for ambiguous fields.",
+        "Agent Autofill · first run",
+        "Task-first local setup — no permissions requested upfront.",
+        "0. Safe sandbox demo (0 permissions, memory-only)",
+        "1. Local encrypted vault & macOS Login Keychain (vault:v1)",
+        "2. Optional Chrome address import (0 TCC; password sync opt-in)",
+        "3. Optional Messages 2FA (zero-FDA Messages.app + FMU Accessibility)",
+        "4. Optional Mail (Gmail / IMAP / Thunderbird — no Apple Mail or Contacts)",
+        "5. Optional AI Agent MCP & loopback fill bridge",
         "Press Ctrl-C at any prompt to cancel safely.",
     )
 
@@ -1241,7 +1242,10 @@ def _cmd_quickstart(broker: Broker, args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(broker: Broker, args: argparse.Namespace) -> int:
-    _print_status(_status_snapshot(broker, args.task), "Agent Autofill doctor", as_json=args.json)
+    snapshot = _status_snapshot(broker, args.task)
+    _print_status(snapshot, "Agent Autofill doctor", as_json=args.json)
+    if getattr(args, "strict", False) and snapshot.get("status") != "ready":
+        return 1
     return 0
 
 
@@ -1496,10 +1500,36 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
             password,
             keyring=_keyring_for(broker),
         )
-    if input("Configure local Mac Messages access? [y/N] ").strip().lower() == "y":
-        database = (
-            input("Messages chat.db path (blank for default): ").strip() or None
+    if input("Configure local Mac Messages 2FA access? [y/N] ").strip().lower() == "y":
+        print(
+            "Recommended: zero-FDA Messages.app + faster-mac-use Accessibility "
+            "(keep Messages.app open in the background and enable iPhone Text Message Forwarding)."
         )
+        print(
+            "If macOS requests Accessibility, check System Settings > Privacy & Security > "
+            "Accessibility (or System & App Protection Overrides if macOS routes there), "
+            "verify the app macOS identifies, and allow it only if trusted."
+        )
+        use_zero_fda = (
+            input(
+                "Use default zero-FDA Messages.app + faster-mac-use Accessibility mode? [Y/n] "
+            )
+            .strip()
+            .lower()
+        )
+        database: str | None = None
+        backend = "auto"
+        if use_zero_fda == "n":
+            print(
+                "Advanced: direct chat.db mode requires broad Full Disk Access on your host app. "
+                "Zero-FDA Messages.app + faster-mac-use Accessibility is recommended instead."
+            )
+            database = (
+                input("Advanced chat.db path (blank to keep default zero-FDA AX): ").strip()
+                or None
+            )
+            if database:
+                backend = "db"
         broker.store.put(
             "connection",
             "messages",
@@ -1508,6 +1538,7 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
                 "kind": "messages",
                 "label": "Mac Messages",
                 "database": database,
+                "backend": backend,
             },
         )
         broker.add_source("messages", "messages", "Mac Messages")
@@ -1522,6 +1553,68 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_start_or_onboard(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> int:
+    """Task-first start/onboard entry that delays Keychain/SQLite open until chosen."""
+
+    if getattr(args, "web", False):
+        from .inbox import serve_setup
+
+        host = getattr(args, "host", "127.0.0.1")
+        port = getattr(args, "port", 8765)
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            raise SystemExit("setup web guide only permits loopback hosts")
+        serve_setup(db_path=args.db, host=host, port=port)
+        return 0
+
+    mode = getattr(args, "mode", None)
+    if mode == "demo":
+        return _cmd_demo(parser, argparse.Namespace(json=False))
+
+    scripted_vault = bool(args.profile_dir or args.password_csv or mode == "vault")
+    if not scripted_vault:
+        _print_onboarding_banner()
+        print("Choose how to begin (Keychain and SQLite are not opened yet):")
+        print("  1. Safe sandbox demo (recommended first — 0 permissions, memory-only)")
+        print("  2. Configure local encrypted vault (macOS Login Keychain vault:v1)")
+        print("  3. Launch local loopback /setup web guide (http://127.0.0.1:8765/setup)")
+        print("  q. Exit without opening Keychain")
+        try:
+            choice = input("Mode [1/2/3/q] (default: 1): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return 0
+        if choice in {"", "1", "demo"}:
+            return _cmd_demo(parser, argparse.Namespace(json=False))
+        if choice in {"3", "web"}:
+            from .inbox import serve_setup
+
+            host = getattr(args, "host", "127.0.0.1")
+            port = getattr(args, "port", 8765)
+            if host not in {"127.0.0.1", "localhost", "::1"}:
+                raise SystemExit("setup web guide only permits loopback hosts")
+            serve_setup(db_path=args.db, host=host, port=port)
+            return 0
+        if choice in {"q", "quit", "exit"}:
+            return 0
+        if choice not in {"2", "vault"}:
+            raise SystemExit("Choose 1 (demo), 2 (vault), 3 (web), or q (exit)")
+
+    try:
+        broker = _broker(args.db)
+    except RuntimeError as exc:
+        snapshot = _startup_failure_snapshot(exc, db_path=args.db)
+        _print_status(
+            snapshot,
+            "Agent Autofill start",
+            as_json=getattr(args, "json", False),
+        )
+        if not getattr(args, "json", False):
+            _print_fix(str(snapshot["next_action"]))
+        return 0
+    return _cmd_setup(broker, args)
+
+
 _NO_BROKER_HANDLERS: dict[str, Callable[[argparse.ArgumentParser, argparse.Namespace], int]] = {
     "update": _cmd_update,
     "plugin-setup": _cmd_plugin_setup,
@@ -1534,6 +1627,8 @@ _NO_BROKER_HANDLERS: dict[str, Callable[[argparse.ArgumentParser, argparse.Names
     "fill-server": _cmd_fill_server,
     "demo": _cmd_demo,
     "email-test-thunderbird": _cmd_email_test_thunderbird,
+    "start": _cmd_start_or_onboard,
+    "onboard": _cmd_start_or_onboard,
 }
 
 _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
@@ -1578,8 +1673,6 @@ _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
     "inbox-web": _cmd_inbox_web,
     "chrome": _cmd_chrome,
     "setup": _cmd_setup,
-    "start": _cmd_setup,
-    "onboard": _cmd_setup,
 }
 
 
@@ -1608,6 +1701,21 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     no_broker_handler = _NO_BROKER_HANDLERS.get(args.command)
     if no_broker_handler is not None:
         return no_broker_handler(parser, args)
+    if args.command == "keychain" and args.action == "check":
+        from .permissions import probe_keychain_non_interactive
+
+        probe = probe_keychain_non_interactive()
+        if getattr(args, "json", False):
+            print(json.dumps(probe, indent=2, sort_keys=True))
+        else:
+            print(f"Keychain state: {probe['state']}")
+            print(f"Executable: {probe['resolved_executable']} ({probe['runtime']})")
+            print(f"Summary: {probe['summary']}")
+            if probe.get("next_action"):
+                print(f"Next action: {probe['next_action']}")
+        return 0 if probe.get("state") == "ready" else 1
+    if args.command == "setup" and getattr(args, "web", False):
+        return _cmd_start_or_onboard(parser, args)
     if args.command == "chrome" and args.chrome_command == "profiles":
         try:
             print(default_profile(args.root))
@@ -1618,7 +1726,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         broker = _broker(args.db)
     except RuntimeError as exc:
         if args.command in {"quickstart", "status", "doctor", "start", "onboard"}:
-            snapshot = _startup_failure_snapshot(exc)
+            snapshot = _startup_failure_snapshot(exc, db_path=args.db)
             _print_status(
                 snapshot,
                 "Agent Autofill doctor"
@@ -1635,6 +1743,8 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 )
             elif args.command in {"start", "onboard"} and not getattr(args, "json", False):
                 _print_fix(str(snapshot["next_action"]))
+            if args.command == "doctor" and getattr(args, "strict", False):
+                return 1
             return 0
         raise SystemExit(str(exc)) from exc
     handler = _BROKER_HANDLERS.get(args.command)

@@ -12,14 +12,22 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Callable
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from socket import AF_INET, AF_INET6
+from typing import Any
 from urllib.parse import parse_qs
 
 from .form_policy import get_form_submission_policy
+from .permissions import build_setup_tasks_snapshot
 from .service import Broker
+from .setup_ui import build_setup_html
 from .status import _grant_attention, _source_statuses
+
+_VALID_SETUP_TASKS = frozenset({"demo", "vault", "browser", "messages", "mail", "mcp"})
+_MAX_ACTION_BODY_BYTES = 16_384
 
 
 def _grant_counts(grants: list[dict]) -> dict[str, int]:
@@ -326,35 +334,305 @@ def build_html(broker: Broker) -> str:
 
 
 def make_server(
-    broker: Broker, host: str = "127.0.0.1", port: int = 8765,
+    broker: Broker | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    db_path: str | Path | None = None,
+    home: Path | None = None,
+    setup_provider: Callable[
+        [set[str], set[str], dict[str, Any] | None], dict[str, Any]
+    ]
+    | None = None,
+    action_handler: Callable[
+        [str, str | None, dict[str, Any]], tuple[int, dict[str, Any]]
+    ]
+    | None = None,
 ) -> tuple[HTTPServer, str]:
     if host not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("inbox-web only permits loopback hosts")
     capability = secrets.token_urlsafe(32)
+    skipped_tasks: set[str] = set()
+    pending_tasks: set[str] = set()
+    demo_state: dict[str, Any] = {"result": None}
+
+    def _current_setup_snapshot() -> dict[str, Any]:
+        if setup_provider is not None:
+            snapshot = setup_provider(set(skipped_tasks), set(pending_tasks), demo_state["result"])
+        else:
+            snapshot = build_setup_tasks_snapshot(
+                db_path=db_path,
+                broker=broker,
+                home=home,
+                skipped_tasks=skipped_tasks,
+                pending_tasks=pending_tasks,
+                demo_result=demo_state["result"],
+            )
+        # Clear pending tasks that have already converged to terminal states.
+        for task in snapshot.get("tasks", []):
+            tid = task.get("id")
+            if tid in pending_tasks and task.get("state") in {
+                "ready",
+                "blocked_os_auth",
+                "unsupported",
+                "not_needed",
+            }:
+                pending_tasks.discard(str(tid))
+        return snapshot
 
     class Server(HTTPServer):
         address_family = AF_INET6 if host == "::1" else AF_INET
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
+        _csp_override: str | None = None
+
+        def _valid_host(self) -> bool:
             hosts = self.headers.get_all("Host", [])
-            if len(hosts) != 1 or hosts[0] not in allowed_hosts:
-                self.send_error(403)
-                return
-            path, _, query = self.path.partition("?")
-            token = self.headers.get("X-Inbox-Token") or parse_qs(query).get("token", [""])[0]
-            if not secrets.compare_digest(token.encode(), capability.encode()):
-                self.send_error(403)
-                return
-            if path != "/":
-                self.send_error(404)
-                return
-            payload = build_html(broker).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            return len(hosts) == 1 and hosts[0] in allowed_hosts
+
+        def _valid_token(self, query: str = "", *, header_only: bool = False) -> bool:
+            header_tok = self.headers.get("X-Inbox-Token") or ""
+            token = header_tok if header_only else (header_tok or parse_qs(query).get("token", [""])[0])
+            return bool(token) and secrets.compare_digest(token.encode(), capability.encode())
+
+        def _valid_csrf(self) -> bool:
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                expected_origins = {f"http://{h}" for h in allowed_hosts}
+                if origin not in expected_origins:
+                    return False
+            sec_fetch_site = self.headers.get("Sec-Fetch-Site")
+            if sec_fetch_site is not None and sec_fetch_site not in {"same-origin", "none"}:
+                return False
+            return True
+
+        def _send_json(self, status_code: int, payload_obj: dict[str, Any]) -> None:
+            self._csp_override = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+            payload = json.dumps(payload_obj, sort_keys=True, default=str).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+
+        def do_GET(self):
+            self._csp_override = None
+            if not self._valid_host():
+                self.send_error(403)
+                return
+            path, _, query = self.path.partition("?")
+            if not self._valid_token(query):
+                self.send_error(403)
+                return
+            if path == "/":
+                if broker is None:
+                    params = parse_qs(query)
+                    theme = params.get("theme", ["system"])[0]
+                    nonce = secrets.token_urlsafe(18)
+                    self._csp_override = (
+                        f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+                        "connect-src 'self'; img-src 'none'; frame-ancestors 'none'; "
+                        "base-uri 'none'; form-action 'none'"
+                    )
+                    payload = build_setup_html(
+                        _current_setup_snapshot(),
+                        capability=capability,
+                        nonce=nonce,
+                        initial_theme=theme if theme in {"light", "dark"} else "system",
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                payload = build_html(broker).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if path == "/setup":
+                params = parse_qs(query)
+                theme = params.get("theme", ["system"])[0]
+                nonce = secrets.token_urlsafe(18)
+                self._csp_override = (
+                    f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+                    "connect-src 'self'; img-src 'none'; frame-ancestors 'none'; "
+                    "base-uri 'none'; form-action 'none'"
+                )
+                payload = build_setup_html(
+                    _current_setup_snapshot(),
+                    capability=capability,
+                    nonce=nonce,
+                    initial_theme=theme if theme in {"light", "dark"} else "system",
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if path == "/setup/status":
+                self._send_json(200, _current_setup_snapshot())
+                return
+            self.send_error(404)
+
+        def do_POST(self):
+            self._csp_override = None
+            if not self._valid_host():
+                self.send_error(403)
+                return
+            path, _, _query = self.path.partition("?")
+            if path != "/setup/action":
+                self.send_error(404)
+                return
+            if not self._valid_token(header_only=True) or not self._valid_csrf():
+                self.send_error(403)
+                return
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if content_type != "application/json":
+                self._send_json(415, {"error": "Content-Type must be application/json"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            if length < 0 or length > _MAX_ACTION_BODY_BYTES:
+                self._send_json(413, {"error": "Request body too large"})
+                return
+            raw_body = self.rfile.read(length) if length else b"{}"
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._send_json(400, {"error": "Invalid JSON body"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Request body must be a JSON object"})
+                return
+            action = body.get("action")
+            task_id = body.get("task")
+            if not isinstance(action, str) or not action:
+                self._send_json(400, {"error": "Missing action"})
+                return
+            if task_id is not None and not isinstance(task_id, str):
+                self._send_json(400, {"error": "Invalid task"})
+                return
+
+            if action == "skip_task":
+                if task_id not in _VALID_SETUP_TASKS:
+                    self._send_json(400, {"error": "Unknown setup task"})
+                    return
+                skipped_tasks.add(task_id)
+                pending_tasks.discard(task_id)
+                self._send_json(
+                    200,
+                    {"ok": True, "message": f"Skipped {task_id}.", "snapshot": _current_setup_snapshot()},
+                )
+                return
+            if action == "unskip_task":
+                if task_id not in _VALID_SETUP_TASKS:
+                    self._send_json(400, {"error": "Unknown setup task"})
+                    return
+                skipped_tasks.discard(task_id)
+                self._send_json(
+                    200,
+                    {"ok": True, "message": f"Restored {task_id}.", "snapshot": _current_setup_snapshot()},
+                )
+                return
+            if action == "run_demo":
+                from .cli import _demo_snapshot
+
+                demo_state["result"] = _demo_snapshot()
+                skipped_tasks.discard("demo")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "message": "Safe sandbox walkthrough passed in memory (0 permissions used).",
+                        "snapshot": _current_setup_snapshot(),
+                    },
+                )
+                return
+            if action == "mark_pending":
+                if task_id not in _VALID_SETUP_TASKS:
+                    self._send_json(400, {"error": "Unknown setup task"})
+                    return
+                current = _current_setup_snapshot()
+                task_obj = next((t for t in current.get("tasks", []) if t.get("id") == task_id), None)
+                if task_obj and task_obj.get("state") in {"blocked_os_auth", "ready", "unsupported"}:
+                    self._send_json(
+                        409,
+                        {
+                            "error": f"Cannot enter requested_pending while task is {task_obj.get('state')}.",
+                            "snapshot": current,
+                        },
+                    )
+                    return
+                pending_tasks.add(task_id)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "message": f"Marked {task_id} as pending; bounded 30s recheck started.",
+                        "snapshot": _current_setup_snapshot(),
+                    },
+                )
+                return
+            if action in {"recheck", "preview_chrome", "test_messages", "test_mail"}:
+                if action_handler is not None:
+                    code, resp = action_handler(action, task_id, _current_setup_snapshot())
+                    self._send_json(code, resp)
+                    return
+                snap = _current_setup_snapshot()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "message": "Completed non-interactive check (0 prompts triggered).",
+                        "snapshot": snap,
+                    },
+                )
+                return
+            if action == "authorize_keychain":
+                current = _current_setup_snapshot()
+                vault_task = next((t for t in current.get("tasks", []) if t.get("id") == "vault"), None)
+                if vault_task and (
+                    vault_task.get("state") == "blocked_os_auth"
+                    or vault_task.get("primary_action", {}).get("disabled")
+                ):
+                    self._send_json(
+                        409,
+                        {
+                            "error": (
+                                "Refused: re-authorization is disabled on blocked_os_auth to "
+                                "prevent prompt loops. Run `security show-keychain-info` instead."
+                            ),
+                            "snapshot": current,
+                        },
+                    )
+                    return
+                if action_handler is not None:
+                    code, resp = action_handler(action, task_id, current)
+                    self._send_json(code, resp)
+                    return
+                pending_tasks.add("vault")
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "message": (
+                            "Ready for single interactive Keychain approval. Run "
+                            "`agent-autofill start --mode vault` (or `agent-autofill-rs authorize-keychain`) "
+                            "once in Terminal and return here for automatic recheck."
+                        ),
+                        "snapshot": _current_setup_snapshot(),
+                    },
+                )
+                return
+            self._send_json(400, {"error": f"Unknown action: {action}"})
 
         def end_headers(self):
             self.send_header("Cache-Control", "no-store")
@@ -362,7 +640,8 @@ def make_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; "
+                self._csp_override
+                or "default-src 'none'; style-src 'unsafe-inline'; "
                 "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             )
             super().end_headers()
@@ -381,4 +660,40 @@ def serve(broker: Broker, host: str = "127.0.0.1", port: int = 8765) -> None:
     url_host = "[::1]" if host == "::1" else host
     with server:
         print(f"Agent Inbox available at http://{url_host}:{server.server_port}/?token={capability}", flush=True)
+        print(f"Setup Guide available at http://{url_host}:{server.server_port}/setup?token={capability}", flush=True)
+        server.serve_forever()
+
+
+def serve_setup(
+    db_path: str | Path | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    home: Path | None = None,
+    setup_provider: Callable[
+        [set[str], set[str], dict[str, Any] | None], dict[str, Any]
+    ]
+    | None = None,
+    action_handler: Callable[
+        [str, str | None, dict[str, Any]], tuple[int, dict[str, Any]]
+    ]
+    | None = None,
+) -> None:
+    """Serve the loopback-only ``/setup`` task-first guide without opening Keychain."""
+
+    server, capability = make_server(
+        None,
+        host,
+        port,
+        db_path=db_path,
+        home=home,
+        setup_provider=setup_provider,
+        action_handler=action_handler,
+    )
+    url_host = "[::1]" if host == "::1" else host
+    with server:
+        print(
+            f"Agent Autofill Setup Guide available at http://{url_host}:{server.server_port}/setup?token={capability}",
+            flush=True,
+        )
         server.serve_forever()

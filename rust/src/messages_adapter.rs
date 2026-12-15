@@ -26,10 +26,60 @@ const APPLE_NANO_THRESHOLD_I64: i64 = 1_000_000_000_000;
 const APPLE_SECOND_MIN: f64 = 100_000_000.0;
 
 const AX_APP_NEXT_ACTION: &str = "Open the Messages app on this Mac (it can stay in the background) and enable iPhone Settings > Apps > Messages > Text Message Forwarding for SMS 2FA, then run 'agent-autofill messages-test'";
-const AX_PERMISSION_NEXT_ACTION: &str = "Grant Accessibility permission for faster-mac-use (fmu-ax) in System Settings > Privacy & Security > Accessibility, then run 'agent-autofill messages-test'";
-const AX_FMU_NEXT_ACTION: &str = "Ensure faster-mac-use (agy-cua / fmu-ax) is running with Messages.app open, or pass an explicit readable database to 'agent-autofill messages-add --database ...'";
+const AX_PERMISSION_NEXT_ACTION: &str = "Check System Settings > Privacy & Security > Accessibility (or System & App Protection Overrides if macOS routes there), verify the app macOS identifies (possibly your terminal, IDE, or fmu-ax) and allow it only if trusted, keep Messages.app open in the background, then run 'agent-autofill messages-test'";
+const AX_FMU_NEXT_ACTION: &str = "Start faster-mac-use (fmu-ax) with Messages.app open in the background (zero Full Disk Access required), then run 'agent-autofill messages-test'";
 const DB_NOT_FOUND_NEXT_ACTION: &str = "Open Messages on this Mac (and enable iPhone Settings > Apps > Messages > Text Message Forwarding for SMS 2FA), or pass --database to 'agent-autofill messages-add'";
 const DB_DENIED_NEXT_ACTION: &str = "Use the default faster-mac-use AX backend (no Full Disk Access required) with Messages.app open, or grant read access to the configured Messages database";
+
+static RE_MENUBAR_FIELD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?:^|\s)(\w+)=(?:"[^"]*"|(\S+))"#).unwrap());
+
+/// Strictly parse unquoted `axTrusted` and `stopped` fields from a `# fmu-menubar ` line.
+///
+/// Mirrors FMU `b4a4bc0` `parse_menubar_ax_trusted`: quoted values such as
+/// `title="axTrusted=true"` are ignored so window titles cannot spoof trust state.
+pub fn parse_menubar_status(status_line: &str) -> (bool, Option<bool>, Option<bool>) {
+    let first_line = status_line.lines().next().unwrap_or("").trim();
+    let Some(rest) = first_line.strip_prefix("# fmu-menubar ") else {
+        return (false, None, None);
+    };
+    let mut ax_trusted: Option<bool> = None;
+    let mut stopped: Option<bool> = None;
+    for cap in RE_MENUBAR_FIELD.captures_iter(rest) {
+        let key = &cap[1];
+        let unquoted = cap.get(2).map(|m| m.as_str());
+        match key {
+            "axTrusted" => {
+                ax_trusted = match unquoted {
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    _ => None,
+                };
+            }
+            "stopped" => {
+                stopped = match unquoted {
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    (true, ax_trusted, stopped)
+}
+
+pub fn ax_permission_next_action() -> &'static str {
+    AX_PERMISSION_NEXT_ACTION
+}
+
+pub fn ax_app_next_action() -> &'static str {
+    AX_APP_NEXT_ACTION
+}
+
+pub fn ax_fmu_next_action() -> &'static str {
+    AX_FMU_NEXT_ACTION
+}
 
 static RE_AX_STATICTEXT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^@\S+\s+statictext\s+"(.*)"\s*$"#).unwrap());

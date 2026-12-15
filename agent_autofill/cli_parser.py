@@ -366,9 +366,14 @@ def _parser() -> argparse.ArgumentParser:
     sources.add_argument("--query")
     sources.add_argument("--limit", type=int, default=100)
     keychain = sub.add_parser(
-        "keychain", help="migrate legacy per-secret Keychain entries"
+        "keychain", help="check macOS Keychain readiness or migrate legacy entries"
     )
-    keychain.add_argument("action", choices=["migrate"])
+    keychain.add_argument("action", choices=["migrate", "check"])
+    keychain.add_argument(
+        "--json",
+        action="store_true",
+        help="print Keychain readiness metadata as JSON (used with `keychain check`)",
+    )
     source_remove = sub.add_parser(
         "source-remove", help="disconnect a source and remove its local secret"
     )
@@ -504,19 +509,36 @@ def _parser() -> argparse.ArgumentParser:
         help="guided first-run wizard (aliases: start, onboard)",
         description=(
             "Set up a local vault in small, reviewable steps.\n"
-            "The wizard never prints stored values or connector secrets.\n"
-            "For ambiguity-aware Chrome seeding, use the agent-led intake guide."
+            "Start/onboard presents a task-first mode choice (safe sandbox demo vs local vault)\n"
+            "before touching Keychain or SQLite. Values and connector secrets are never printed.\n"
+            "Messages 2FA defaults to zero-FDA Messages.app + faster-mac-use Accessibility;\n"
+            "Apple Mail and macOS Contacts are not used."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  agent-autofill --db ~/.agent-autofill.sqlite3 start\n"
+            "  agent-autofill start\n"
+            "  agent-autofill start --web\n"
+            "  agent-autofill --db ~/.agent-autofill.sqlite3 start --mode vault\n"
             "  agent-autofill --db ~/.agent-autofill.sqlite3 onboard --profile-dir "
             "~/Library/Application\\ Support/Google/Chrome/Default"
         ),
     )
     setup.add_argument("--profile-dir")
     setup.add_argument("--password-csv")
+    setup.add_argument(
+        "--mode",
+        choices=("demo", "vault"),
+        default=None,
+        help="choose safe memory-only demo or local encrypted vault setup without interactive mode selection",
+    )
+    setup.add_argument(
+        "--web",
+        action="store_true",
+        help="launch the local loopback /setup task-first onboarding web guide",
+    )
+    setup.add_argument("--host", default="127.0.0.1", help="loopback host for --web (default: 127.0.0.1)")
+    setup.add_argument("--port", type=int, default=8765, help="loopback port for --web (default: 8765)")
     sub.add_parser("audit", help="show redacted audit metadata")
     sub.add_parser("grants", help="show active and expired grants")
     sub.add_parser("inbox", help="show the local access review summary")
@@ -560,6 +582,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     doctor.add_argument(
         "--json", action="store_true", help="print the value-free diagnostics as JSON"
+    )
+    doctor.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit non-zero when the vault, Keychain, or requested task needs attention",
     )
     for command in (quickstart, doctor):
         command.add_argument(

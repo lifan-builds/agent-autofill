@@ -70,15 +70,15 @@ def test_unknown_error_text_is_not_interpreted_as_osstatus(monkeypatch):
     assert "synthetic-private" not in str(error)
 
 
-@pytest.mark.parametrize("command", ["doctor", "start"])
-def test_cli_does_not_report_empty_inventory_or_generic_fix(monkeypatch, capsys, command):
+@pytest.mark.parametrize("argv", [["doctor"], ["start", "--mode", "vault"]])
+def test_cli_does_not_report_empty_inventory_or_generic_fix(monkeypatch, capsys, argv):
     monkeypatch.setattr(storage.sys, "platform", "darwin")
 
     def unavailable(_path):
         raise CredentialStoreError(OSError(-25293, "synthetic-private-data"))
 
     monkeypatch.setattr(cli, "_broker", unavailable)
-    assert cli.main([command]) == 0
+    assert cli.main(argv) == 0
     output = capsys.readouterr().out
     assert "Inventory: unknown" in output
     assert "0 profile fields" not in output

@@ -15,9 +15,29 @@ use crate::fill_server::{REQUEST_TIMEOUT_SECONDS, pair_browser, serve as serve_f
 use crate::keychain::{KeyringProvider, home_dir};
 use crate::local::{database_key_name, default_database_path};
 use crate::mcp::{ATTRIBUTION, PACKAGE_VERSION, Profile, ServerTarget, serve_io};
-use crate::peer_auth::{default_fmu_socket_path, verify_fmu_socket};
+use crate::messages_adapter::{
+    ax_app_next_action, ax_fmu_next_action, ax_permission_next_action, parse_menubar_status,
+};
+use crate::peer_auth::{default_fmu_socket_path, query_fmu_socket, verify_fmu_socket};
 use crate::scope::parse_iso_datetime;
 use crate::storage::Store;
+
+const PERMISSION_STATES: &[&str] = &[
+    "not_needed",
+    "ready",
+    "needs_action",
+    "requested_pending",
+    "denied",
+    "restart_required",
+    "host_mismatch",
+    "unknown",
+    "blocked_os_auth",
+    "unsupported",
+];
+
+const DIAGNOSTIC_KEYCHAIN_COMMAND: &str =
+    "security show-keychain-info ~/Library/Keychains/login.keychain-db";
+const TOUCH_ID_NOTE: &str = "Unsigned CLI binaries do not support Touch ID vault unlock; optional step-up Touch ID with Data Protection Keychain belongs to a future signed native helper.";
 
 fn print_version() {
     println!(
@@ -38,8 +58,8 @@ commands:
   authorize-keychain                               request access once and verify in a fresh process
   fill-server [--host HOST] [--port PORT]           run the loopback HTTP bridge for the MV3 browser extension
   pair-browser --agent-id ID --extension-id ID      pair a browser extension session to an active agent
-  status [--task TASK] [--json]                     show value-free vault readiness summary
-  doctor [--task TASK] [--json]                     diagnose vault, Keychain, grants, and fmu-ax peer auth
+  status [--task TASK] [--json] [--strict]          show value-free vault readiness summary
+  doctor [--task TASK] [--json] [--strict]          diagnose vault, Keychain, grants, and fmu-ax peer auth
   peer-check [--socket PATH]                        verify fmu-ax Unix socket peer UID/PID via LOCAL_PEERPID"
     );
 }
@@ -57,23 +77,178 @@ fn probe_chrome_default_profile() -> (usize, &'static str) {
     }
 }
 
-fn probe_fmu_socket_status() -> Value {
+fn is_messages_app_running() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    std::process::Command::new("pgrep")
+        .args(["-x", "Messages"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn classify_keychain_permission_state(
+    code: Option<&str>,
+    os_status: Option<i32>,
+) -> (&'static str, bool) {
+    match (code, os_status) {
+        (Some("keychain_auth_failed"), _) | (_, Some(-25293)) => ("blocked_os_auth", false),
+        (Some("keychain_request_cancelled"), _) | (_, Some(-128)) => ("denied", true),
+        (Some("keychain_interaction_unavailable"), _) | (_, Some(-25308)) => ("needs_action", true),
+        (Some("keychain_not_found"), _) | (_, Some(-25307 | -25294)) => ("unknown", false),
+        _ => ("unknown", false),
+    }
+}
+
+fn explicitly_excluded_permissions_json() -> Value {
+    json!({
+        "full_disk_access": {
+            "state": "not_needed",
+            "policy": "advanced_only",
+            "note": "Not requested by default. Messages 2FA defaults to zero-FDA Messages.app + faster-mac-use Accessibility."
+        },
+        "apple_mail": {
+            "state": "unsupported",
+            "policy": "excluded",
+            "note": "Mail supports Gmail OAuth, IMAP, and Thunderbird. Apple Mail is not requested."
+        },
+        "contacts": {
+            "state": "unsupported",
+            "policy": "excluded",
+            "note": "macOS Contacts (CNContactStore) is not used and never requested."
+        },
+        "touch_id_default_unlock": {
+            "state": "unsupported",
+            "policy": "phase_2_native_only",
+            "note": TOUCH_ID_NOTE
+        }
+    })
+}
+
+/// Side-effect-free Messages AX readiness probe.
+///
+/// Sends ONLY `{"statusBar":true}\n` over the peer-verified `fmu-ax` socket
+/// (never `snapshot`, never cold-starting `fmu`, never reading `chat.db`) and
+/// checks `Messages.app` process presence.
+fn probe_messages_ax_status(
+    sock: &std::path::Path,
+    messages_app_running: bool,
+) -> (Value, Value) {
+    let fmu_query = query_fmu_socket(sock, b"{\"statusBar\":true}\n");
+    match fmu_query {
+        Err(err) => {
+            let fmu_peer = json!({
+                "status": "unavailable",
+                "socket_path": sock.to_string_lossy(),
+                "detail": err.to_string(),
+            });
+            let messages_probe = json!({
+                "state": "needs_action",
+                "messages_status": "unavailable",
+                "backend": "ax",
+                "socket_path": sock.to_string_lossy(),
+                "fmu_socket_present": false,
+                "ax_trusted": Value::Null,
+                "fmu_stopped": false,
+                "messages_app_running": messages_app_running,
+                "fda_required": false,
+                "summary": "faster-mac-use AX helper is not running (zero Full Disk Access required)",
+                "next_action": ax_fmu_next_action(),
+            });
+            (fmu_peer, messages_probe)
+        }
+        Ok((resp, creds)) => {
+            let fmu_peer = json!({
+                "status": "ready",
+                "socket_path": creds.socket_path,
+                "peer_uid": creds.peer_uid,
+                "peer_pid": creds.peer_pid,
+                "peer_executable": creds.peer_executable,
+                "same_user": creds.same_user,
+            });
+            let (valid, ax_trusted, stopped_opt) = parse_menubar_status(&resp);
+            let stopped = stopped_opt == Some(true);
+            let (state, messages_status, summary, next_action) = if !valid || ax_trusted.is_none() {
+                (
+                    "unknown",
+                    "unavailable",
+                    "faster-mac-use AX helper did not report a valid axTrusted status",
+                    "Restart faster-mac-use (fmu-ax) and rerun doctor",
+                )
+            } else if stopped {
+                (
+                    "needs_action",
+                    "paused",
+                    "faster-mac-use is currently paused by the user",
+                    "Click Resume in the faster-mac-use menu bar item, then recheck",
+                )
+            } else if ax_trusted == Some(false) {
+                (
+                    "denied",
+                    "accessibility-denied",
+                    "macOS Accessibility permission is not yet granted for faster-mac-use",
+                    ax_permission_next_action(),
+                )
+            } else if !messages_app_running {
+                (
+                    "needs_action",
+                    "app-not-running",
+                    "Accessibility is ready, but Messages.app is not running",
+                    ax_app_next_action(),
+                )
+            } else {
+                (
+                    "ready",
+                    "available",
+                    "Messages.app and zero-FDA faster-mac-use Accessibility are ready",
+                    "",
+                )
+            };
+            let messages_probe = json!({
+                "state": state,
+                "messages_status": messages_status,
+                "backend": "ax",
+                "socket_path": sock.to_string_lossy(),
+                "fmu_socket_present": true,
+                "ax_trusted": ax_trusted,
+                "fmu_stopped": stopped,
+                "messages_app_running": messages_app_running,
+                "fda_required": false,
+                "summary": summary,
+                "next_action": next_action,
+            });
+            (fmu_peer, messages_probe)
+        }
+    }
+}
+
+fn probe_fmu_and_messages() -> (Value, Value) {
     let sock = default_fmu_socket_path();
-    match verify_fmu_socket(&sock) {
-        Ok(creds) => json!({
-            "status": "ready",
-            "socket_path": creds.socket_path,
-            "peer_uid": creds.peer_uid,
-            "peer_pid": creds.peer_pid,
-            "peer_executable": creds.peer_executable,
-            "same_user": creds.same_user,
-        }),
-        Err(err) => json!({
+    if !cfg!(target_os = "macos") {
+        let fmu_peer = json!({
             "status": "unavailable",
             "socket_path": sock.to_string_lossy(),
-            "detail": err.to_string(),
-        }),
+            "detail": "macOS only",
+        });
+        let messages_probe = json!({
+            "state": "unsupported",
+            "messages_status": "unsupported",
+            "backend": "ax",
+            "socket_path": sock.to_string_lossy(),
+            "fmu_socket_present": false,
+            "ax_trusted": Value::Null,
+            "fmu_stopped": false,
+            "messages_app_running": false,
+            "fda_required": false,
+            "summary": "Mac Messages 2FA requires macOS",
+            "next_action": "",
+        });
+        return (fmu_peer, messages_probe);
     }
+    probe_messages_ax_status(&sock, is_messages_app_running())
 }
 
 fn grant_attention(grants: &[Value]) -> Value {
@@ -120,13 +295,16 @@ pub fn build_status_snapshot(
     let provider = keyring.unwrap_or_else(|| Arc::new(KeyringProvider::system()));
     let path = default_database_path(db);
     let key_name = database_key_name(&path);
-    let fmu_peer = probe_fmu_socket_status();
+    let (fmu_peer, messages_probe) = probe_fmu_and_messages();
     let (chrome_profiles, chrome_status) = probe_chrome_default_profile();
-    let messages_status = if fmu_peer.get("status").and_then(Value::as_str) == Some("ready") {
-        "available"
-    } else {
-        "unavailable"
-    };
+    let messages_status = messages_probe
+        .get("messages_status")
+        .and_then(Value::as_str)
+        .unwrap_or("unavailable");
+    let messages_perm_state = messages_probe
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
 
     let exe_path = std::env::current_exe()
         .ok()
@@ -148,8 +326,16 @@ pub fn build_status_snapshot(
                     "Unlock the login Keychain and rerun this command in a host process with Keychain access".into(),
                 ),
             };
+            let (kc_state, allow_retry) = classify_keychain_permission_state(code, os_status);
             let mut kc = serde_json::Map::new();
             kc.insert("status".into(), json!("needs-attention"));
+            kc.insert("permission_state".into(), json!(kc_state));
+            kc.insert("allow_retry".into(), json!(allow_retry));
+            kc.insert("executable".into(), json!(exe_path));
+            kc.insert("runtime".into(), json!("rust"));
+            kc.insert("diagnostic_command".into(), json!(DIAGNOSTIC_KEYCHAIN_COMMAND));
+            kc.insert("touch_id_supported".into(), json!(false));
+            kc.insert("touch_id_note".into(), json!(TOUCH_ID_NOTE));
             kc.insert("summary".into(), json!(err.to_string()));
             kc.insert("next_action".into(), json!(next_action));
             if let Some(c) = code {
@@ -189,7 +375,28 @@ pub fn build_status_snapshot(
                     "chrome_profiles": chrome_profiles,
                     "chrome_status": chrome_status,
                     "messages_status": messages_status,
+                    "messages_permission_state": messages_perm_state,
+                    "messages_probe": messages_probe,
                     "fmu_peer": fmu_peer,
+                },
+                "permissions": {
+                    "protocol_version": 1,
+                    "states": PERMISSION_STATES,
+                    "keychain": {
+                        "state": kc_state,
+                        "code": code,
+                        "os_status": os_status,
+                        "allow_retry": allow_retry,
+                        "executable": exe_path,
+                        "runtime": "rust",
+                        "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+                        "touch_id_supported": false,
+                        "touch_id_note": TOUCH_ID_NOTE,
+                        "summary": err.to_string(),
+                        "next_action": next_action,
+                    },
+                    "messages": messages_probe,
+                    "explicitly_excluded": explicitly_excluded_permissions_json(),
                 },
             }))
         }
@@ -216,14 +423,50 @@ pub fn build_status_snapshot(
             let keychain = match provider.check_available() {
                 Ok(()) => json!({
                     "status": "ready",
+                    "permission_state": "ready",
+                    "allow_retry": false,
+                    "executable": exe_path,
+                    "runtime": "rust",
+                    "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+                    "touch_id_supported": false,
+                    "touch_id_note": TOUCH_ID_NOTE,
                     "summary": "The operating-system credential store is available",
                     "next_action": "",
                 }),
-                Err(err) => json!({
-                    "status": "needs-attention",
-                    "summary": err.to_string(),
-                    "next_action": "Unlock the login Keychain and rerun Agent Autofill in a host process with Keychain access",
-                }),
+                Err(err) => {
+                    let (code, os_status, next_action) = match &err {
+                        BrokerError::CredentialStore(cs) => (
+                            Some(cs.code),
+                            cs.os_status,
+                            cs.next_action.clone(),
+                        ),
+                        _ => (
+                            None,
+                            None,
+                            "Unlock the login Keychain and rerun Agent Autofill in a host process with Keychain access".into(),
+                        ),
+                    };
+                    let (kc_state, allow_retry) =
+                        classify_keychain_permission_state(code, os_status);
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("status".into(), json!("needs-attention"));
+                    obj.insert("permission_state".into(), json!(kc_state));
+                    obj.insert("allow_retry".into(), json!(allow_retry));
+                    if let Some(c) = code {
+                        obj.insert("code".into(), json!(c));
+                    }
+                    if let Some(s) = os_status {
+                        obj.insert("os_status".into(), json!(s));
+                    }
+                    obj.insert("executable".into(), json!(exe_path));
+                    obj.insert("runtime".into(), json!("rust"));
+                    obj.insert("diagnostic_command".into(), json!(DIAGNOSTIC_KEYCHAIN_COMMAND));
+                    obj.insert("touch_id_supported".into(), json!(false));
+                    obj.insert("touch_id_note".into(), json!(TOUCH_ID_NOTE));
+                    obj.insert("summary".into(), json!(err.to_string()));
+                    obj.insert("next_action".into(), json!(next_action));
+                    Value::Object(obj)
+                }
             };
 
             let mut attention: Vec<String> = Vec::new();
@@ -312,7 +555,31 @@ pub fn build_status_snapshot(
                     "chrome_profiles": chrome_profiles,
                     "chrome_status": chrome_status,
                     "messages_status": messages_status,
+                    "messages_permission_state": messages_perm_state,
+                    "messages_probe": messages_probe,
                     "fmu_peer": fmu_peer,
+                },
+                "permissions": {
+                    "protocol_version": 1,
+                    "states": PERMISSION_STATES,
+                    "vault": {
+                        "state": "ready",
+                        "summary": "Encrypted local broker opened successfully",
+                        "next_action": "",
+                    },
+                    "keychain": {
+                        "state": keychain.get("permission_state").and_then(Value::as_str).unwrap_or("unknown"),
+                        "allow_retry": keychain.get("allow_retry").and_then(Value::as_bool).unwrap_or(false),
+                        "executable": exe_path,
+                        "runtime": "rust",
+                        "diagnostic_command": DIAGNOSTIC_KEYCHAIN_COMMAND,
+                        "touch_id_supported": false,
+                        "touch_id_note": TOUCH_ID_NOTE,
+                        "summary": keychain.get("summary").and_then(Value::as_str).unwrap_or(""),
+                        "next_action": keychain.get("next_action").and_then(Value::as_str).unwrap_or(""),
+                    },
+                    "messages": messages_probe,
+                    "explicitly_excluded": explicitly_excluded_permissions_json(),
                 },
             }))
         }
@@ -741,6 +1008,7 @@ pub fn run_cli(args: Vec<String>) -> i32 {
         "status" | "doctor" | "quickstart" => {
             let mut task = "profile".to_string();
             let mut as_json = false;
+            let mut strict = false;
             while idx < args.len() {
                 match args[idx].as_str() {
                     "--db" if idx + 1 < args.len() => {
@@ -755,9 +1023,13 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                         as_json = true;
                         idx += 1;
                     }
+                    "--strict" => {
+                        strict = true;
+                        idx += 1;
+                    }
                     "-h" | "--help" => {
                         println!(
-                            "usage: agent-autofill-rs {cmd} [--db PATH] [--task profile|login|email|messages] [--json]"
+                            "usage: agent-autofill-rs {cmd} [--db PATH] [--task profile|login|email|messages] [--json] [--strict]"
                         );
                         return 0;
                     }
@@ -779,7 +1051,11 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                         };
                         print_status_human(&snapshot, title);
                     }
-                    0
+                    if strict && snapshot.get("status").and_then(Value::as_str) != Some("ready") {
+                        1
+                    } else {
+                        0
+                    }
                 }
                 Err(err) => {
                     eprintln!("error: {err}");
@@ -944,5 +1220,127 @@ mod tests {
         std::fs::write(&path, []).unwrap();
         let err = super::verify_in_fresh_process(&path, &original).unwrap_err();
         assert_eq!(err.to_string(), "executable changed");
+    }
+
+    #[test]
+    fn parse_menubar_status_rejects_quoted_spoof_and_parses_unquoted_fields() {
+        use crate::messages_adapter::parse_menubar_status;
+
+        assert_eq!(
+            parse_menubar_status(
+                r#"# fmu-menubar state="idle" title="axTrusted=true" axTrusted=false stopped=false"#
+            ),
+            (true, Some(false), Some(false))
+        );
+        assert_eq!(
+            parse_menubar_status(
+                r#"# fmu-menubar state="idle" title="fmu" axTrusted=true stopped=false"#
+            ),
+            (true, Some(true), Some(false))
+        );
+        assert_eq!(
+            parse_menubar_status(r#"# fmu-menubar state="stopped" title="fmu" axTrusted=true stopped=true"#),
+            (true, Some(true), Some(true))
+        );
+        assert_eq!(
+            parse_menubar_status(r#"# fmu-menubar state="idle" title="axTrusted=true""#),
+            (true, None, None)
+        );
+        assert_eq!(parse_menubar_status("not a menubar line"), (false, None, None));
+    }
+
+    #[test]
+    fn probe_messages_ax_status_uses_status_bar_only_and_never_sends_snapshot() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let cases = [
+            (
+                r#"# fmu-menubar state="idle" axTrusted=true stopped=false"#,
+                true,
+                "ready",
+                "available",
+            ),
+            (
+                r#"# fmu-menubar state="idle" axTrusted=true stopped=false"#,
+                false,
+                "needs_action",
+                "app-not-running",
+            ),
+            (
+                r#"# fmu-menubar state="idle" title="axTrusted=true" axTrusted=false stopped=false"#,
+                true,
+                "denied",
+                "accessibility-denied",
+            ),
+            (
+                r#"# fmu-menubar state="stopped" axTrusted=true stopped=true"#,
+                true,
+                "needs_action",
+                "paused",
+            ),
+            (
+                r#"# fmu-menubar state="idle" title="missing field""#,
+                true,
+                "unknown",
+                "unavailable",
+            ),
+        ];
+
+        for (idx, (reply, app_running, expected_state, expected_status)) in cases.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join(format!("fmu-{idx}.sock"));
+            let listener = UnixListener::bind(&sock).unwrap();
+            let captured = Arc::new(Mutex::new(String::new()));
+            let captured_server = Arc::clone(&captured);
+            let reply_owned = (*reply).to_string();
+
+            let handle = thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                let _ = conn.read_to_string(&mut req);
+                *captured_server.lock().unwrap() = req;
+                let _ = conn.write_all(reply_owned.as_bytes());
+            });
+
+            let (_peer, probe) = super::probe_messages_ax_status(&sock, *app_running);
+            handle.join().unwrap();
+
+            let sent = captured.lock().unwrap().clone();
+            assert!(sent.contains("statusBar"), "expected statusBar probe, got {sent}");
+            assert!(!sent.contains("snapshot"), "must never send snapshot, got {sent}");
+            assert_eq!(probe["state"], *expected_state);
+            assert_eq!(probe["messages_status"], *expected_status);
+            assert_eq!(probe["fda_required"], false);
+            if *expected_state == "denied" {
+                let next_action = probe["next_action"].as_str().unwrap();
+                assert!(next_action.contains("System & App Protection Overrides"));
+                assert!(next_action.contains("allow it only if trusted"));
+                assert!(!next_action.contains("27.3"));
+                assert!(!next_action.contains("Full Disk Access"));
+            }
+        }
+    }
+
+    #[test]
+    fn keychain_permission_state_blocks_retry_on_25293() {
+        assert_eq!(
+            super::classify_keychain_permission_state(Some("keychain_auth_failed"), Some(-25293)),
+            ("blocked_os_auth", false)
+        );
+        assert_eq!(
+            super::classify_keychain_permission_state(Some("keychain_request_cancelled"), Some(-128)),
+            ("denied", true)
+        );
+        assert_eq!(
+            super::classify_keychain_permission_state(Some("keychain_interaction_unavailable"), Some(-25308)),
+            ("needs_action", true)
+        );
+        assert_eq!(
+            super::classify_keychain_permission_state(Some("keychain_not_found"), Some(-25307)),
+            ("unknown", false)
+        );
     }
 }

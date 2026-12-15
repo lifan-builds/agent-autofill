@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import stat
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from pathlib import Path
@@ -218,6 +219,58 @@ def _macos_default_keychain_status() -> int:
         return int(security.SecKeychainGetStatus(keychain, ctypes.byref(ctypes.c_uint32())))
     finally:
         core.CFRelease(keychain)
+
+
+_KEYCHAIN_INTERACTION_LOCK = threading.Lock()
+
+
+def _macos_get_keychain_user_interaction() -> tuple[int, bool]:
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    security.SecKeychainGetUserInteractionAllowed.argtypes = [ctypes.POINTER(ctypes.c_uint8)]
+    security.SecKeychainGetUserInteractionAllowed.restype = ctypes.c_int32
+    allowed = ctypes.c_uint8(1)
+    status = int(security.SecKeychainGetUserInteractionAllowed(ctypes.byref(allowed)))
+    return status, bool(allowed.value)
+
+
+def _macos_set_keychain_user_interaction(allowed: bool) -> int:
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    security.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_uint8]
+    security.SecKeychainSetUserInteractionAllowed.restype = ctypes.c_int32
+    return int(security.SecKeychainSetUserInteractionAllowed(ctypes.c_uint8(1 if allowed else 0)))
+
+
+@contextmanager
+def macos_keychain_non_interactive():
+    """Disable macOS Keychain UI dialogs for the duration of an unattended call.
+
+    Mirrors Rust ``MacOsKeychain::disable_user_interaction``: preserves an
+    existing non-interactive restriction instead of re-enabling prompts on exit,
+    and is a no-op outside macOS.
+    """
+
+    if sys.platform != "darwin":
+        yield
+        return
+    with _KEYCHAIN_INTERACTION_LOCK:
+        status, was_allowed = _macos_get_keychain_user_interaction()
+        if status != 0:
+            raise CredentialStoreError(
+                OSError(status, "macOS Keychain interaction query failed")
+            )
+        changed = False
+        if was_allowed:
+            set_status = _macos_set_keychain_user_interaction(False)
+            if set_status != 0:
+                raise CredentialStoreError(
+                    OSError(set_status, "macOS Keychain non-interactive guard failed")
+                )
+            changed = True
+        try:
+            yield
+        finally:
+            if changed:
+                _macos_set_keychain_user_interaction(True)
 
 
 def _credential_store_error_message() -> str:

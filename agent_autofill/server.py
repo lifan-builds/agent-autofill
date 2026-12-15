@@ -15,8 +15,14 @@ from typing import Any
 from . import ATTRIBUTION
 from .catalog import ROUTER, TOOLS, TOOLS_BY_NAME, core_tools
 from .local import LocalConnection, connect_service, default_database_path
+from .permissions import classify_keychain_error
 from .service import AuthCodeError, Broker, BrokerError
-from .storage import KeyringProvider, Store
+from .storage import (
+    CredentialStoreError,
+    KeyringProvider,
+    Store,
+    macos_keychain_non_interactive,
+)
 from .update import (
     get_update_status,
     maybe_sync_installed_integrations_on_version_change,
@@ -305,6 +311,8 @@ def main(argv=None):
                 broker = Broker(
                     Store(db_path, key_provider=keyring_provider, key_name=key_name)
                 )
+        except CredentialStoreError:
+            raise
         except (RuntimeError, ValueError) as exc:
             raise SystemExit(str(exc)) from exc
         _sync_connections(broker)
@@ -326,8 +334,9 @@ def main(argv=None):
             arguments = arguments.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise BrokerError("tool arguments must be an object")
-        active_broker, active_conn = _ensure_broker()
-        return _call(active_broker, tool, arguments, active_conn)
+        with macos_keychain_non_interactive():
+            active_broker, active_conn = _ensure_broker()
+            return _call(active_broker, tool, arguments, active_conn)
 
     try:
         for line in sys.stdin:
@@ -410,6 +419,21 @@ def main(argv=None):
                     "MessagesUnavailable"
                 )
 
+                error_extra: dict[str, Any] = {}
+                if isinstance(e, (AuthCodeError, messages_unavail)):
+                    error_extra = {"reason": e.reason, "next_action": e.next_action}
+                elif isinstance(e, CredentialStoreError):
+                    classified = classify_keychain_error(e, runtime="python")
+                    error_extra = {
+                        "reason": e.code,
+                        "next_action": (
+                            classified["next_action"]
+                            if classified["state"] == "blocked_os_auth"
+                            else e.next_action
+                        ),
+                        "permission_state": classified["state"],
+                        **({"os_status": e.os_status} if e.os_status is not None else {}),
+                    }
                 print(
                     json.dumps(
                         {
@@ -420,16 +444,15 @@ def main(argv=None):
                                 "type": type(e).__name__,
                                 "message": (
                                     str(e)
-                                    if isinstance(e, (BrokerError, messages_unavail))
+                                    if isinstance(
+                                        e,
+                                        (BrokerError, messages_unavail, CredentialStoreError),
+                                    )
                                     else "Email authentication failed; run email-test for this source and reconnect its authorization"
                                     if isinstance(e, imap_auth_err)
                                     else "Request failed; backend details were withheld"
                                 ),
-                                **(
-                                    {"reason": e.reason, "next_action": e.next_action}
-                                    if isinstance(e, (AuthCodeError, messages_unavail))
-                                    else {}
-                                ),
+                                **error_extra,
                             },
                         }
                     ),

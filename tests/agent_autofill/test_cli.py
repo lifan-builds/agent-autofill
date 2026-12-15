@@ -142,7 +142,7 @@ def test_start_keychain_block_has_a_fix_without_traceback(monkeypatch, capsys):
         ),
     )
 
-    assert cli.main(["start"]) == 0
+    assert cli.main(["start", "--mode", "vault"]) == 0
 
     output = capsys.readouterr().out
     assert "Agent Autofill start: needs-attention" in output
