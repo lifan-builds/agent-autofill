@@ -14,6 +14,8 @@ agent-autofill-server --db ~/.agent-autofill.sqlite3
 - [Python](python_client.py) — standard-library JSON-lines client.
 - [JavaScript](javascript_client.mjs) — Node 18+ JSON-lines client.
 
-Both examples request `list_profile_fields`, which returns metadata only. A
-real sensitive read must name the exact fields, origin, purpose, and active
-grant, and should use the [access modes](../access-modes.md) guidance.
+Both examples call `list_profile_fields` through the default Core `autofill_tools`
+router (`{"action": "call", "name": "list_profile_fields", ...}`), which returns
+metadata only (append `--profile full` to expose all 29 operations directly in
+`tools/list`). A real sensitive read must name the exact fields, origin, purpose,
+and active grant, and should use the [access modes](../access-modes.md) guidance.

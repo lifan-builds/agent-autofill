@@ -219,3 +219,32 @@ def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
     design_doc = REPO_ROOT / "docs" / "contextual-memory-design.md"
     if design_doc.exists():
         assert design_doc.stat().st_size <= 2560
+
+
+def test_core_router_guidance_in_bundled_rule_skill_and_examples() -> None:
+    from agent_autofill.catalog import ROUTER, TOOLS_BY_NAME, core_tools
+
+    core_names = {tool["name"] for tool in core_tools()}
+    noncore_ops = set(TOOLS_BY_NAME) - core_names
+    op_re = re.compile(r"\b(" + "|".join(sorted(set(TOOLS_BY_NAME) | {ROUTER})) + r")\b")
+
+    for path in (
+        REPO_ROOT / ".agents" / "skills" / "agent-autofill" / "SKILL.md",
+        REPO_ROOT / "agent_autofill" / "bundle" / "skills" / "agent-autofill" / "SKILL.md",
+        REPO_ROOT / "agent_autofill" / "bundle" / "antigravity" / "rules" / "AGENTS.md",
+        REPO_ROOT / "docs" / "examples" / "python_client.py",
+        REPO_ROOT / "docs" / "examples" / "javascript_client.mjs",
+        REPO_ROOT / "docs" / "examples" / "README.md",
+    ):
+        found = set(op_re.findall(path.read_text(encoding="utf-8")))
+        if found & noncore_ops:
+            assert ROUTER in found, f"{path} names non-core ops without {ROUTER} guidance"
+
+    for example in (
+        REPO_ROOT / "docs" / "examples" / "python_client.py",
+        REPO_ROOT / "docs" / "examples" / "javascript_client.mjs",
+    ):
+        text = example.read_text(encoding="utf-8")
+        assert '"autofill_tools"' in text
+        assert '"call"' in text
+        assert '"list_profile_fields"' in text

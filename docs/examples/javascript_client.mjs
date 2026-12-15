@@ -13,12 +13,16 @@ const request = {
   id: 1,
   method: "tools/call",
   params: {
-    name: "list_profile_fields",
+    name: "autofill_tools",
     arguments: {
-      agent_id: "example-agent",
-      agent_token: process.env.AGENT_AUTOFILL_AGENT_TOKEN,
-      category: "identity",
-      limit: 20,
+      action: "call",
+      name: "list_profile_fields",
+      arguments: {
+        agent_id: "example-agent",
+        agent_token: process.env.AGENT_AUTOFILL_AGENT_TOKEN,
+        category: "identity",
+        limit: 20,
+      },
     },
   },
 };
