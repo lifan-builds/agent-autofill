@@ -255,6 +255,47 @@ Install with `uv` or `pipx` (or editable `python3 -m pip install -e .` for contr
 uv tool install agent-autofill      # or: pipx install agent-autofill
 ```
 
+### First run on macOS
+
+Run `agent-autofill start` to choose a demo, a local vault or the web guide
+before opening Keychain or SQLite. You can also go straight to a task.
+
+| Goal | Command |
+| --- | --- |
+| Try synthetic data in memory | `agent-autofill start --mode demo` |
+| Check permissions in the local setup guide | `agent-autofill start --web` |
+| Configure the encrypted vault and review Chrome imports | `agent-autofill start --mode vault` |
+| Check whether a saved login is ready to use | `agent-autofill doctor --strict --task login` |
+
+Open the private `/setup` link printed by `start --web`. The page checks
+readiness without prompting. Choose a task to see what it needs. For Messages,
+the default uses Messages.app and faster-mac-use Accessibility. Only direct
+`chat.db` access under Advanced needs Full Disk Access.
+
+Both Python and Rust support `doctor --strict`. It exits nonzero when the
+selected task needs attention. Replace `login` with `profile`, `email` or
+`messages` to check another task.
+
+### What changed in v0.3.4
+
+- MCP clients start with [ten tools and a router](#find-an-mcp-operation).
+  Use `--profile full` if your client approves each of the 29 tools by name.
+- Setup and diagnostics share ten permission states. Unattended MCP requests
+  fail promptly if macOS requires Keychain interaction. If you see
+  `blocked_os_auth`, [check the exact executable](docs/troubleshooting.md#keychain-is-unavailable)
+  before trying again.
+- Review Chrome rows before importing. Safe Storage allows 60 seconds for
+  consent and rejects unsupported v20 passwords. Password changes now check
+  Chrome sync. Profile review checks for edits before saving your decision.
+- Updates are explicit. Run `agent-autofill update --check` to check and
+  `agent-autofill update` to upgrade. After a native binary replacement the
+  running server finishes its response and exits. Restart it in your MCP client.
+- [Release notes](CHANGELOG.md#034) cover client registration, macOS ad hoc
+  signing, cross-platform CI with Rust tests on macOS, automated version
+  updates and the Homebrew formula's PyPI checksum.
+
+### Inspect and connect a vault
+
 Inspect your vault before connecting an agent:
 
 ```bash

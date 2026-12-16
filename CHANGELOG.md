@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.3.4
+
+### First run and permissions
+
+- `agent-autofill start` and `onboard` let you choose a memory-only demo or
+  a local vault before opening Keychain or SQLite. Use `--mode demo` or
+  `--mode vault` to choose directly. The loopback `start --web` guide at
+  `/setup` checks readiness without prompting and waits for a click to act.
+- Python and Rust share ten permission states. Run `doctor --strict --task login`
+  for a nonzero exit if setup needs attention. Other tasks are `profile`,
+  `email` and `messages`. Unavailable inventories show unknown counts.
+- Unattended macOS MCP requests fail promptly when Keychain requires interaction.
+  The setup guide distinguishes a different host from blocked OS authorization
+  and disables repeated requests when blocked. The native `check-keychain`
+  command tests access without prompting. For first-time consent,
+  `authorize-keychain` requests one read and verifies access in a fresh process.
+- Messages uses Messages.app and faster-mac-use Accessibility by default.
+  Both brokers check the helper's status without opening a conversation and
+  ignore trust flags in window titles. Direct `chat.db` access and Full Disk
+  Access remain optional under Advanced.
+
+### MCP and updates
+
+- Python and Rust now advertise ten Core tools plus `autofill_tools`. Use
+  `list` and `describe` before opening the vault. Routed calls use the same
+  identity, grant and confirmation checks as direct calls. Clients with
+  per-tool approval rules can use `--profile full` for all 29 direct tools.
+- The CLI installers share user-level MCP registration for Claude Code, Codex,
+  Cursor and Antigravity. Release checks and upgrades now run on request with
+  `agent-autofill update --check` and `agent-autofill update`. Upgrades refresh
+  installed plugins and skills unless you pass `--no-setup`.
+- The macOS Rust build script uses a stable identifier for ad hoc signing.
+  When the executable is replaced, the running server finishes its response
+  and exits with restart instructions. The MCP host can then launch the new
+  build with its own Keychain permissions.
+
+### Chrome and profile review
+
+- Setup lets you select Chrome autofill and login rows before import.
+  Chrome Safe Storage on macOS allows 60 seconds for consent and reports
+  timeouts, cancellation and missing items separately. Unsupported v20
+  passwords fail closed.
+- Password rotation verifies Chrome sync. The extension rejects a password
+  change when the only field is for the current password.
+- Profile review checks the displayed fields and prior meanings before saving
+  an encrypted proposal once. Applying a trial still checks the live profile
+  for changes.
+
+### Builds and packaging
+
+- Fixed Windows permission probes and host-path comparisons. CI tests Python
+  3.11–3.13 on Ubuntu and 3.12 on Windows and macOS. The macOS job also runs
+  the locked Rust suite and Python compatibility tests.
+- `scripts/bump_version.py` synchronizes release manifests and lockfiles.
+  The PyPI source distribution includes the Rust sources. After publication
+  the workflow pins the Homebrew formula to the verified PyPI URL and SHA-256.
+
 ## 0.3.3
 
 - Enabled a TLS backend (`rustls`) on `ureq` agents in the native Rust broker
