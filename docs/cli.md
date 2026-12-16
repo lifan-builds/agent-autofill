@@ -146,14 +146,20 @@ selection; never use it as an automatic fallback. General
 `search_email` and `get_email_message` calls remain read-only, account-scoped,
 and bounded, without a target-domain filter.
 
-`doctor` reports the package version, a source build fingerprint, package path,
+`doctor` reports the package version, package path,
 and resolved Python executable, including when Keychain cannot open. Compare
 these fields between `uv run agent-autofill doctor --json` and the installed
 `agent-autofill doctor --json` when behavior differs. Update a local installation
 with `uv tool install --force --no-cache .` from the reviewed repository.
 If source files were removed, move aside the generated `build/` directory before
 reinstalling: setuptools can otherwise retain deleted modules in the package.
-After installation, rerun both doctor commands and compare their build fingerprints.
+After installation, rerun both doctor commands to verify the version and paths.
+
+Run `agent-autofill update --check` to compare your version with the latest
+release. Normal CLI and MCP startup work offline. Run
+`agent-autofill update` to upgrade and refresh existing plugins and skills,
+or add `--no-setup` to skip the refresh. For Homebrew, run
+`brew upgrade agent-autofill`. Restart your MCP server after upgrading.
 
 Profile, credential, and financial metadata lists accept `--offset` and
 `--limit` (up to 100 per page). Continue at offset 100, 200, and so on until an

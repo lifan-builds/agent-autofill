@@ -83,7 +83,7 @@ uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-ins
 <td width="25%"><strong>0 plaintext passwords in chat</strong><br>Keychain-encrypted SQLite vault + one-time origin-bound extension fill handles + Chrome Password Manager dual-save verification.</td>
 <td width="25%"><strong>0 Full Disk Access for 2FA</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no <code>chat.db</code> copy), plus read-only Gmail OAuth &amp; IMAP.</td>
 <td width="25%"><strong>29/29 MCP tools · native Rust</strong><br>Optional <code>agent-autofill-rs</code> server opens the same Fernet vault &amp; Keychain with zero migration, <code>zeroize</code> secret wiping, and ~10x faster cold start.</td>
-<td width="25%"><strong>1-command setup &amp; auto-sync</strong><br>Pairs MCP + skill across harnesses with detached background updates and automatic installed-skill resync.</td>
+<td width="25%"><strong>One-command setup</strong><br>Pair the MCP server and skill across clients. Refresh installed skills when you upgrade.</td>
 </tr>
 </table>
 
@@ -91,7 +91,7 @@ uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-ins
   <img src="docs/assets/agent-autofill-hero.png" alt="A local encrypted information vault connecting a user, an autonomous agent, and secure form data" width="100%">
 </p>
 
-> **Automatic background updates:** For `uvx`, `uv tool`, `pipx`, and writable `pip` installs, Agent Autofill checks for releases and applies upgrades in a detached background worker (zero startup latency, offline-safe) and auto-syncs already-installed plugins/skills whenever the running version changes. Git checkouts and Homebrew installs are never auto-updated. Opt out anytime with `DISABLE_AUTOUPDATER=1` or `AGENT_AUTOFILL_NO_AUTO_UPDATE=1` (or `AGENT_AUTOFILL_NO_UPDATE_CHECK=1` to skip checks too). Claude Code users can also add this repo's native `.claude-plugin/marketplace.json` with marketplace auto-update enabled.
+> Run `agent-autofill update --check` to check for a release. Run `agent-autofill update` to upgrade and refresh installed plugins and skills. Add `--no-setup` to skip that refresh. Homebrew users can run `brew upgrade agent-autofill`.
 
 > **Platform:** macOS first (Keychain, Chrome intake, and zero-FDA Messages 2FA); Linux and Windows support are coming soon (core storage and tests run on Linux and Windows CI). Pair with [`faster-mac-use`](https://github.com/lifan-builds/faster-mac-use) (`fmu setup --antigravity --with-autofill`) for 1-turn `tab.prepareAutofill()` form metadata extraction, `@uid` pass-through in `match_form_fields`, and background Chrome/macOS execution that still pauses at Agent Autofill's external submission gate. Prefer to explore in a browser first? Open the zero-install [interactive synthetic demo](https://clifan.com/agent-autofill/demo/).
 

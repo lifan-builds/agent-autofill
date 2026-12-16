@@ -30,9 +30,6 @@ class AgentOnboarding:
     def __init__(self, store):
         self.review = ReviewSession(store)  # Validates the trial boundary first.
         self.store = store
-        # Stable only inside this encrypted trial, so previews survive CLI calls.
-        store.put_if_absent("review-meta", "conversation-key", {"key": secrets.token_hex(32)})
-        self.review.signing_key = bytes.fromhex(store.get("review-meta", "conversation-key")["key"])
 
     def inspect(self, task="all"):
         if task not in TASKS:
@@ -78,25 +75,24 @@ class AgentOnboarding:
         if not isinstance(changes, list) or not 1 <= len(changes) <= 100:
             raise BrokerError("Choose between 1 and 100 groups.")
         groups = {group["id"]: group for group in self.review.state()["groups"]}
-        frozen, preview, seen = [], [], set()
+        preview, seen = [], set()
         for change in changes:
-            if not isinstance(change, dict) or not {"id", "revision"} < set(change) or set(change) - {"id", "revision", *CHOICES}:
-                raise BrokerError("Propose group meanings only, using the inspected revision.")
+            if not isinstance(change, dict) or not {"id"} < change.keys() <= {"id", *CHOICES}:
+                raise BrokerError("Propose group meanings only.")
             gid = change["id"]
             if not isinstance(gid, str) or gid not in groups or gid in seen:
                 raise BrokerError("Unknown or duplicate group.")
             seen.add(gid)
             group = groups[gid]
-            if group["blocked"] or change["revision"] != group["revision"]:
-                raise BrokerError("This group changed or needs a closer review. Inspect it again.")
+            if group["blocked"]:
+                raise BrokerError("This group needs a closer review.")
             after = {key: change.get(key, group[key]) for key in CHOICES}
             if any(not isinstance(value, str) or value not in CHOICES[key] for key, value in after.items()):
                 raise BrokerError("Choose a listed meaning or leave it unknown.")
-            frozen.append({"id": gid, "revision": group["revision"], **after})
             preview.append({"id": gid, "recognize": group["fields"],
                             "before": {key: group[key] for key in CHOICES}, "after": after})
         proposal_id = secrets.token_hex(16)
-        self.store.put("review-proposal", proposal_id, {"changes": frozen})
+        self.store.put("review-proposal", proposal_id, {"preview": preview})
         return {"proposal_id": proposal_id, "changes": preview,
                 "effect": "Remember only these meanings in the isolated trial. Saved values, identities, defaults and live vault remain unchanged.",
                 "status": "awaiting_user_confirmation"}
@@ -132,11 +128,13 @@ class AgentOnboarding:
         if not isinstance(proposal_id, str):
             raise BrokerError("Unknown proposal. Prepare it again.")
         proposal = self.store.get("review-proposal", proposal_id)
-        if not proposal:
+        if not proposal or "preview" not in proposal:
             raise BrokerError("Unknown proposal. Prepare it again.")
-        # Existing transaction checks every fact and meaning revision. Replays
-        # after a successful save fail stale; never silently substitute new data.
-        result = self.review.confirm({"confirmed": True, "changes": proposal["changes"]})
+        preview = {item["id"]: item for item in proposal["preview"]}
+        changes = [{"id": gid, **item["after"]} for gid, item in preview.items()]
+        result = self.review.confirm(
+            {"confirmed": True, "changes": changes}, preview=preview, proposal_id=proposal_id
+        )
         return {"saved_groups": result["saved"], "mode": "isolated trial", "live_vault_changed": False}
 
     def apply_to_live(self, live_store, *, approved=False):

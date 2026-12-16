@@ -25,13 +25,14 @@ from agent_autofill.storage import Store
 
 
 def change(group, **values):
-    return {key: group[key] for key in ("id", "revision", "who", "role", "currentness")} | values
+    return {key: group[key] for key in ("id", "who", "role", "currentness")} | values
 
 
 def test_save_reviewed_meanings_without_changing_facts_or_defaults():
     session = ReviewSession(sample_trial())
     before = session.broker.store.db.execute("select key,value from kv where namespace='profile' order by key").fetchall()
     groups = session.state()["groups"]
+    assert "revision" not in groups[0]
     result = session.confirm({"confirmed": True, "changes": [change(groups[0], who="self", role="home", currentness="current")]})
     assert result["saved"] == result["state"]["reviewed_count"] == 1
     after = session.broker.store.db.execute("select key,value from kv where namespace='profile' order by key").fetchall()
@@ -42,13 +43,13 @@ def test_save_reviewed_meanings_without_changing_facts_or_defaults():
     assert "Cedar" not in json.dumps(session.store.audits())
 
 
-def test_batch_is_atomic_and_rejects_stale_or_extra_fields():
+def test_batch_is_atomic_and_rejects_invalid_or_extra_fields():
     session = ReviewSession(sample_trial())
     first, second = session.state()["groups"][:2]
     for payload in (
         {"confirmed": False, "changes": [change(first, who="self")]},
         {"confirmed": True, "changes": [change(first, who="self") | {"value": "not permitted"}]},
-        {"confirmed": True, "changes": [change(first, who="self"), change(second, revision="stale")]},
+        {"confirmed": True, "changes": [change(first, who="self"), change(second, role="invalid")]},
     ):
         with pytest.raises(BrokerError):
             session.confirm(payload)
@@ -59,20 +60,13 @@ def test_batch_is_atomic_and_rejects_stale_or_extra_fields():
     assert session.store.count("context") == 0
 
 
-def test_profile_change_after_preview_preparation_is_not_silently_confirmed(monkeypatch):
+def test_reviewed_group_can_be_edited_again():
     session = ReviewSession(sample_trial())
     group = session.state()["groups"][0]
-    original = session.memory._prepare_write
-
-    def interleave(*args, **kwargs):
-        fid = next(iter(kwargs["data"]["fields"].values()))
-        session.broker.put_profile(fid, "profile", "Updated", "SYNTHETIC NEW VALUE")
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(session.memory, "_prepare_write", interleave)
-    with pytest.raises(BrokerError, match="changed"):
-        session.confirm({"confirmed": True, "changes": [change(group, who="self")]})
-    assert session.store.count("context") == 0
+    for role in ("home", "work"):
+        result = session.confirm({"confirmed": True, "changes": [change(group, role=role)]})
+        assert result["state"]["groups"][0]["role"] == role
+    assert session.store.count("context") == 1
 
 
 def test_other_people_are_not_merged_by_label():
@@ -186,78 +180,23 @@ def test_apply_trial_to_live_promotes_confirmed_bundles_and_checks_live_drift(tm
     reopened_live.db.close()
 
 
-def test_apply_trial_to_live_rejects_stale_trial_when_live_context_drifts(tmp_path):
+def test_applying_a_trial_advances_the_live_meaning_without_a_snapshot_revision(tmp_path):
     source = tmp_path / "live.db"
-    live_store = Store(source, key=b"s" * 32)
-    Broker(live_store).put_profile(
-        "home_street",
-        "profile",
-        "Street",
-        "12 Cedar Lane",
-        provenance={
-            "source": "chrome-structured-address",
-            "source_profile_id": "p1",
-            "source_guid": "g1",
-            "field_type": "street",
-        },
-    )
-    live_store.db.close()
-
+    live = Store(source, key=b"s" * 32)
+    Broker(live).put_profile("street", "profile", "Street", "12 Cedar Lane")
     provider = MemoryKeys(source)
-    trial_a, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-a.db")
-    trial_b, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-b.db")
-
-    session_a = ReviewSession(trial_a)
-    group_a = session_a.state()["groups"][0]
-    session_a.confirm({"confirmed": True, "changes": [change(group_a, who="self", role="home", currentness="current")]})
-
-    session_b = ReviewSession(trial_b)
-    group_b = session_b.state()["groups"][0]
-    session_b.confirm({"confirmed": True, "changes": [change(group_b, who="self", role="work", currentness="current")]})
-
-    reopened_live = Store(source, key=b"s" * 32)
-    try:
-        # Trial B applies first cleanly.
-        assert apply_trial_to_live(trial_b, reopened_live) == {
-            "applied_groups": 1,
-            "live_vault_changed": True,
-        }
-        assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "work"
-
-        # Stale Trial A must be rejected rather than silently overwriting Trial B's live meaning.
-        with pytest.raises(BrokerError, match="Live vault changed"):
-            apply_trial_to_live(trial_a, reopened_live)
-        assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "work"
-
-        # A fresh trial snapshotted after Trial B sees revision 1 and can advance it to revision 2.
-        trial_c, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-c.db")
-        trial_d, _ = create_trial(source, provider=provider, destination=tmp_path / "trial-d.db")
-        try:
-            session_c = ReviewSession(trial_c)
-            group_c = session_c.state()["groups"][0]
-            session_c.confirm({"confirmed": True, "changes": [change(group_c, who="self", role="home", currentness="historical")]})
-
-            session_d = ReviewSession(trial_d)
-            group_d = session_d.state()["groups"][0]
-            session_d.confirm({"confirmed": True, "changes": [change(group_d, who="self", role="other", currentness="current")]})
-
-            assert apply_trial_to_live(trial_c, reopened_live) == {
-                "applied_groups": 1,
-                "live_vault_changed": True,
-            }
-            assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "home"
-
-            # Trial D saw baseline revision 1, which has now drifted to 2.
-            with pytest.raises(BrokerError, match="Live vault changed"):
-                apply_trial_to_live(trial_d, reopened_live)
-            assert Broker(reopened_live).list_profile_groups()[0]["confirmed_meaning"]["role"] == "home"
-        finally:
-            trial_c.db.close()
-            trial_d.db.close()
-    finally:
-        trial_a.db.close()
-        trial_b.db.close()
-        reopened_live.db.close()
+    trial, _ = create_trial(source, provider=provider, destination=tmp_path / "trial.db")
+    assert "context_revisions" not in trial.get("review-meta", "trial")
+    session = ReviewSession(trial)
+    group = session.state()["groups"][0]
+    for revision, role in enumerate(("home", "work"), start=1):
+        session.confirm({"confirmed": True, "changes": [change(group, role=role)]})
+        assert apply_trial_to_live(trial, live)["applied_groups"] == 1
+        saved = live.get("context", "bundle:review_" + group["id"])
+        assert saved["data"]["role"] == role
+        assert saved["revision"] == revision
+    trial.db.close()
+    live.db.close()
 
 
 def test_http_requires_capability_and_same_origin_and_disallows_rebinding():

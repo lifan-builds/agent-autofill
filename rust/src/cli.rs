@@ -6,13 +6,11 @@
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::broker::Broker;
 use crate::error::BrokerError;
-use crate::executable::{Executable, RUNNING};
 use crate::fill_server::{REQUEST_TIMEOUT_SECONDS, pair_browser, serve as serve_fill_server};
 use crate::keychain::{KeyringProvider, home_dir};
 use crate::local::{database_key_name, default_database_path};
@@ -97,7 +95,6 @@ fn classify_keychain_permission_state(
     os_status: Option<i32>,
 ) -> (&'static str, bool) {
     match (code, os_status) {
-        (Some("stale_binary_restart_required"), _) => ("restart_required", false),
         (Some("keychain_auth_failed"), _) | (_, Some(-25293)) => ("blocked_os_auth", false),
         (Some("keychain_request_cancelled"), _) | (_, Some(-128)) => ("denied", true),
         (Some("keychain_interaction_unavailable"), _) | (_, Some(-25308)) => ("needs_action", true),
@@ -347,9 +344,6 @@ pub fn build_status_snapshot(
             if let Some(s) = os_status {
                 kc.insert("os_status".into(), json!(s));
             }
-            if let BrokerError::CredentialStore(cs) = &err {
-                cs.add_replacement_details(&mut kc);
-            }
             Ok(json!({
                 "status": "needs-attention",
                 "task": task,
@@ -463,9 +457,6 @@ pub fn build_status_snapshot(
                     }
                     if let Some(s) = os_status {
                         obj.insert("os_status".into(), json!(s));
-                    }
-                    if let BrokerError::CredentialStore(cs) = &err {
-                        cs.add_replacement_details(&mut obj);
                     }
                     obj.insert("executable".into(), json!(exe_path));
                     obj.insert("runtime".into(), json!("rust"));
@@ -689,7 +680,6 @@ fn read_existing_item(backend: &dyn crate::keychain::KeychainBackend) -> Result<
     match backend.get_password(DEFAULT_SERVICE, VAULT_ACCOUNT) {
         Ok(Some(item)) if !item.is_empty() => Ok(()),
         Ok(_) => Err("Existing vault item missing or empty. Nothing was created."),
-        Err(err) if err.replacement.is_some() => Err("Executable replaced. Restart Agent Autofill."),
         Err(err) => match err.os_status {
             Some(-128) => Err("Keychain request cancelled."),
             Some(-25293) => Err("Keychain access denied. Check the requesting executable."),
@@ -751,9 +741,6 @@ fn verify_in_fresh_process(path: &std::path::Path, original: &std::fs::Metadata)
 }
 
 pub fn run_cli(args: Vec<String>) -> i32 {
-    if let Ok(exe) = std::env::current_exe().and_then(Executable::snapshot) {
-        let _ = RUNNING.set(exe);
-    }
     let mut db: Option<String> = None;
     let mut idx = 1usize;
 
@@ -895,12 +882,8 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                 }
             }
             let mut target = ServerTarget::lazy(profile, db, key_name, service, None);
-            // StdinLock buffers internally. Only serve_io may read ahead across an exec.
-            let result = io::stdin().as_fd().try_clone_to_owned().and_then(|fd| {
-                serve_io(std::fs::File::from(fd), io::stdout().lock(), &mut target)
-            });
-            if let Err(err) = result {
-                eprintln!("server I/O error: {err}");
+            if let Err(err) = serve_io(io::stdin().lock(), io::stdout().lock(), &mut target) {
+                eprintln!("MCP server stopped: {err}");
                 return 1;
             }
             0

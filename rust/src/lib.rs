@@ -9,8 +9,6 @@ pub mod context_memory;
 pub mod email_adapter;
 pub mod email_mime;
 pub mod error;
-#[cfg(unix)]
-mod executable;
 pub mod fernet;
 pub mod fill_server;
 pub mod form_classify;

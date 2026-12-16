@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -12,6 +13,11 @@ if TYPE_CHECKING:
     from .local import LocalConnection, connect_service
     from .messages_adapter import MacMessagesAdapter
     from .service import AuthorizationError, Broker, BrokerError, CredentialUseError
+
+try:
+    __version__ = version("agent-autofill")
+except PackageNotFoundError:
+    __version__ = "uninstalled"
 
 ATTRIBUTION = "Based on Agent Autofill by lifan-builds (https://github.com/lifan-builds/agent-autofill)"
 

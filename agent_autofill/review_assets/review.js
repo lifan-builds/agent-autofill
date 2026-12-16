@@ -33,7 +33,7 @@ function parseBatch(text, letters) {
 function draftChoice(group, previous, patch) {
   const next = {...previous, ...patch};
   if (group.reviewed && ["who","role","currentness"].every(k => next[k] === group[k])) return null;
-  return {id:group.id,revision:group.revision,who:next.who,role:next.role,currentness:next.currentness};
+  return {id:group.id,who:next.who,role:next.role,currentness:next.currentness};
 }
 if (typeof module !== "undefined") module.exports = {parseBatch, draftChoice};
 if (typeof document !== "undefined") startReview();

@@ -130,37 +130,6 @@ def _print_tty_star_hint(stream: Any = None) -> None:
         print("Star on GitHub: https://github.com/lifan-builds/agent-autofill", file=target)
 
 
-def _maybe_print_tty_update_notice(stream: Any = None) -> bool:
-    target = sys.stderr if stream is None else stream
-    if not getattr(target, "isatty", lambda: False)():
-        return False
-    from .update import get_update_status, mark_update_notified, parse_version_tuple
-
-    upd = get_update_status(cached_only=True)
-    if (
-        upd.auto_updated_to
-        and parse_version_tuple(upd.auto_updated_to) > parse_version_tuple(upd.current_version)
-    ):
-        if not upd.should_notify:
-            return False
-        print(
-            f"agent-autofill auto-updated to v{upd.auto_updated_to} in the background. "
-            f"{upd.mcp_reload_hint}",
-            file=target,
-        )
-        mark_update_notified(upd.auto_updated_to)
-        return True
-    if not (upd.should_notify and upd.latest_version):
-        return False
-    print(
-        f"Update available: agent-autofill {upd.current_version} -> {upd.latest_version} "
-        f"· {upd.upgrade_command}",
-        file=target,
-    )
-    mark_update_notified(upd.latest_version)
-    return True
-
-
 def _print_update_result(result: dict[str, Any]) -> None:
     if result.get("check_only"):
         current = result.get("current_version", "unknown")
@@ -172,12 +141,12 @@ def _print_update_result(result: dict[str, Any]) -> None:
         elif latest:
             print(f"agent-autofill {current} is up to date (latest: {latest}, install: {kind}).")
         else:
-            print(f"agent-autofill {current} (install: {kind}); could not reach release metadata.")
+            print(f"Could not check for updates. Installed version is {current} ({kind}).")
         return
 
     if result.get("action_required"):
-        print(result.get("message", f"Upgrade with: {result['upgrade_command']}"))
-        print(f"Upgrade: {result['upgrade_command']}")
+        print(f"Upgrade with {result['upgrade_command']}")
+        return
     elif result.get("ok"):
         print(f"agent-autofill updated ({result.get('install_kind', 'unknown')}).")
     else:
@@ -1679,22 +1648,7 @@ _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    suppress_notice = (
-        args.command in {"update", "serve", "fill-server", "inbox-web", "review"}
-        or bool(getattr(args, "json", False))
-    )
-    if args.command != "update":
-        from .update import (
-            maybe_sync_installed_integrations_on_version_change,
-            start_background_update_check,
-        )
-
-        maybe_sync_installed_integrations_on_version_change()
-        start_background_update_check()
-    rc = _dispatch(parser, args)
-    if rc == 0 and not suppress_notice:
-        _maybe_print_tty_update_notice()
-    return rc
+    return _dispatch(parser, args)
 
 
 def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:

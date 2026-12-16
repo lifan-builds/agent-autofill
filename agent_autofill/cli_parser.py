@@ -5,10 +5,9 @@
 from __future__ import annotations
 
 import argparse
-from importlib.metadata import version
 from pathlib import Path
 
-from . import ATTRIBUTION
+from . import ATTRIBUTION, __version__
 from .form_policy import CONFIRMATION_MODES
 
 class _MarkExplicitAction(argparse.Action):
@@ -34,7 +33,7 @@ def _parser() -> argparse.ArgumentParser:
             "  %(prog)s demo                  try the UI with synthetic data\n"
             "  %(prog)s data                  see what is stored (metadata only)\n"
             "  %(prog)s access                review agent access and grants\n"
-            "  %(prog)s update                check for updates or upgrade\n\n"
+            "  %(prog)s update --check        check for a newer release\n\n"
             "Chrome seed:\n"
             "  %(prog)s chrome profiles       show the Default profile only\n"
             "  %(prog)s chrome import         review/import Default profile data\n\n"
@@ -45,7 +44,7 @@ def _parser() -> argparse.ArgumentParser:
         "--version",
         action="version",
         version=(
-            f"agent-autofill {version('agent-autofill')}\n{ATTRIBUTION}\n"
+            f"agent-autofill {__version__}\n{ATTRIBUTION}\n"
             "License: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)"
         ),
     )

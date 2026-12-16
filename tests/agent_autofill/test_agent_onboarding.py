@@ -2,6 +2,7 @@
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import io
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from agent_autofill.service import BrokerError
 
 
 def proposed(group, **meanings):
-    return {"id": group["id"], "revision": group["revision"], **meanings}
+    return {"id": group["id"], **meanings}
 
 
 def profiles(store):
@@ -60,8 +61,23 @@ def test_proposal_survives_session_restart_and_needs_exact_confirmation():
     assert resumed.confirm(proposal["proposal_id"], approved=True)["saved_groups"] == 1
     assert profiles(store) == before
     assert not any(r["kind"] == "preference" for r in resumed.review.memory._rows())
-    with pytest.raises(BrokerError, match="changed"):
+    with pytest.raises(BrokerError, match="Unknown proposal"):
         resumed.confirm(proposal["proposal_id"], approved=True)
+
+
+def test_approval_and_proposal_removal_commit_together():
+    store = sample_trial()
+    session = AgentOnboarding(store)
+    group = session.inspect()["groups"][0]
+    proposal = session.propose({"changes": [proposed(group, who="self")]})
+    store.db.execute(
+        "create trigger fail_delete before delete on kv when old.namespace='review-proposal' "
+        "begin select raise(abort,'synthetic failure'); end"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic failure"):
+        session.confirm(proposal["proposal_id"], approved=True)
+    assert store.count("context") == 0
+    assert store.count("review-proposal") == 1
 
 
 def test_changed_source_rejects_whole_batch():

@@ -9,10 +9,9 @@ import os
 import sys
 from collections.abc import Callable
 from importlib import import_module
-from importlib.metadata import version
 from typing import Any
 
-from . import ATTRIBUTION
+from . import ATTRIBUTION, __version__
 from .catalog import ROUTER, TOOLS, TOOLS_BY_NAME, core_tools
 from .local import LocalConnection, connect_service, default_database_path
 from .permissions import classify_keychain_error
@@ -22,12 +21,6 @@ from .storage import (
     KeyringProvider,
     Store,
     macos_keychain_non_interactive,
-)
-from .update import (
-    get_update_status,
-    maybe_sync_installed_integrations_on_version_change,
-    parse_version_tuple,
-    start_background_update_check,
 )
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
@@ -49,25 +42,6 @@ def __getattr__(name: str) -> Any:
     value = getattr(import_module(module_name, __package__), attr_name)
     globals()[name] = value
     return value
-
-
-def _initialize_update_instructions() -> str | None:
-    upd = get_update_status(cached_only=True)
-    start_background_update_check()
-    if (
-        upd.auto_updated_to
-        and parse_version_tuple(upd.auto_updated_to) > parse_version_tuple(upd.current_version)
-    ):
-        return (
-            f"agent-autofill auto-updated to v{upd.auto_updated_to} in the background. "
-            f"{upd.mcp_reload_hint}"
-        )
-    if upd.update_available and upd.latest_version:
-        return (
-            f"Update available for agent-autofill: {upd.current_version} -> {upd.latest_version}. "
-            f"Upgrade with `{upd.upgrade_command}`. {upd.mcp_reload_hint}"
-        )
-    return None
 
 
 def _invoke_bound(
@@ -248,7 +222,6 @@ def main(argv=None):
     )
     parser.add_argument("--profile", choices=("core", "full"), default="core")
     args = parser.parse_args(argv)
-    maybe_sync_installed_integrations_on_version_change()
     connection = None
     broker = None
     keyring_provider: KeyringProvider | None = None
@@ -359,7 +332,7 @@ def main(argv=None):
                 if name.startswith("notifications/"):
                     continue
                 if name == "initialize":
-                    init_result = {
+                    result = {
                         "protocolVersion": "2025-06-18",
                         "capabilities": {
                             "tools": {"listChanged": False},
@@ -369,13 +342,9 @@ def main(argv=None):
                         "serverInfo": {
                             "name": "agent-autofill",
                             "title": ATTRIBUTION,
-                            "version": version("agent-autofill"),
+                            "version": __version__,
                         },
                     }
-                    update_instructions = _initialize_update_instructions()
-                    if update_instructions:
-                        init_result["instructions"] = update_instructions
-                    result = init_result
                 elif name == "ping":
                     result = {}
                 elif name == "tools/list":

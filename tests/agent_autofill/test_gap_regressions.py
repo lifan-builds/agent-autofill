@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_autofill import cli, server
+from agent_autofill import __version__, cli, server
 from agent_autofill.form_memory import profile_group_id
 from agent_autofill.imap_adapter import IMAPEmailAdapter
 from agent_autofill.models import EmailMessage
@@ -184,7 +184,8 @@ def test_inventory_paging_grouping_and_mapping_beyond_100():
 
 def test_installation_identity_present_even_when_keychain_fails():
     identity = _installation_status()
-    assert len(identity["build"]) == 16
+    assert identity["version"] == __version__
+    assert "build" not in identity
     assert identity["package_path"].endswith("agent_autofill")
     assert identity["resolved_python"]
     assert _startup_failure_snapshot(RuntimeError("Unavailable"))["installation"] == identity

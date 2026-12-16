@@ -7,13 +7,12 @@ depends only on metadata APIs and read-only source presence checks; sensitive
 record values never enter a status snapshot.
 """
 
-import hashlib
 import sys
 from datetime import UTC, datetime, timedelta
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, cast
 
+from . import __version__
 from .chrome import ChromeImportError, default_profile
 from .form_policy import get_form_submission_policy
 from .messages_adapter import (
@@ -33,23 +32,13 @@ from .permissions import (
 )
 from .service import Broker
 from .storage import CredentialStoreError, macos_keychain_non_interactive
-from .update import get_update_status, parse_version_tuple
+from .update import get_update_status
 
 
 def _installation_status() -> dict[str, str]:
-    root = Path(__file__).resolve().parent
-    digest = hashlib.sha256()
-    for path in sorted(root.glob("*.py")):
-        digest.update(path.name.encode())
-        digest.update(path.read_bytes())
-    try:
-        package_version = version("agent-autofill")
-    except PackageNotFoundError:
-        package_version = "uninstalled"
     return {
-        "version": package_version,
-        "build": digest.hexdigest()[:16],
-        "package_path": str(root),
+        "version": __version__,
+        "package_path": str(Path(__file__).resolve().parent),
         "python_executable": sys.executable,
         "resolved_python": str(Path(sys.executable).resolve()),
     }
@@ -222,7 +211,7 @@ def _startup_failure_snapshot(
     return {
         "status": "needs-attention",
         "installation": _installation_status(),
-        "update": get_update_status(cached_only=True).to_dict(),
+        "update": get_update_status(),
         "broker": {
             "status": "unavailable",
             "summary": "The encrypted local broker could not be opened",
@@ -568,7 +557,7 @@ def _status_snapshot(
     return {
         "task": task,
         "installation": _installation_status(),
-        "update": get_update_status().to_dict(),
+        "update": get_update_status(),
         "readiness_scope": "Local prerequisites only; the task still needs authorized access",
         "status": status,
         "next_action": attention[0]
@@ -616,28 +605,12 @@ def _print_status(
     print(f"{title}: {snapshot['status']}")
     installation = snapshot.get("installation")
     if isinstance(installation, dict):
-        print(f"Installation: {installation['version']} build {installation['build']}")
+        print(f"Installation: {installation['version']}")
         print(f"Package: {installation['package_path']}")
         print(f"Python: {installation['python_executable']} -> {installation['resolved_python']}")
     update = snapshot.get("update")
     if isinstance(update, dict):
-        auto_updated_to = update.get("auto_updated_to")
-        current_ver = update.get("current_version")
-        if (
-            isinstance(auto_updated_to, str)
-            and auto_updated_to
-            and parse_version_tuple(auto_updated_to) > parse_version_tuple(str(current_ver or ""))
-        ):
-            print(
-                f"Update: auto-updated to v{auto_updated_to} in the background "
-                f"({update.get('mcp_reload_hint', '')})"
-            )
-        elif update.get("update_available") and update.get("latest_version"):
-            print(
-                "Update: "
-                f"{update['current_version']} -> {update['latest_version']} available "
-                f"({update['upgrade_command']})"
-            )
+        print(f"Check for updates with {update['check_command']}")
     print(f"Next action: {snapshot['next_action']}")
     print("Summary is metadata-only; stored values and secrets are omitted.")
     broker = cast(dict[str, Any], snapshot["broker"])

@@ -8,7 +8,7 @@ use agent_autofill_rs::local::connect_service;
 use agent_autofill_rs::mcp::{ServerTarget, handle_jsonrpc_line, serve_io, tools_catalog};
 use agent_autofill_rs::storage::Store;
 use serde_json::{Value, json};
-use std::io::{Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,6 +16,36 @@ use std::thread;
 
 fn rpc(target: &mut ServerTarget, req: Value) -> Value {
     handle_jsonrpc_line(&req.to_string(), target).expect("expected jsonrpc response")
+}
+
+#[test]
+fn replaced_server_finishes_the_request_and_exits_for_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("server");
+    let next = dir.path().join("next");
+    std::fs::copy(env!("CARGO_BIN_EXE_agent-autofill-rs"), &server).unwrap();
+    let mut child = Command::new(&server)
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    for id in 1..=2 {
+        if id == 2 {
+            std::fs::write(&next, b"replacement").unwrap();
+            std::fs::rename(&next, &server).unwrap();
+        }
+        writeln!(input, "{}", json!({"id": id, "method": "ping"})).unwrap();
+        let reply: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], id);
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Restart the MCP server"));
 }
 
 fn call_tool(target: &mut ServerTarget, id: i64, name: &str, args: Value) -> Value {

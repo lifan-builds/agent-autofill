@@ -12,13 +12,11 @@ test('explicit batch meanings draft without adding defaults', () => {
   assert.equal(result.proposals[2].currentness,'historical');
 });
 test('historical choices preserve known ownership and stale meanings can be reconfirmed', () => {
-  const group={id:'A',revision:'one',who:'self',role:'home',currentness:'current',reviewed:true};
+  const group={id:'A',who:'self',role:'home',currentness:'current',reviewed:true};
   assert.equal(draftChoice(group,group,{}),null);
   assert.equal(draftChoice({...group,reviewed:false},group,{}).who,'self');
   const choice=draftChoice(group,group,parseBatch('A is old',['A']).proposals[0]);
-  assert.equal(choice.role,'home');
-  assert.equal(choice.who,'self');
-  assert.equal(choice.currentness,'historical');
+  assert.deepEqual(choice,{id:'A',who:'self',role:'home',currentness:'historical'});
 });
 test('unspecified currentness remains unknown', () => {
   assert.equal(parseBatch('A is my home',['A']).proposals[0].currentness,'unknown');

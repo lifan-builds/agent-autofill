@@ -25,7 +25,7 @@ The host reasons about the data and prepares an exact meaning proposal with
 `--propose` (JSON on stdin). It can ask a combined question: “Is this your
 current home, and may I remember that meaning for this group in the trial?”
 One direct affirmative answer suffices. `--confirm PROPOSAL_ID --approved`
-saves only that frozen proposal, checking source and meaning revisions again.
+saves the proposal once if the displayed fields and prior meanings still match.
 The approval flag is the host's assertion, not proof of human consent.
 Corrections need a revised proposal; use once or uncertainty saves nothing.
 
@@ -100,8 +100,9 @@ Someone else's records receive a separate subject ID for each source group.
 Matching names or addresses never merge people automatically. Conflicting field
 meanings or incompatible scopes are held for closer review. A changed profile
 value invalidates the old review; it can be reconfirmed after seeing the current
-data. Revision checks bind confirmation to the displayed facts and prior meaning,
-including changes racing with the save operation.
+data. Applying a trial to the live vault requires separate approval. The
+profile fields must still match the snapshot. The approved meanings replace
+any earlier meanings for those groups.
 
 The trial creates only internal, short-lived write grants needed for the exact
 selected groups. It never adds an agent or grant to the live vault. The browser

@@ -8,8 +8,6 @@ ephemeral; trial data and confirmed meanings use the existing encrypted store.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import secrets
 import sqlite3
@@ -49,37 +47,16 @@ def create_trial(source=None, *, provider=None, destination=None):
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("pragma query_only=on")
         rows = connection.execute("select key,value from kv where namespace='profile'").fetchall()
-        context_rows = connection.execute(
-            "select key,value from kv where namespace='context' and key like 'bundle:%'"
-        ).fetchall()
     decoder = Store(key=key)
     try:
         records = [("profile", fid, decoder._open(value)) for fid, value in rows]
-        context_revisions = {}
-        for cid, value in context_rows:
-            decoded = decoder._open(value)
-            if isinstance(decoded, dict):
-                revision = decoded.get("revision", 0)
-                if isinstance(revision, int) and not isinstance(revision, bool):
-                    context_revisions[cid] = revision
     finally:
         decoder.db.close()
     trial = Store(destination, key_provider=provider, key_name=database_key_name(destination))
-    trial.put_many(
-        records
-        + [
-            (
-                "review-meta",
-                "trial",
-                {
-                    "kind": MARKER,
-                    "created_at": now_iso(),
-                    "source": "profile snapshot",
-                    "context_revisions": context_revisions,
-                },
-            )
-        ]
-    )
+    records.append(("review-meta", "trial", {
+        "kind": MARKER, "created_at": now_iso(), "source": "profile snapshot",
+    }))
+    trial.put_many(records)
     return trial, destination
 
 
@@ -123,8 +100,6 @@ def apply_trial_to_live(trial_store: Store, live_store: Store) -> dict:
         raise ValueError("apply_trial_to_live requires an isolated trial")
     if (live_store.get("review-meta", "trial") or {}).get("kind") == MARKER:
         raise ValueError("destination cannot be an isolated trial")
-    raw_baseline = trial_meta.get("context_revisions")
-    baseline_revisions = raw_baseline if isinstance(raw_baseline, dict) else {}
     session = ReviewSession(trial_store)
     bundles = [
         row
@@ -156,21 +131,6 @@ def apply_trial_to_live(trial_store: Store, live_store: Store) -> dict:
                 expected.append(("profile", fid, live_profile))
         key = f"bundle:{row['id']}"
         live_current = live_store.get("context", key)
-        if key in baseline_revisions:
-            expected_baseline = baseline_revisions[key]
-            if (
-                live_current is None
-                or not isinstance(expected_baseline, int)
-                or isinstance(expected_baseline, bool)
-                or live_current.get("revision") != expected_baseline
-            ):
-                raise BrokerError(
-                    "Live vault changed since the trial snapshot. Create a new snapshot and review again."
-                )
-        elif live_current is not None:
-            raise BrokerError(
-                "Live vault changed since the trial snapshot. Create a new snapshot and review again."
-            )
         expected.append(("context", key, live_current))
         next_revision = ((live_current or {}).get("revision", 0)) + 1
         timestamp = now_iso()
@@ -211,14 +171,11 @@ class ReviewSession:
         self.broker.create_agent(AGENT)
         self.broker.enable_trusted_local(AGENT)
         self.memory = ContextMemory(self.broker)
-        self.signing_key = secrets.token_bytes(32)
 
     def _group(self, group, index):
         fid_list = group["field_ids"]
         originals = {fid: self.store.get("profile", fid) for fid in fid_list}
         values = self.broker.request_profile_fields(AGENT, fid_list, ORIGIN, PURPOSE, group_id=group["group_id"])
-        if any(originals[fid] is None or values[fid]["value"] != originals[fid]["value"] or self.store.get("profile", fid) != originals[fid] for fid in fid_list):
-            raise BrokerError("A group changed. Reload and review before saving again.")
         mapping, fields, repeated = {}, [], False
         for position, fid in enumerate(fid_list):
             record = self.broker._profile_defaults(fid, originals[fid])
@@ -232,7 +189,6 @@ class ReviewSession:
         bid = "review_" + group["group_id"]
         current = self.store.get("context", f"bundle:{bid}")
         data = (current or {}).get("data", {})
-        revision = hmac.new(self.signing_key, json.dumps([originals, current], sort_keys=True).encode(), hashlib.sha256).hexdigest()
         origins = [{_normalize_origin(value, "origin") for value in item.get("allowed_origins", [])}
                    for item in originals.values() if item.get("allowed_origins")]
         purposes = [set(item["allowed_purposes"]) for item in originals.values() if item.get("allowed_purposes")]
@@ -245,28 +201,28 @@ class ReviewSession:
         who = "self" if subject == "self" else "unknown" if subject == "unknown" else "other"
         public = {"id": group["group_id"], "letter": _letter(index), "fields": fields,
                   "who": who, "role": data.get("role", "unknown"),
-                  "currentness": data.get("currentness", "unknown"), "revision": revision,
+                  "currentness": data.get("currentness", "unknown"),
                   "reviewed": current is not None and self.memory._fresh(current), "blocked": blocked,
                   "has_address": bool(set(mapping) & {"street", "city", "state", "postcode", "country"}), "has_contact": bool(set(mapping) & {"email", "phone", "full_name"})}
         origin = current["target_origin"] if current else min(common_origins) if common_origins else ORIGIN
         purpose = current["purpose"] if current else min(common_purposes) if common_purposes else PURPOSE
-        return public, mapping, current, origin, purpose, originals
+        return public, mapping, current, origin, purpose
 
     def state(self):
         groups = [self._group(group, index)[0] for index, group in enumerate(self.broker.list_profile_groups())]
         return {"source": self.store.get("review-meta", "trial")["source"], "groups": groups,
                 "field_count": self.store.count("profile"), "reviewed_count": sum(group["reviewed"] for group in groups)}
 
-    def confirm(self, payload):
+    def confirm(self, payload, *, preview=None, proposal_id=None):
         if not isinstance(payload, dict) or set(payload) != {"confirmed", "changes"} or payload["confirmed"] is not True:
             raise BrokerError("Review the exact changes before confirming.")
         changes = payload["changes"]
         if not isinstance(changes, list) or not 1 <= len(changes) <= 100:
             raise BrokerError("Choose between 1 and 100 groups.")
         groups = {group["group_id"]: (group, i) for i, group in enumerate(self.broker.list_profile_groups())}
-        puts, expected, audits, seen = [], [], [], set()
+        puts, audits, seen = [], [], set()
         for change in changes:
-            if not isinstance(change, dict) or set(change) != {"id", "revision", *CHOICES}:
+            if not isinstance(change, dict) or set(change) != {"id", *CHOICES}:
                 raise BrokerError("Only group meanings can be changed here.")
             gid = change["id"]
             if not isinstance(gid, str) or gid not in groups or gid in seen:
@@ -275,13 +231,15 @@ class ReviewSession:
             for key, options in CHOICES.items():
                 if not isinstance(change[key], str) or change[key] not in options:
                     raise BrokerError("Choose a listed meaning or leave it unknown.")
-            public, fields, current, origin, purpose, originals = self._group(*groups[gid])
+            public, fields, current, origin, purpose = self._group(*groups[gid])
             if public["blocked"]:
                 raise BrokerError(public["blocked"])
-            if not isinstance(change["revision"], str) or not hmac.compare_digest(
-                public["revision"].encode("utf-8"), change["revision"].encode("utf-8")
-            ):
-                raise BrokerError("A group changed since you reviewed it. Reload and review the current version.")
+            if preview is not None:
+                shown = preview[gid]
+                if shown["recognize"] != public["fields"] or any(
+                    shown["before"][key] != public[key] for key in CHOICES
+                ):
+                    raise BrokerError("The group changed since the proposal. Review it again.")
             # These short-lived grants exist only inside the isolated trial.
             for fid in fields.values():
                 self.broker.grant(AGENT, "profile.write", fid, origin, purpose)
@@ -289,19 +247,15 @@ class ReviewSession:
             subject = f"other:{gid}" if who == "other" else who
             data = {"fields": fields, "subject": subject, "role": role, "currentness": status,
                     "title": f"{'Your' if who == 'self' else 'Another person’s' if who == 'other' else 'Unassigned'} {role if role != 'unknown' else 'details'}"}
-            staged, checks, audit, _ = self.memory._prepare_write(
+            staged, _, audit, _ = self.memory._prepare_write(
                 AGENT, kind="bundle", record_id="review_" + gid, data=data,
                 expected_revision=(current or {}).get("revision", 0), target_origin=origin,
                 purpose=purpose, confirmed=True, shared=True,
             )
             puts.extend(staged)
-            expected.extend(("profile", fid, record) for fid, record in originals.items())
-            expected.extend(checks)
             audits.append(audit)
-        try:
-            self.store.apply_changes(puts, [], expected=expected, audits=audits)
-        except ValueError:
-            raise BrokerError("A group changed. Reload and review before saving again.") from None
+        deletes = [("review-proposal", proposal_id)] if proposal_id is not None else []
+        self.store.apply_changes(puts, deletes, audits=audits)
         return {"saved": len(seen), "state": self.state()}
 
 
