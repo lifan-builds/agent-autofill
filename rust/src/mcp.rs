@@ -5,12 +5,14 @@
 
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, LazyLock};
 
 use crate::broker::Broker;
 use crate::email_adapter::build_saved_email_adapter;
-use crate::error::BrokerError;
+use crate::error::{BrokerError, CredentialStoreError};
+use crate::executable::{Executable, RUNNING};
 use crate::keychain::KeyringProvider;
 use crate::local::{LocalConnection, connect_service, database_key_name, default_database_path};
 use crate::messages_adapter::MacMessagesAdapter;
@@ -807,6 +809,7 @@ pub fn register_connections(
                 };
                 let secret = match kr.get_secret(sname) {
                     Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+                    Err(err) if err.is_stale_binary() => return Err(err),
                     _ => {
                         broker.mark_email_unavailable(&source_id);
                         continue;
@@ -853,6 +856,7 @@ pub enum ServerTarget {
         key_name: Option<String>,
         service: Option<String>,
         keyring: Option<Arc<KeyringProvider>>,
+        restart_required: Option<(u64, u64)>,
         active_keyring: Option<Arc<KeyringProvider>>,
         opened_conn: Option<Box<LocalConnection>>,
         opened_broker: Option<Box<Broker>>,
@@ -880,6 +884,7 @@ impl ServerTarget {
             key_name,
             service,
             keyring,
+            restart_required: None,
             active_keyring: None,
             opened_conn: None,
             opened_broker: None,
@@ -893,6 +898,38 @@ impl ServerTarget {
         Self::Direct {
             broker: Box::new(broker),
             bound_identity,
+        }
+    }
+
+    fn reload_if_replaced(&mut self, exe: &Executable) {
+        // Only the CLI's lazy, disk-backed connections can be rebuilt from argv.
+        let Self::Lazy {
+            keyring: None,
+            restart_required,
+            opened_conn,
+            opened_broker,
+            active_keyring,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if restart_required.is_none()
+            && let Some(disk) = exe.replacement()
+        {
+            let broker = opened_broker
+                .as_deref()
+                .or_else(|| opened_conn.as_ref().map(|c| &c.broker));
+            if broker.is_some_and(|b| {
+                b.store().db_path().is_none() || b.email_adapters.values().any(|a| !a.can_reload())
+            }) {
+                return;
+            }
+            *opened_conn = None;
+            *opened_broker = None;
+            *active_keyring = None;
+            exe.reexec(&disk);
+            *restart_required = Some((exe.ino, disk.ino()));
         }
     }
 
@@ -926,6 +963,13 @@ impl ServerTarget {
         } else {
             (name, args)
         };
+        if let Self::Lazy {
+            restart_required: Some((running, disk)),
+            ..
+        } = self
+        {
+            return Err(CredentialStoreError::stale_binary(*running, *disk, None).into());
+        }
         #[cfg(target_os = "macos")]
         let _keychain_lock = crate::keychain::MacOsKeychain::disable_user_interaction()?;
         let (broker, bound) = self.ensure_broker()?;
@@ -971,7 +1015,6 @@ impl ServerTarget {
                     .map(|(a, t)| (a.as_str(), t.as_str())),
             )),
             Self::Lazy {
-                profile: _,
                 db,
                 key_name,
                 service,
@@ -982,6 +1025,7 @@ impl ServerTarget {
                 connection_fingerprint,
                 managed_email_ids,
                 managed_message_ids,
+                ..
             } => {
                 if opened_conn.is_none() && opened_broker.is_none() {
                     if let Some(svc) = service.as_deref() {
@@ -1190,6 +1234,14 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                 if let Some(status) = e.os_status {
                     err_obj.insert("os_status".into(), json!(status));
                 }
+                if e.replacement.is_some() {
+                    // JSON-RPC reserves error.code for the numeric protocol error.
+                    let mut data = Map::new();
+                    data.insert("code".into(), json!(e.code));
+                    data.insert("next_action".into(), json!(e.next_action));
+                    e.add_replacement_details(&mut data);
+                    err_obj.insert("data".into(), Value::Object(data));
+                }
             }
             Some(json!({
                 "jsonrpc": "2.0",
@@ -1200,20 +1252,26 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
     }
 }
 
-pub fn serve_io<R: BufRead, W: Write>(
+pub fn serve_io<R: Read, W: Write>(
     reader: R,
     mut writer: W,
     target: &mut ServerTarget,
 ) -> std::io::Result<()> {
-    for line_res in reader.lines() {
-        let line = line_res?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(resp) = handle_jsonrpc_line(&line, target) {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        if !line.trim().is_empty()
+            && let Some(resp) = handle_jsonrpc_line(&line, target)
+        {
             serde_json::to_writer(&mut writer, &resp)?;
             writer.write_all(b"\n")?;
             writer.flush()?;
+        }
+        line.clear();
+        if reader.buffer().is_empty()
+            && let Some(exe) = RUNNING.get()
+        {
+            target.reload_if_replaced(exe);
         }
     }
     Ok(())
@@ -1222,13 +1280,94 @@ pub fn serve_io<R: BufRead, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::CredentialStoreError;
     use crate::keychain::{DEFAULT_SERVICE, KeychainBackend, VAULT_ACCOUNT};
     #[cfg(target_os = "macos")]
     use security_framework::os::macos::keychain::SecKeychain;
     use zeroize::Zeroizing;
 
     struct Denied(i32);
+
+    #[test]
+    fn reload_preserves_injected_state_and_unsaved_token_rotations() {
+        use crate::email_adapter::{GmailEmailAdapter, OAuthTokenProvider};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server");
+        std::fs::write(&path, b"original").unwrap();
+        let exe = Executable::snapshot(path.clone()).unwrap();
+        let next = dir.path().join("next");
+        std::fs::write(&next, b"replacement").unwrap();
+        std::fs::rename(next, path).unwrap();
+
+        let provider = KeyringProvider::with_backend(DEFAULT_SERVICE, Arc::new(Denied(-25293)));
+        let mut target =
+            ServerTarget::lazy(Profile::Core, None, None, None, Some(Arc::new(provider)));
+        target.reload_if_replaced(&exe);
+        assert!(matches!(
+            target,
+            ServerTarget::Lazy {
+                keyring: Some(_),
+                restart_required: None,
+                ..
+            }
+        ));
+
+        let fail_first_save = AtomicBool::new(true);
+        let oauth = OAuthTokenProvider::from_keychain_secret_with_http(
+            br#"{"version":1,"provider":"google","client_id":"test","refresh_token":"old"}"#,
+            Some(Arc::new(move |_| {
+                if fail_first_save.swap(false, Ordering::SeqCst) {
+                    return Err(CredentialStoreError::stale_binary(1, 2, Some(-25293)).into());
+                }
+                Ok(())
+            })),
+            None,
+            Some(Arc::new(|_, _, _| {
+                Ok(json!({"access_token": "test", "refresh_token": "rotated"}))
+            })),
+        )
+        .unwrap();
+        let oauth = Arc::new(oauth);
+        assert!(
+            oauth
+                .get_access_token()
+                .is_err_and(|err| err.is_stale_binary())
+        );
+        let adapter = GmailEmailAdapter::new(
+            "fixture".into(),
+            "test@example.com".into(),
+            oauth.clone(),
+            "INBOX".into(),
+        );
+        let store = Store::open_with_key(&dir.path().join("test.db"), &[1; 32]).unwrap();
+        let mut broker = Broker::new(store).unwrap();
+        broker
+            .register_email_adapter("fixture", Arc::new(adapter), None)
+            .unwrap();
+        let mut target = ServerTarget::lazy(Profile::Core, None, None, None, None);
+        if let ServerTarget::Lazy { opened_broker, .. } = &mut target {
+            *opened_broker = Some(Box::new(broker));
+        }
+        target.reload_if_replaced(&exe);
+        assert!(matches!(
+            target,
+            ServerTarget::Lazy {
+                opened_broker: Some(_),
+                ..
+            }
+        ));
+        oauth.get_access_token().unwrap();
+        target.reload_if_replaced(&exe);
+        assert!(matches!(
+            target,
+            ServerTarget::Lazy {
+                opened_broker: None,
+                restart_required: Some(_),
+                ..
+            }
+        ));
+    }
 
     impl KeychainBackend for Denied {
         fn get_password(

@@ -8,9 +8,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 cd "$ROOT_DIR/rust"
-cargo build --release --locked 2>/dev/null || cargo build --release
+cargo build --release --locked
 
 BIN="$ROOT_DIR/rust/target/release/agent-autofill-rs"
+if [[ "$(uname -s)" == Darwin ]]; then
+  codesign -f -s "${AGENT_AUTOFILL_CODESIGN_IDENTITY:--}" \
+    --identifier com.lifanbuilds.agent-autofill-rs "$BIN"
+fi
 echo "Built $BIN ($(du -h "$BIN" | awk '{print $1}'))"
 "$BIN" --version
 

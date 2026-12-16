@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path, PurePosixPath
+
+from bump_version import version_changes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,10 +102,9 @@ def main() -> int:
         if "ATTRIBUTION.md" not in head:
             errors.append(f"Missing Section 7 ATTRIBUTION.md notice: {rel}")
 
-    # 3. Manifest metadata and version alignment between pyproject.toml and server.json
+    # 3. Manifest metadata and version alignment with pyproject.toml
     pyproject_version = ""
     pyproject_path = ROOT / "pyproject.toml"
-    server_path = ROOT / "server.json"
     if pyproject_path.is_file():
         pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         project = pyproject.get("project", {})
@@ -122,19 +122,11 @@ def main() -> int:
     else:
         errors.append("Missing pyproject.toml")
 
-    if server_path.is_file():
-        server = json.loads(server_path.read_text(encoding="utf-8"))
-        server_version = str(server.get("version", ""))
-        if pyproject_version and server_version != pyproject_version:
-            errors.append(
-                f"Version mismatch: pyproject.toml={pyproject_version} vs server.json={server_version}"
-            )
-        for idx, pkg in enumerate(server.get("packages", [])):
-            pkg_ver = str(pkg.get("version", ""))
-            if pyproject_version and pkg_ver != pyproject_version:
-                errors.append(
-                    f"Version mismatch: pyproject.toml={pyproject_version} vs server.json packages[{idx}].version={pkg_ver}"
-                )
+    try:
+        for path in version_changes(pyproject_version):
+            errors.append(f"Version mismatch: {path} does not match pyproject.toml {pyproject_version}")
+    except (OSError, ValueError) as error:
+        errors.append(str(error))
 
     if errors:
         for err in errors:

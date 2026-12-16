@@ -16,6 +16,9 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.sdist.outputs.version }}
+      sha256: ${{ steps.sdist.outputs.sha256 }}
     environment:
       name: pypi
       url: https://pypi.org/project/agent-autofill/
@@ -32,5 +35,40 @@ jobs:
       - name: Build clean sdist and wheel
         run: uv build
 
+      - name: Record the source distribution being published
+        id: sdist
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          sha256sum "dist/agent_autofill-$version.tar.gz" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+
       - name: Publish distributions with PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  homebrew:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Pin the published PyPI source distribution
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          SHA256: ${{ needs.publish.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 12 --retry-delay 5 --retry-all-errors \
+            "https://pypi.org/pypi/agent-autofill/$VERSION/json" -o "$RUNNER_TEMP/pypi.json"
+          url=$(jq -er --arg sha "$SHA256" \
+            '.urls[] | select(.packagetype == "sdist" and .digests.sha256 == $sha) | .url' \
+            "$RUNNER_TEMP/pypi.json")
+          python3 scripts/bump_version.py "$VERSION" --pin-sdist "$url" "$SHA256"
+          formula=packaging/homebrew/agent-autofill.rb
+          if git diff --quiet -- "$formula"; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Pin Homebrew to the Agent Autofill $VERSION PyPI sdist" -- "$formula"
+          git push origin HEAD:main

@@ -4,37 +4,52 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: uv pip install --system -e . ruff==0.15.12 mypy
+      - run: ruff check agent_autofill tests
+      - run: mypy agent_autofill
+      - run: node --check browser_extension/popup.js
+      - run: node --test tests/agent_autofill/*.test.cjs
+      - run: python scripts/check_legal.py
+      - run: uv build
+
   test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package and checks
-        run: python -m pip install --upgrade pip && python -m pip install -e . ruff==0.15.12 mypy pytest
-      - name: Check optional extension JavaScript
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-      - run: node --check browser_extension/popup.js
-      - name: Test browser helper behavior
-        run: node --test tests/agent_autofill/login_fields.test.cjs tests/agent_autofill/popup.test.cjs
-      - name: Build wheel
-        run: python -m pip wheel --no-deps . --wheel-dir dist
-      - name: Test
-        run: pytest -q
-      - name: Ruff
-        run: ruff check agent_autofill tests
-      - name: Type check
-        run: mypy agent_autofill
-      - name: Legal & license audit
-        run: python scripts/check_legal.py
-      - name: Compile
-        run: python -m compileall -q agent_autofill tests
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e . pytest
+      - run: python -m pytest -q tests
+      - name: Rust broker and Python parity
+        if: runner.os == 'macOS'
+        working-directory: rust
+        run: cargo test --locked

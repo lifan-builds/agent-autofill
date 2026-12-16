@@ -41,6 +41,10 @@ static RE_IMAP_NEEDS_QUOTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[\x00-\x20\x7f(){%*"\\]"#).unwrap());
 
 pub trait EmailAdapter: Send + Sync {
+    fn can_reload(&self) -> bool {
+        false
+    }
+
     fn check_connection(&self) -> Result<(), BrokerError>;
     fn search(&self, query: &str, limit: usize) -> Result<Vec<EmailMessage>, BrokerError>;
     fn recent(&self, max_age_seconds: i64) -> Result<Vec<EmailMessage>, BrokerError>;
@@ -274,13 +278,21 @@ impl OAuthTokenProvider {
         serde_json::to_vec(&Value::Object(payload)).unwrap_or_default()
     }
 
+    // A failed save can leave the only valid refresh token in this process.
+    fn can_reload(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_ok_and(|state| state.pending_refresh_token.is_none())
+    }
+
     fn persist_refresh_token(&self, refresh_token: &str) -> Result<(), BrokerError> {
         let Some(ref cb) = self.on_refresh else {
             return Ok(());
         };
         let encoded = self.encode_keychain_secret(refresh_token);
-        cb(&encoded).map_err(|_| {
-            BrokerError::EmailAuth("Could not save refreshed OAuth state in Keychain".into())
+        cb(&encoded).map_err(|err| match err {
+            err if err.is_stale_binary() => err,
+            _ => BrokerError::EmailAuth("Could not save refreshed OAuth state in Keychain".into()),
         })
     }
 
@@ -557,6 +569,10 @@ impl GmailEmailAdapter {
 }
 
 impl EmailAdapter for GmailEmailAdapter {
+    fn can_reload(&self) -> bool {
+        self.oauth_provider.can_reload()
+    }
+
     fn check_connection(&self) -> Result<(), BrokerError> {
         if let Ok(mut guard) = self.label_id.lock() {
             *guard = None;
@@ -997,9 +1013,10 @@ impl ImapEmailAdapter {
 
     fn current_oauth2_token(&self) -> Result<Option<SecretString>, BrokerError> {
         if let Some(ref provider) = self.oauth_provider {
-            let tok = provider
-                .get_access_token()
-                .map_err(|_| BrokerError::EmailAuth("IMAP OAuth authentication failed".into()))?;
+            let tok = provider.get_access_token().map_err(|err| match err {
+                err if err.is_stale_binary() => err,
+                _ => BrokerError::EmailAuth("IMAP OAuth authentication failed".into()),
+            })?;
             if tok.is_empty() {
                 return Err(BrokerError::EmailAuth(
                     "IMAP OAuth authentication failed".into(),
@@ -1064,6 +1081,10 @@ impl ImapEmailAdapter {
 }
 
 impl EmailAdapter for ImapEmailAdapter {
+    fn can_reload(&self) -> bool {
+        self.oauth_provider.as_ref().is_none_or(|p| p.can_reload())
+    }
+
     fn check_connection(&self) -> Result<(), BrokerError> {
         let session = self.connect()?;
         session.logout();

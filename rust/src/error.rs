@@ -42,6 +42,10 @@ pub enum BrokerError {
 }
 
 impl BrokerError {
+    pub(crate) fn is_stale_binary(&self) -> bool {
+        matches!(self, Self::CredentialStore(err) if err.replacement.is_some())
+    }
+
     pub fn error_type(&self) -> &'static str {
         match self {
             Self::Invalid(_) => "BrokerError",
@@ -86,11 +90,23 @@ impl BrokerError {
 pub struct CredentialStoreError {
     pub code: &'static str,
     pub os_status: Option<i32>,
+    pub replacement: Option<(u64, u64)>,
     pub message: String,
     pub next_action: String,
 }
 
 impl CredentialStoreError {
+    pub(crate) fn add_replacement_details(
+        &self,
+        fields: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        if let Some((running, disk)) = self.replacement {
+            fields.insert("running_ino".into(), running.into());
+            fields.insert("disk_ino".into(), disk.into());
+            fields.insert("allow_retry".into(), false.into());
+        }
+    }
+
     pub fn generic() -> Self {
         let next_action = if cfg!(target_os = "macos") {
             "OS credential store unavailable: unlock the macOS login Keychain \
@@ -104,12 +120,39 @@ impl CredentialStoreError {
         Self {
             code: "credential_store_unavailable",
             os_status: None,
+            replacement: None,
             message: next_action.clone(),
             next_action,
         }
     }
 
+    pub(crate) fn stale_binary(running_ino: u64, disk_ino: u64, os_status: Option<i32>) -> Self {
+        let next_action = "Fully quit and reopen the MCP host to start the updated \
+            agent-autofill-rs server. Do not retry in this process.";
+        Self {
+            code: "stale_binary_restart_required",
+            os_status,
+            replacement: Some((running_ino, disk_ino)),
+            message: format!(
+                "The running agent-autofill-rs executable was replaced. {next_action}"
+            ),
+            next_action: next_action.into(),
+        }
+    }
+
     pub fn from_macos_status(status: i32) -> Self {
+        Self::classify_status(status, crate::executable::RUNNING.get())
+    }
+
+    fn classify_status(status: i32, running: Option<&crate::executable::Executable>) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        if matches!(status, -25293 | -25308)
+            && let Some(exe) = running
+            && let Some(disk) = exe.replacement()
+        {
+            return Self::stale_binary(exe.ino, disk.ino(), Some(status));
+        }
         const CONSENT: &str = "Run check-keychain with the exact agent-autofill-rs executable \
             used by the client for a noninteractive check. If you already chose Always Allow, \
             do not repeat authorization. Review this executable's access to the vault item.";
@@ -123,6 +166,7 @@ impl CredentialStoreError {
                 Self {
                     code: "keychain_auth_failed",
                     os_status: Some(-25293),
+                    replacement: None,
                     message: msg,
                     next_action,
                 }
@@ -133,7 +177,10 @@ impl CredentialStoreError {
                 Self {
                     code: "keychain_not_found",
                     os_status: Some(status),
-                    message: format!("No default macOS login Keychain was found (OSStatus {status}) for this process. {next_action}"),
+                    replacement: None,
+                    message: format!(
+                        "No default macOS login Keychain was found (OSStatus {status}) for this process. {next_action}"
+                    ),
                     next_action,
                 }
             }
@@ -145,6 +192,7 @@ impl CredentialStoreError {
                 Self {
                     code: "keychain_interaction_unavailable",
                     os_status: Some(-25308),
+                    replacement: None,
                     message: msg,
                     next_action,
                 }
@@ -157,11 +205,45 @@ impl CredentialStoreError {
                 Self {
                     code: "keychain_request_cancelled",
                     os_status: Some(-128),
+                    replacement: None,
                     message: msg,
                     next_action,
                 }
             }
             _ => Self::generic(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executable::Executable;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn only_a_replaced_binary_changes_the_two_keychain_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server");
+        let new = dir.path().join("new");
+        fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+        let running = Executable::snapshot(path.clone()).unwrap();
+        let classify = |status| CredentialStoreError::classify_status(status, Some(&running));
+        assert_eq!(classify(-25293).code, "keychain_auth_failed");
+        assert_eq!(classify(-25308).code, "keychain_interaction_unavailable");
+        fs::copy(&path, &new).unwrap();
+        fs::rename(new, &path).unwrap();
+        let disk_ino = path.metadata().unwrap().ino();
+        assert_ne!(running.ino, disk_ino);
+        for status in [-25293, -25308] {
+            let error = classify(status);
+            assert_eq!(error.code, "stale_binary_restart_required");
+            assert_eq!(error.os_status, Some(status));
+            assert_eq!(error.replacement, Some((running.ino, disk_ino)));
+            assert!(error.next_action.contains("quit and reopen the MCP host"));
+            assert!(!error.message.to_lowercase().contains("keychain"));
+        }
+        assert_eq!(classify(-128).code, "keychain_request_cancelled");
     }
 }
