@@ -369,7 +369,7 @@ def match_form_fields(
             base["value_state"] = "page_default"
 
         if item.routed_status is not None:
-            routed_row = (
+            routed_row: dict[str, Any] = (
                 base
                 | {
                     "status": item.routed_status,
