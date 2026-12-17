@@ -1050,18 +1050,19 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
         let Value::Object(mut req) = parsed else {
             return Err(BrokerError::Invalid("request must be an object".into()));
         };
-        if let Some(id) = req.remove("id") {
+        if let Some(id) = req.get_mut("id") {
             if !(id.is_null() || id.is_string() || id.is_i64()) {
                 return Err(BrokerError::Invalid(
                     "request id must be a string or integer".into(),
                 ));
             }
-            req_id = id;
+            req_id = id.take();
         }
-        let Some(Value::String(method)) = req.remove("method") else {
+        let params = req.get_mut("params").map(Value::take);
+        let Some(Value::String(method)) = req.get("method") else {
             return Err(BrokerError::Invalid("method must be a string".into()));
         };
-        let mut params = match req.remove("params") {
+        let mut params = match params {
             None => Map::new(),
             Some(Value::Object(obj)) => obj,
             _ => return Err(BrokerError::Invalid("params must be an object".into())),
@@ -1135,11 +1136,11 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
         if req_id.is_null() {
             Ok(None)
         } else {
-            Ok(Some(Value::Object(Map::from_iter([
-                ("jsonrpc".into(), Value::from("2.0")),
-                ("id".into(), req_id.take()),
-                ("result".into(), result),
-            ]))))
+            let mut response = Map::new();
+            response.insert("jsonrpc".into(), Value::from("2.0"));
+            response.insert("id".into(), req_id.take());
+            response.insert("result".into(), result);
+            Ok(Some(Value::Object(response)))
         }
     })();
 
