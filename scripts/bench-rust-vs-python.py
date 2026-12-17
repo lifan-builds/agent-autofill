@@ -25,12 +25,20 @@ def cases(scripts: Path, rust: Path):
     server = scripts / "agent-autofill-server"
     yield "CLI --help", [cli, "--help"], [rust, "--help"], None
     yield "CLI --version", [cli, "--version"], [rust, "--version"], None
-    for count, label in [(0, "MCP init + tools/list"), (50, "MCP init + list + 50 pings")]:
+    service = ["--service", "benchmark"]
+    for label, command, count in [
+        ("agent-autofill-server", [server], 0),
+        ("agent-autofill-server", [server], 50),
+        ("agent-autofill serve", [cli, "serve"], 0),
+    ]:
         data = "".join(
             json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": {}}) + "\n"
             for i, method in enumerate(["initialize", "tools/list"] + ["ping"] * count, 1)
         )
-        yield label, [server], [rust, "serve"], data
+        scenario = f"{label}: MCP init + tools/list"
+        if count:
+            scenario += f" + {count} pings"
+        yield scenario, [*command, *service], [rust, "serve", *service], data
 
 
 def validate(cmd, data, output):

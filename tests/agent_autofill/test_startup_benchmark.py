@@ -13,13 +13,18 @@ bench = runpy.run_path(str(Path(__file__).parents[2] / "scripts/bench-rust-vs-py
 
 
 def test_benchmark_uses_console_scripts_and_rejects_successful_noops(tmp_path):
-    cases = list(bench["cases"](tmp_path, tmp_path / "agent-autofill-rs"))
+    native = tmp_path / "agent-autofill-rs"
+    cases = list(bench["cases"](tmp_path, native))
+    service = ["--service", "benchmark"]
     assert [cmd for _, cmd, _, _ in cases] == [
         [tmp_path / "agent-autofill", "--help"],
         [tmp_path / "agent-autofill", "--version"],
-        [tmp_path / "agent-autofill-server"],
-        [tmp_path / "agent-autofill-server"],
+        [tmp_path / "agent-autofill-server", *service],
+        [tmp_path / "agent-autofill-server", *service],
+        [tmp_path / "agent-autofill", "serve", *service],
     ]
+    assert [cmd for _, _, cmd, _ in cases[2:]] == [[native, "serve", *service]] * 3
+    assert cases[2][3] == cases[4][3]
     for _, py, rust, data in cases:
         for cmd in (py, rust):
             for output in ("", "unrelated output"):
@@ -27,7 +32,7 @@ def test_benchmark_uses_console_scripts_and_rejects_successful_noops(tmp_path):
                     bench["validate"](cmd, data, output)
 
 
-@pytest.mark.parametrize("index, count", [(2, 2), (3, 52)])
+@pytest.mark.parametrize("index, count", [(2, 2), (3, 52), (4, 2)])
 def test_benchmark_checks_every_ordered_response(tmp_path, index, count):
     _, cmd, _, data = list(bench["cases"](tmp_path, tmp_path / "agent-autofill-rs"))[index]
     results = [

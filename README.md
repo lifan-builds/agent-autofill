@@ -82,7 +82,7 @@ uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-ins
 <tr>
 <td width="25%"><strong>0 plaintext passwords in chat</strong><br>Keychain-encrypted SQLite vault + one-time origin-bound extension fill handles + Chrome Password Manager dual-save verification.</td>
 <td width="25%"><strong>0 Full Disk Access for 2FA</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no <code>chat.db</code> copy), plus read-only Gmail OAuth &amp; IMAP.</td>
-<td width="25%"><strong>29/29 MCP tools · native Rust</strong><br>Optional <code>agent-autofill-rs</code> server opens the same Fernet vault &amp; Keychain with zero migration, <code>zeroize</code> secret wiping, and ~10x faster cold start.</td>
+<td width="25%"><strong>29/29 MCP tools · native Rust</strong><br>Optional <code>agent-autofill-rs</code> uses the same Fernet vault &amp; Keychain without migration and wipes secrets with <code>zeroize</code>.</td>
 <td width="25%"><strong>One-command setup</strong><br>Pair the MCP server and skill across clients. Refresh installed skills when you upgrade.</td>
 </tr>
 </table>
@@ -344,7 +344,9 @@ and reconnect. Keep the existing service and database settings.
 
 ### Native Rust MCP server (`agent-autofill-rs`)
 
-For ~10x faster cold startup with full 29/29 MCP tool parity, native Gmail OAuth/IMAP/Messages support, and the loopback browser-extension `fill-server`, build the standalone Rust binary (`./scripts/build-rust.sh --install`) and point your MCP client to `agent-autofill-rs serve --service <client>`. It reads the exact same encrypted SQLite Fernet vault (`~/.agent-autofill.sqlite3`) and macOS Keychain (`vault:v1`, Gmail/IMAP OAuth refresh tokens, and local service tokens) with zero migration, while the Python `agent-autofill` CLI continues handling interactive setup and Chrome intake.
+[Build Rust and compare startup locally](rust/README.md#build-and-verify). Launch times vary by command and machine. To use Rust, point your MCP client to the built `agent-autofill-rs` binary with `serve --service <client>`, keeping your existing service name.
+
+Rust supports all 29 tools, Gmail OAuth, IMAP, Messages and the loopback `fill-server`. It shares the encrypted vault and macOS Keychain with Python. Keep the Python CLI for interactive setup and Chrome intake.
 
 ## Documentation map
 
