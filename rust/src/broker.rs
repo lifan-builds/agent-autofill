@@ -321,6 +321,7 @@ type ScopePatchEntry = (String, String, Map<String, Value>, Map<String, Value>);
 type PreparedRecordWrite = (String, String, Map<String, Value>, Option<Map<String, Value>>);
 
 pub struct Broker {
+    pub(crate) sign_in: crate::saved_sign_in::Session,
     pub(crate) store: Store,
     pub(crate) sources: BTreeMap<String, Value>,
     pub(crate) email_adapters: HashMap<String, Arc<dyn EmailAdapter>>,
@@ -339,6 +340,7 @@ impl Broker {
             sources.insert(key, item);
         }
         Ok(Self {
+            sign_in: Default::default(),
             store,
             sources,
             email_adapters: HashMap::new(),
@@ -2308,9 +2310,10 @@ impl Broker {
         let expires_at = (Utc::now() + Duration::seconds(expires_in))
             .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
             .to_string();
+        let transaction = sha256_hex(handle.expose());
         self.store.put(
             "credential-handle",
-            &sha256_hex(handle.expose()),
+            &transaction,
             &json!({
                 "agent_id": agent_id,
                 "credential_id": cid,
@@ -2328,6 +2331,9 @@ impl Broker {
             &now_iso(),
             &json!({ "target_origin": target, "purpose": norm_purpose }),
         )?;
+        let login = agent_id.starts_with("service:") && norm_purpose == "login"
+            && target.starts_with("https://") && target == cred_origin;
+        self.sign_in.replace(self, login.then_some(transaction))?;
         Ok(json!({
             "handle": handle.expose(),
             "username": item["username"],

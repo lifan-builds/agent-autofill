@@ -573,6 +573,7 @@ pub fn tools_catalog() -> Value {
 }
 
 const ROUTER: &str = "autofill_tools";
+const SIGN_IN_STATUS: &str = "saved_sign_in_status";
 static TOOLS: LazyLock<Value> = LazyLock::new(tools_catalog);
 
 #[derive(Clone, Copy)]
@@ -868,6 +869,18 @@ pub enum ServerTarget {
 }
 
 impl ServerTarget {
+    // This observation belongs to the live, service-bound stdio connection.
+    // Never create an identity or sync mailbox connectors to look up a result.
+    fn sign_in_status(&self, args: &Map<String, Value>) -> Value {
+        if !args.is_empty() {
+            return json!({"status":"refused"});
+        }
+        let Self::Lazy { opened_conn: Some(conn), .. } = self else {
+            return json!({"status":"unavailable"});
+        };
+        json!({"status":conn.broker.sign_in.observe(&conn.broker, &conn.agent_id, conn.token.expose())})
+    }
+
     pub fn lazy(
         profile: Profile,
         db: Option<String>,
@@ -1072,6 +1085,12 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             return Ok(None);
         }
 
+        if method == "initialize"
+            && let ServerTarget::Lazy { opened_conn: Some(conn), .. } = target
+        {
+            conn.broker.sign_in.replace(&conn.broker, None)?;
+        }
+
         let result = match method.as_str() {
             "initialize" => json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -1088,10 +1107,17 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             }),
             "ping" => json!({}),
             "tools/list" => {
-                let tools = match target {
+                let mut tools = match target {
                     ServerTarget::Lazy { profile: Profile::Full, .. } => TOOLS.clone(),
                     _ => Value::Array(core_tools()),
                 };
+                if matches!(target, ServerTarget::Lazy { service: Some(_), .. }) {
+                    tools.as_array_mut().unwrap().push(json!({
+                        "name": SIGN_IN_STATUS,
+                        "description": "Observe this Rust service session's saved login verification once. No provider proof means unavailable. Never retry or submit.",
+                        "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+                    }));
+                }
                 Value::Object(Map::from_iter([("tools".into(), tools)]))
             }
             "resources/list" => json!({ "resources": [] }),
@@ -1106,7 +1132,12 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                     Some(Value::Object(obj)) => obj,
                     _ => return Err(BrokerError::Invalid("tool arguments must be an object".into())),
                 };
-                let payload = target.invoke(&tool_name, arguments)?;
+                let payload = if tool_name == SIGN_IN_STATUS {
+                    if req_id.is_null() {return Ok(None);}
+                    target.sign_in_status(&arguments)
+                } else {
+                    target.invoke(&tool_name, arguments)?
+                };
                 let text = serde_json::to_string(&payload).map_err(|_| {
                     BrokerError::Storage("failed to serialize tool response".into())
                 })?;

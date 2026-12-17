@@ -13,6 +13,26 @@ Licensed under `AGPL-3.0-only` with Section 7 attribution terms in `../ATTRIBUTI
   - Native macOS `getpeereid` + `LOCAL_PEERPID` + `proc_pidpath` (Linux `SO_PEERCRED`) Unix-socket peer authentication helper for `fmu-ax` (`peer_auth.rs`).
 - **29/29 MCP tool parity:** Implements the complete local stdio MCP server (`serve`), native read-only Gmail OAuth / IMAPS / macOS Messages (`fmu-ax` + `chat.db`) adapters, the loopback browser-extension `fill-server`, and `status` / `doctor` / `peer-check` CLI commands across all 29 Python catalog tools.
 
+## Saved sign-in verification status
+
+Rust `serve --service NAME` adds one observation to the shared catalog. Call
+`saved_sign_in_status` with `{}` on the same dedicated stdio connection as
+the saved login. Its single text item encodes an object such as
+`{"status":"unavailable"}`. Treat a missing tool as unavailable. A separate
+connection or a copied response cannot establish continuity.
+
+Only `filled` confirms a paired extension write. It says nothing about
+submission or site acceptance. Stop on `unavailable`, `refused`, `expired`,
+`owner_action_required` or `indeterminate`. Lost acknowledgement after release
+is indeterminate. Never retry or fall back to reading a code.
+
+The Rust fill-server requires independent authenticated saved-login approval
+and provider challenge evidence. No current connector produces these proofs.
+Real providers therefore remain unavailable. Python and earlier Rust builds
+lack the status channel. The offline Rust tests use isolated issuers and the
+popup with simulated Chrome APIs. The existing credential and mailbox tools
+have separate disclosure rules and cannot establish verification.
+
 ## Build and verify
 
 From the repository root with Cargo and uv installed, run
