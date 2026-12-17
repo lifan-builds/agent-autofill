@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
-"""Live cold-startup and MCP latency benchmark: Rust `agent-autofill-rs` vs Python `agent_autofill`."""
+"""Compare fresh processes from the active Python venv and this checkout's release build."""
 
 from __future__ import annotations
 
@@ -9,73 +9,90 @@ import json
 import statistics
 import subprocess
 import sys
+import sysconfig
 import time
 from pathlib import Path
+
+from agent_autofill import ATTRIBUTION, __version__
+from agent_autofill.catalog import core_tools
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "rust" / "target" / "release" / "agent-autofill-rs"
 
 
-def measure(cmd: list[str], stdin_data: str | None = None, runs: int = 15) -> tuple[float, float, float]:
-    # Warm filesystem cache once before timing cold process starts.
-    warm = subprocess.run(cmd, input=stdin_data, capture_output=True, text=True, cwd=ROOT)
-    if warm.returncode != 0:
-        raise RuntimeError(f"Command failed ({warm.returncode}): {cmd}\n{warm.stderr}")
-    samples_ms: list[float] = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        proc = subprocess.run(cmd, input=stdin_data, capture_output=True, text=True, cwd=ROOT)
-        t1 = time.perf_counter()
-        if proc.returncode != 0:
-            raise RuntimeError(f"Command failed ({proc.returncode}): {cmd}\n{proc.stderr}")
-        samples_ms.append((t1 - t0) * 1000.0)
-    return statistics.median(samples_ms), min(samples_ms), max(samples_ms)
+def cases(scripts: Path, rust: Path):
+    cli = scripts / "agent-autofill"
+    server = scripts / "agent-autofill-server"
+    yield "CLI --help", [cli, "--help"], [rust, "--help"], None
+    yield "CLI --version", [cli, "--version"], [rust, "--version"], None
+    for count, label in [(0, "MCP init + tools/list"), (50, "MCP init + list + 50 pings")]:
+        data = "".join(
+            json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": {}}) + "\n"
+            for i, method in enumerate(["initialize", "tools/list"] + ["ping"] * count, 1)
+        )
+        yield label, [server], [rust, "serve"], data
+
+
+def validate(cmd, data, output):
+    name = Path(cmd[0]).name
+    if data is None:
+        if cmd[-1] == "--help":
+            valid = output.startswith(f"usage: {name} ") and "serve" in output
+        else:
+            valid = output.startswith(f"{name} {__version__}\n{ATTRIBUTION}\nLicense: AGPL-3.0-only")
+        if not valid:
+            raise ValueError(f"Unexpected {name} {cmd[-1]} output")
+        return
+
+    replies = [json.loads(line) for line in output.splitlines()]
+    if len(replies) != data.count("\n"):
+        raise ValueError(f"Wrong {name} response count")
+    for i, frame in enumerate(replies, 1):
+        if (not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0"
+                or type(frame.get("id")) is not int or frame["id"] != i
+                or "error" in frame or not isinstance(frame.get("result"), dict)):
+            raise ValueError(f"Invalid {name} response at position {i}")
+        result = frame["result"]
+        if i == 1:
+            if (result.get("protocolVersion") != "2025-06-18"
+                    or result.get("serverInfo") != {
+                        "name": "agent-autofill", "title": ATTRIBUTION, "version": __version__,
+                    } or result.get("capabilities") != {
+                        key: {"listChanged": False} for key in ("tools", "resources", "prompts")
+                    }):
+                raise ValueError(f"Wrong {name} initialize result")
+        elif result != ({"tools": core_tools()} if i == 2 else {}):
+            raise ValueError(f"Wrong {name} result at position {i}")
+
+
+def measure(cmd, data):
+    start = time.perf_counter_ns()
+    proc = subprocess.run(cmd, input=data, capture_output=True, text=True, cwd=ROOT, check=True)
+    elapsed = (time.perf_counter_ns() - start) / 1e6
+    validate(cmd, data, proc.stdout)
+    return elapsed
 
 
 def main() -> None:
-    if not RUST_BIN.is_file():
-        raise SystemExit(f"Release binary not found: {RUST_BIN}. Run scripts/build-rust.sh first.")
-
-    mcp_handshake = (
-        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        + "\n"
-        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-        + "\n"
-    )
-    mcp_burst = mcp_handshake + "".join(
-        json.dumps({"jsonrpc": "2.0", "id": i, "method": "ping", "params": {}}) + "\n"
-        for i in range(3, 53)
-    )
-
-    cases = [
-        ("CLI --help", [sys.executable, "-m", "agent_autofill.cli", "--help"], [str(RUST_BIN), "--help"], None),
-        ("CLI --version", [sys.executable, "-m", "agent_autofill.cli", "--version"], [str(RUST_BIN), "--version"], None),
-        (
-            "MCP init + tools/list",
-            [sys.executable, "-m", "agent_autofill.server"],
-            [str(RUST_BIN), "serve"],
-            mcp_handshake,
-        ),
-        (
-            "MCP init + list + 50 pings",
-            [sys.executable, "-m", "agent_autofill.server"],
-            [str(RUST_BIN), "serve"],
-            mcp_burst,
-        ),
-    ]
-
-    bin_mb = RUST_BIN.stat().st_size / (1024 * 1024)
-    print(f"Binary: {RUST_BIN.name} ({bin_mb:.2f} MiB)\n")
-    print(f"{'Benchmark':<28} {'Python (med)':>14} {'Rust (med)':>14} {'Speedup':>10}")
-    print("-" * 70)
-    for label, py_cmd, rs_cmd, stdin_data in cases:
-        py_med, py_min, py_max = measure(py_cmd, stdin_data)
-        rs_med, rs_min, rs_max = measure(rs_cmd, stdin_data)
-        speedup = py_med / rs_med if rs_med > 0 else float("inf")
-        print(
-            f"{label:<28} {py_med:>10.2f} ms {rs_med:>10.2f} ms {speedup:>8.1f}x"
-            f"  (py {py_min:.1f}-{py_max:.1f} / rs {rs_min:.1f}-{rs_max:.1f})"
-        )
+    if sys.prefix == sys.base_prefix:
+        raise SystemExit("Run with the Python venv containing the package console scripts.")
+    scripts = Path(sysconfig.get_path("scripts"))
+    print(f"Binary: {RUST_BIN.name} ({RUST_BIN.stat().st_size / (1024 * 1024):.2f} MiB)")
+    print("Fresh processes, launch through exit (ms). First run separate from 15 later runs.")
+    for label, py, rs, data in cases(scripts, RUST_BIN):
+        samples: dict[str, list[float]] = {"Python": [], "Rust": []}
+        commands = [("Python", py), ("Rust", rs)]
+        for _ in range(16):
+            for runtime, cmd in commands:
+                samples[runtime].append(measure(cmd, data))
+            commands.reverse()
+        print(label)
+        for runtime, (first, *later) in samples.items():
+            print(f"  {runtime}: first {first:.3f}, median {statistics.median(later):.3f}, "
+                  f"range {min(later):.3f}–{max(later):.3f}")
+        python_ms, rust_ms = samples["Python"], samples["Rust"]
+        print(f"  Python/Rust: first {python_ms[0] / rust_ms[0]:.2f}x, "
+              f"later medians {statistics.median(python_ms[1:]) / statistics.median(rust_ms[1:]):.2f}x")
 
 
 if __name__ == "__main__":

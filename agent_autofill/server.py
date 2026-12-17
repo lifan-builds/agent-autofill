@@ -14,7 +14,6 @@ from typing import Any
 from . import ATTRIBUTION, __version__
 from .catalog import ROUTER, TOOLS, TOOLS_BY_NAME, core_tools
 from .local import LocalConnection, connect_service, default_database_path
-from .permissions import classify_keychain_error
 from .service import AuthCodeError, Broker, BrokerError
 from .storage import (
     CredentialStoreError,
@@ -311,24 +310,23 @@ def main(argv=None):
             active_broker, active_conn = _ensure_broker()
             return _call(active_broker, tool, arguments, active_conn)
 
+    advertised_tools = TOOLS if args.profile == "full" else None
     try:
         for line in sys.stdin:
-            req = {}
             req_id = None
             try:
-                parsed = json.loads(line)
-                if not isinstance(parsed, dict):
+                req = json.loads(line)
+                if not isinstance(req, dict):
                     raise BrokerError("request must be an object")
-                req = parsed
                 if req.get("id") is not None and type(req["id"]) not in {str, int}:
                     raise BrokerError("request id must be a string or integer")
                 req_id = req.get("id")
                 name = req.get("method")
                 if not isinstance(name, str):
                     raise BrokerError("method must be a string")
-                if not isinstance(req.get("params", {}), dict):
+                p = req.get("params", {})
+                if not isinstance(p, dict):
                     raise BrokerError("params must be an object")
-                p = dict(req.get("params", {}))
                 if name.startswith("notifications/"):
                     continue
                 if name == "initialize":
@@ -348,7 +346,9 @@ def main(argv=None):
                 elif name == "ping":
                     result = {}
                 elif name == "tools/list":
-                    result = {"tools": TOOLS if args.profile == "full" else core_tools()}
+                    if advertised_tools is None:
+                        advertised_tools = core_tools()
+                    result = {"tools": advertised_tools}
                 elif name == "resources/list":
                     result = {"resources": []}
                 elif name == "resources/templates/list":
@@ -359,9 +359,10 @@ def main(argv=None):
                     tool_name = p.get("name")
                     if not isinstance(tool_name, str):
                         raise BrokerError("tool name must be a string")
-                    if not isinstance(p.get("arguments", {}), dict):
+                    arguments = p.get("arguments", {})
+                    if not isinstance(arguments, dict):
                         raise BrokerError("tool arguments must be an object")
-                    payload = _invoke(tool_name, p.get("arguments", {}))
+                    payload = _invoke(tool_name, arguments)
                     result = {
                         "content": [{"type": "text", "text": json.dumps(payload)}],
                         "isError": False,
@@ -392,6 +393,8 @@ def main(argv=None):
                 if isinstance(e, (AuthCodeError, messages_unavail)):
                     error_extra = {"reason": e.reason, "next_action": e.next_action}
                 elif isinstance(e, CredentialStoreError):
+                    from .permissions import classify_keychain_error
+
                     classified = classify_keychain_error(e, runtime="python")
                     error_extra = {
                         "reason": e.code,

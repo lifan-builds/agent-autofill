@@ -87,6 +87,7 @@ from .cli_parser import (
 from .cli_parser import (
     _parser as _parser,  # noqa: PLC0414 - legacy re-export
 )
+from .cli_parser import main as main
 from .form_policy import (
     get_form_submission_policy,
     set_form_submission_policy,
@@ -1645,12 +1646,6 @@ _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
 }
 
 
-def main(argv=None) -> int:
-    parser = _parser()
-    args = parser.parse_args(argv)
-    return _dispatch(parser, args)
-
-
 def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     no_broker_handler = _NO_BROKER_HANDLERS.get(args.command)
     if no_broker_handler is not None:
@@ -1679,15 +1674,11 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     try:
         broker = _broker(args.db)
     except RuntimeError as exc:
-        if args.command in {"quickstart", "status", "doctor", "start", "onboard"}:
+        if args.command in {"quickstart", "status", "doctor"}:
             snapshot = _startup_failure_snapshot(exc, db_path=args.db)
             _print_status(
                 snapshot,
-                "Agent Autofill doctor"
-                if args.command == "doctor"
-                else "Agent Autofill start"
-                if args.command in {"start", "onboard"}
-                else "Agent Autofill quickstart",
+                "Agent Autofill doctor" if args.command == "doctor" else "Agent Autofill quickstart",
                 as_json=getattr(args, "json", False),
             )
             if args.command in {"quickstart", "status"} and not getattr(args, "json", False):
@@ -1695,8 +1686,6 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                     "The summary is read-only. Resolve the credential-store "
                     "block before continuing with setup or data access."
                 )
-            elif args.command in {"start", "onboard"} and not getattr(args, "json", False):
-                _print_fix(str(snapshot["next_action"]))
             if args.command == "doctor" and getattr(args, "strict", False):
                 return 1
             return 0

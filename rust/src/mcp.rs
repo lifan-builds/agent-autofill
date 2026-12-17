@@ -1047,37 +1047,31 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
     };
 
     let outcome: Result<Option<Value>, BrokerError> = (|| {
-        let req = parsed
-            .as_object()
-            .ok_or_else(|| BrokerError::Invalid("request must be an object".into()))?;
-        if let Some(id_val) = req.get("id")
-            && !id_val.is_null()
-        {
-            if !(id_val.is_string() || (id_val.is_i64() && !id_val.is_boolean())) {
+        let Value::Object(mut req) = parsed else {
+            return Err(BrokerError::Invalid("request must be an object".into()));
+        };
+        if let Some(id) = req.remove("id") {
+            if !(id.is_null() || id.is_string() || id.is_i64()) {
                 return Err(BrokerError::Invalid(
                     "request id must be a string or integer".into(),
                 ));
             }
-            req_id = id_val.clone();
+            req_id = id;
         }
-        let method = req
-            .get("method")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BrokerError::Invalid("method must be a string".into()))?;
-
-        let params: Map<String, Value> = match req.get("params") {
+        let Some(Value::String(method)) = req.remove("method") else {
+            return Err(BrokerError::Invalid("method must be a string".into()));
+        };
+        let mut params = match req.remove("params") {
             None => Map::new(),
-            Some(v) => v
-                .as_object()
-                .ok_or_else(|| BrokerError::Invalid("params must be an object".into()))?
-                .clone(),
+            Some(Value::Object(obj)) => obj,
+            _ => return Err(BrokerError::Invalid("params must be an object".into())),
         };
 
         if method.starts_with("notifications/") {
             return Ok(None);
         }
 
-        let result = match method {
+        let result = match method.as_str() {
             "initialize" => json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {
@@ -1092,28 +1086,26 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                 },
             }),
             "ping" => json!({}),
-            "tools/list" => match target {
-                ServerTarget::Lazy { profile: Profile::Full, .. } => json!({"tools": catalog()}),
-                _ => json!({"tools": core_tools()}),
-            },
+            "tools/list" => {
+                let tools = match target {
+                    ServerTarget::Lazy { profile: Profile::Full, .. } => TOOLS.clone(),
+                    _ => Value::Array(core_tools()),
+                };
+                Value::Object(Map::from_iter([("tools".into(), tools)]))
+            }
             "resources/list" => json!({ "resources": [] }),
             "resources/templates/list" => json!({ "resourceTemplates": [] }),
             "prompts/list" => json!({ "prompts": [] }),
             "tools/call" => {
-                let tool_name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| BrokerError::Invalid("tool name must be a string".into()))?;
-                let arguments = match params.get("arguments") {
-                    None => Map::new(),
-                    Some(v) => v
-                        .as_object()
-                        .ok_or_else(|| {
-                            BrokerError::Invalid("tool arguments must be an object".into())
-                        })?
-                        .clone(),
+                let Some(Value::String(tool_name)) = params.remove("name") else {
+                    return Err(BrokerError::Invalid("tool name must be a string".into()));
                 };
-                let payload = target.invoke(tool_name, arguments)?;
+                let arguments = match params.remove("arguments") {
+                    None => Map::new(),
+                    Some(Value::Object(obj)) => obj,
+                    _ => return Err(BrokerError::Invalid("tool arguments must be an object".into())),
+                };
+                let payload = target.invoke(&tool_name, arguments)?;
                 let text = serde_json::to_string(&payload).map_err(|_| {
                     BrokerError::Storage("failed to serialize tool response".into())
                 })?;
@@ -1143,11 +1135,11 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
         if req_id.is_null() {
             Ok(None)
         } else {
-            Ok(Some(json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": result,
-            })))
+            Ok(Some(Value::Object(Map::from_iter([
+                ("jsonrpc".into(), Value::from("2.0")),
+                ("id".into(), req_id.take()),
+                ("result".into(), result),
+            ]))))
         }
     })();
 

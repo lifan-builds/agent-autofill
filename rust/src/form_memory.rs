@@ -105,28 +105,42 @@ fn scope_eligibility(
     (true, bonus, scope_unverified)
 }
 
-fn is_chrome_structured_field(field: &Map<String, Value>) -> bool {
-    field
-        .get("provenance")
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("source"))
-        .and_then(Value::as_str)
-        == Some("chrome-structured-address")
+struct MatchTerms {
+    fid: String,
+    display: String,
+    category: String,
+    semantics: HashSet<&'static str>,
 }
 
-fn candidate_score(field: &Map<String, Value>, normalized: &str, semantic: Option<&str>) -> i64 {
-    let fid = normalize_form_label(field.get("field_id").and_then(Value::as_str).unwrap_or(""));
-    let display = normalize_form_label(
-        field
-            .get("display_name")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-    );
-    let category = normalize_form_label(field.get("category").and_then(Value::as_str).unwrap_or(""));
-    let fsems = field_semantics(field);
+impl MatchTerms {
+    fn new(field: &Map<String, Value>) -> Self {
+        let normalized = |key: &str| {
+            normalize_form_label(field.get(key).and_then(Value::as_str).unwrap_or(""))
+        };
+        Self {
+            fid: normalized("field_id"),
+            display: normalized("display_name"),
+            category: normalized("category"),
+            semantics: field_semantics(field),
+        }
+    }
+}
+
+struct Candidate<'a> {
+    field: &'a Map<String, Value>,
+    gid: String,
+    terms: MatchTerms,
+    bonus: i64,
+    unverified: bool,
+    primary: bool,
+    matches_self: bool,
+}
+
+fn candidate_score(terms: &MatchTerms, normalized: &str, semantic: Option<&str>) -> i64 {
+    let MatchTerms { fid, display, category, semantics } = terms;
     let mut score = 0i64;
     if let Some(sem) = semantic {
-        if fsems.contains(sem) {
+        if semantics.contains(sem) {
             score += 100;
         }
         if sem == fid || sem == display || sem == category {
@@ -246,12 +260,13 @@ fn decision_fields(
 }
 
 fn enrich_candidate_row(
-    candidate: &Map<String, Value>,
+    entry: &Candidate<'_>,
     rank: usize,
     score: i64,
     group_metadata: &HashMap<String, Map<String, Value>>,
 ) -> Value {
-    let gid = profile_group_id(candidate);
+    let candidate = entry.field;
+    let gid = &entry.gid;
     let mut row = Map::new();
     for key in [
         "field_id",
@@ -266,7 +281,7 @@ fn enrich_candidate_row(
         }
     }
     row.insert("group_id".into(), Value::String(gid.clone()));
-    if let Some(info) = group_metadata.get(&gid) {
+    if let Some(info) = group_metadata.get(gid) {
         if let Some(v) = info.get("group_label").filter(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
             row.insert("group_label".into(), v.clone());
         }
@@ -330,25 +345,44 @@ pub fn match_form_fields(
     purpose: Option<&str>,
     group_metadata: &HashMap<String, Map<String, Value>>,
 ) -> Result<Vec<Value>, BrokerError> {
-    let mut eligible_fields: Vec<(&Map<String, Value>, i64, bool)> = Vec::new();
-    let mut excluded_fields: Vec<&Map<String, Value>> = Vec::new();
-    for field in profile_fields {
-        let (ok, bonus, unverified) = scope_eligibility(field, target_origin, purpose);
-        if ok {
-            eligible_fields.push((field, bonus, unverified));
-        } else {
-            excluded_fields.push(field);
-        }
-    }
-
     let mut classified = Vec::with_capacity(fields.len());
     for raw in fields {
-        classified.push(classify_form_field(raw)?);
+        let item = classify_form_field(raw)?;
+        let line2 = item.routed_status.is_none() && is_address_line2_field(raw, &item.label);
+        classified.push((item, line2));
+    }
+    let needs_candidates = classified.iter().any(|(item, line2)| item.routed_status.is_none() && !line2);
+    let mut eligible_fields = Vec::new();
+    let mut excluded_fields = Vec::new();
+    let mut group_semantics: HashMap<String, HashSet<&'static str>> = HashMap::new();
+    let mut group_is_structured = HashSet::new();
+    for field in if needs_candidates { profile_fields } else { &[] } {
+        let (ok, bonus, unverified) = scope_eligibility(field, target_origin, purpose);
+        if !ok {
+            excluded_fields.push(field);
+            continue;
+        }
+        let gid = profile_group_id(field);
+        let terms = MatchTerms::new(field);
+        let provenance = field.get("provenance");
+        if provenance.and_then(|p| p.get("source")).and_then(Value::as_str)
+            == Some("chrome-structured-address")
+        {
+            group_is_structured.insert(gid.clone());
+        }
+        group_semantics.entry(gid.clone()).or_default().extend(&terms.semantics);
+        let info = group_metadata.get(&gid);
+        let primary = info.and_then(|m| m.get("is_primary")) == Some(&Value::Bool(true))
+            || provenance.and_then(|p| p.get("is_primary")) == Some(&Value::Bool(true));
+        let matches_self = info.and_then(|m| m.get("matches_self_profile")) == Some(&Value::Bool(true));
+        eligible_fields.push(Candidate {
+            field, gid, terms, bonus, unverified, primary, matches_self,
+        });
     }
 
     let mut form_address_semantics: HashSet<&'static str> = HashSet::new();
     let mut shared_preferred_by_section: HashMap<Option<String>, String> = HashMap::new();
-    for item in &classified {
+    for (item, _) in &classified {
         if item.routed_status.is_some() {
             continue;
         }
@@ -371,53 +405,17 @@ pub fn match_form_fields(
     }
 
     let multi_component_address_form = form_address_semantics.len() >= 2;
-    let mut group_semantics: HashMap<String, HashSet<&'static str>> = HashMap::new();
-    let mut group_is_structured: HashMap<String, bool> = HashMap::new();
-    for (field, _, _) in &eligible_fields {
-        let gid = profile_group_id(field);
-        group_semantics
-            .entry(gid.clone())
-            .or_default()
-            .extend(field_semantics(field));
-        if is_chrome_structured_field(field) {
-            group_is_structured.insert(gid, true);
-        }
-    }
     let group_address_coverage: HashMap<String, usize> = group_semantics
         .iter()
         .map(|(gid, sems)| (gid.clone(), sems.intersection(&form_address_semantics).count()))
         .collect();
     let max_address_coverage = group_address_coverage.values().copied().max().unwrap_or(0);
 
-    let group_is_primary = |gid: &str, field: &Map<String, Value>| -> bool {
-        if group_metadata
-            .get(gid)
-            .and_then(|m| m.get("is_primary"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            return true;
-        }
-        field
-            .get("provenance")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("is_primary"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    };
-    let group_matches_self = |gid: &str| -> bool {
-        group_metadata
-            .get(gid)
-            .and_then(|m| m.get("matches_self_profile"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    };
-
     let mut result: Vec<Map<String, Value>> = Vec::with_capacity(fields.len());
     let mut address_rows_by_section: HashMap<Option<String>, Vec<(usize, String, bool)>> =
         HashMap::new();
 
-    for (raw, item) in fields.iter().zip(classified.iter()) {
+    for (raw, (item, addr_line2)) in fields.iter().zip(classified) {
         let label = &item.label;
         let normalized = &item.normalized_label;
         let mut base = Map::new();
@@ -467,7 +465,6 @@ pub fn match_form_fields(
         }
 
         let split_phone = is_split_phone_field(raw, label, semantic);
-        let addr_line2 = is_address_line2_field(raw, label);
         let comp_sems = composite_semantics(normalized);
         let preference =
             if is_ephemeral_locator_uid(label) || is_ephemeral_locator_uid(normalized) {
@@ -500,76 +497,55 @@ pub fn match_form_fields(
             || (preferred_group_id.is_some()
                 && semantic.is_some_and(is_address_component_semantic));
 
-        let mut scored_entries: Vec<(i64, &Map<String, Value>, bool, String)> = Vec::new();
-        for &(field, scope_bonus, scope_unverified) in &eligible_fields {
+        let use_coverage = multi_component_address_form
+            && max_address_coverage >= 2
+            && semantic.is_some_and(is_address_component_semantic)
+            && comp_sems.is_none();
+        let mut scored_entries = Vec::new();
+        for candidate in &eligible_fields {
             if addr_line2 {
-                continue;
+                break;
             }
-            let gid = profile_group_id(field);
-            let fsems = field_semantics(field);
-            let mut score = if multi_component_address_form
-                && max_address_coverage >= 2
-                && semantic.is_some_and(is_address_component_semantic)
-                && comp_sems.is_none()
-            {
-                if semantic.is_some_and(|s| fsems.contains(s)) {
-                    let coverage = group_address_coverage.get(&gid).copied().unwrap_or(1) as i64;
-                    120 + coverage * 60
-                } else {
-                    let cs = candidate_score(field, normalized, semantic);
-                    if cs <= 0 {
-                        continue;
-                    }
-                    cs
-                }
+            let terms = &candidate.terms;
+            let mut score = if use_coverage && semantic.is_some_and(|s| terms.semantics.contains(s)) {
+                120 + group_address_coverage[&candidate.gid] as i64 * 60
             } else {
-                let mut cs = candidate_score(field, normalized, semantic);
+                let mut score = candidate_score(terms, normalized, semantic);
                 if let Some(cset) = comp_sems {
-                    if !cset.iter().any(|s| fsems.contains(s)) {
+                    if !cset.iter().any(|s| terms.semantics.contains(s)) {
                         continue;
                     }
-                    cs = cs.max(100);
+                    score = score.max(100);
                 }
-                if cs <= 0 {
+                if score <= 0 {
                     continue;
                 }
-                cs
+                score
             };
-            score = (score + scope_bonus).max(1);
-            if group_is_primary(&gid, field) {
+            score = (score + candidate.bonus).max(1);
+            if candidate.primary {
                 score += 50;
             }
-            let fid = field.get("field_id").and_then(Value::as_str).unwrap_or("");
+            let fid = candidate.field.get("field_id").and_then(Value::as_str).unwrap_or("");
             if preferred_field_ids.contains(fid)
-                || preferred_group_id.as_deref() == Some(gid.as_str())
+                || preferred_group_id.as_deref() == Some(candidate.gid.as_str())
             {
                 score += 1000;
             }
-            scored_entries.push((score, field, scope_unverified, gid));
+            scored_entries.push((score, candidate));
         }
 
-        scored_entries.sort_by(|a, b| {
-            let a_prim = if group_is_primary(&a.3, a.1) { 0 } else { 1 };
-            let b_prim = if group_is_primary(&b.3, b.1) { 0 } else { 1 };
-            let a_self = if group_matches_self(&a.3) { 0 } else { 1 };
-            let b_self = if group_matches_self(&b.3) { 0 } else { 1 };
-            let a_fid = a.1.get("field_id").and_then(Value::as_str).unwrap_or("");
-            let b_fid = b.1.get("field_id").and_then(Value::as_str).unwrap_or("");
-            (-a.0, a_prim, a_self, a.3.as_str(), a_fid).cmp(&(
-                -b.0,
-                b_prim,
-                b_self,
-                b.3.as_str(),
-                b_fid,
-            ))
+        scored_entries.sort_by_key(|(score, c)| {
+            let fid = c.field.get("field_id").and_then(Value::as_str).unwrap_or("");
+            (-score, !c.primary, !c.matches_self, &c.gid, fid)
         });
 
         let (status, reason): (&str, Option<&str>) = if scored_entries.is_empty() {
             let excluded_matches = !addr_line2
                 && excluded_fields.iter().any(|field| {
-                    candidate_score(field, normalized, semantic) > 0
-                        || comp_sems
-                            .is_some_and(|cset| cset.iter().any(|s| field_semantics(field).contains(s)))
+                    let terms = MatchTerms::new(field);
+                    candidate_score(&terms, normalized, semantic) > 0
+                        || comp_sems.is_some_and(|cset| cset.iter().any(|s| terms.semantics.contains(s)))
                 });
             (
                 "missing",
@@ -596,7 +572,7 @@ pub fn match_form_fields(
                      does not establish a complete address",
                 ),
             )
-        } else if scored_entries[0].2 {
+        } else if scored_entries[0].1.unverified {
             (
                 "ambiguous",
                 Some(
@@ -607,8 +583,8 @@ pub fn match_form_fields(
         } else if scored_entries.len() > 1 && scored_entries[0].0 == scored_entries[1].0 {
             let chrome_groups: HashSet<(Option<&str>, Option<&str>)> = scored_entries
                 .iter()
-                .filter_map(|(_, f, _, _)| {
-                    let prov = f.get("provenance")?.as_object()?;
+                .filter_map(|(_, candidate)| {
+                    let prov = candidate.field.get("provenance")?.as_object()?;
                     if prov.get("source")?.as_str()? == "chrome-structured-address" {
                         Some((
                             prov.get("source_profile_id").and_then(Value::as_str),
@@ -637,7 +613,7 @@ pub fn match_form_fields(
             .iter()
             .take(MAX_CANDIDATE_ROWS)
             .enumerate()
-            .map(|(idx, (score, cand, _, _))| {
+            .map(|(idx, (score, cand))| {
                 enrich_candidate_row(cand, idx + 1, *score, group_metadata)
             })
             .collect();
@@ -657,12 +633,12 @@ pub fn match_form_fields(
                 .map(|s| Value::String(s.into()))
                 .unwrap_or(Value::Null),
         );
-        base.insert("candidates".into(), Value::Array(candidate_rows.clone()));
         let top_score = scored_entries.first().map(|e| e.0);
         let learned = has_learned_preference && status == "matched";
         for (k, v) in decision_fields(status, label, top_score, learned, &candidate_rows) {
             base.insert(k, v);
         }
+        base.insert("candidates".into(), Value::Array(candidate_rows));
         if let Some(r) = reason {
             base.insert("reason".into(), Value::String(r.into()));
         }
@@ -740,7 +716,7 @@ fn enforce_address_group_coherence(
     result: &mut [Map<String, Value>],
     address_row_indices: &[(usize, String, bool)],
     group_address_coverage: &HashMap<String, usize>,
-    group_is_structured: &HashMap<String, bool>,
+    group_is_structured: &HashSet<String>,
     shared_preferred_group_id: Option<&str>,
     group_metadata: &HashMap<String, Map<String, Value>>,
 ) {
@@ -759,7 +735,7 @@ fn enforce_address_group_coherence(
         .iter()
         .filter(|gid| {
             group_address_coverage.get(*gid).copied().unwrap_or(0) >= 2
-                || group_is_structured.get(*gid).copied().unwrap_or(false)
+                || group_is_structured.contains(*gid)
         })
         .cloned()
         .collect();

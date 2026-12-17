@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from . import ATTRIBUTION, __version__
@@ -18,7 +19,16 @@ class _MarkExplicitAction(argparse.Action):
         setattr(namespace, f"_{self.dest}_explicit", True)
 
 
-def _parser() -> argparse.ArgumentParser:
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    parser = _parser(version_only=argv == ["--version"])
+    args = parser.parse_args(argv)
+    from .cli import _dispatch
+
+    return _dispatch(parser, args)
+
+
+def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-autofill",
         description=(
@@ -48,6 +58,8 @@ def _parser() -> argparse.ArgumentParser:
             "License: AGPL-3.0-only with Section 7 attribution terms (ATTRIBUTION.md)"
         ),
     )
+    if version_only:
+        return p
     p.add_argument(
         "--db", default="agent-autofill.sqlite3", help="encrypted SQLite database path"
     )

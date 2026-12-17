@@ -30,7 +30,7 @@ Repository = "https://github.com/lifan-builds/agent-autofill"
 Issues = "https://github.com/lifan-builds/agent-autofill/issues"
 
 [project.scripts]
-agent-autofill = "agent_autofill.cli:main"
+agent-autofill = "agent_autofill.cli_parser:main"
 agent-autofill-server = "agent_autofill.server:main"
 
 [tool.setuptools.packages.find]

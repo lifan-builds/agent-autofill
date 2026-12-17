@@ -5,7 +5,7 @@ use agent_autofill_rs::broker::{Broker, generate_strong_password};
 use agent_autofill_rs::cli::build_status_snapshot;
 use agent_autofill_rs::keychain::{DEFAULT_SERVICE, KeyringProvider, MemoryKeychain};
 use agent_autofill_rs::local::connect_service;
-use agent_autofill_rs::mcp::{ServerTarget, handle_jsonrpc_line, serve_io, tools_catalog};
+use agent_autofill_rs::mcp::{Profile, ServerTarget, handle_jsonrpc_line, serve_io, tools_catalog};
 use agent_autofill_rs::storage::Store;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
@@ -16,6 +16,57 @@ use std::thread;
 
 fn rpc(target: &mut ServerTarget, req: Value) -> Value {
     handle_jsonrpc_line(&req.to_string(), target).expect("expected jsonrpc response")
+}
+
+#[test]
+fn null_request_members_are_distinct_from_omitted_members() {
+    let mut target = ServerTarget::lazy(Profile::Core, None, None, None, None);
+    for (req, message) in [
+        (json!({"id": "p", "method": "ping", "params": null}), "params must be an object"),
+        (json!({"id": "a", "method": "tools/call", "params": {
+            "name": "autofill_tools", "arguments": null
+        }}), "tool arguments must be an object"),
+    ] {
+        let reply = rpc(&mut target, req.clone());
+        assert_eq!(reply["id"], req["id"]);
+        assert_eq!(reply["error"]["message"], message);
+    }
+    assert!(handle_jsonrpc_line(r#"{"id":null,"method":"ping"}"#, &mut target).is_none());
+    assert!(rpc(&mut target, json!({"id": true, "method": "ping"}))["error"].is_object());
+    assert_eq!(rpc(&mut target, json!({"id": 0, "method": "ping"}))["result"], json!({}));
+}
+
+#[test]
+fn ambiguity_uses_all_groups_and_equal_sort_keys_stay_in_input_order() {
+    use agent_autofill_rs::form_memory::match_form_fields;
+
+    let input = serde_json::from_value(json!({"label": "Email address"})).unwrap();
+    let saved: Vec<_> = (0..26)
+        .map(|i| {
+            serde_json::from_value(json!({
+                "field_id": "contact",
+                "display_name": if i == 25 { "Email" } else { "Email address" },
+                "category": format!("item-{i}"),
+                "provenance": {
+                    "source": "chrome-structured-address",
+                    "source_profile_id": "test",
+                    "source_guid": if i == 25 { "second" } else { "first" }
+                }
+            })).unwrap()
+        })
+        .collect();
+    let rows = match_form_fields(
+        &[input], &saved, &Default::default(), None, None, &Default::default(),
+    ).unwrap();
+    let row = &rows[0];
+    assert_eq!(row["status"], "ambiguous");
+    assert!(row["reason"].as_str().unwrap().contains("multiple Chrome profile groups"));
+    assert_eq!(row["candidates"], row["candidate_rows"]);
+    let candidates = row["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 25);
+    for (i, entry) in candidates.iter().enumerate() {
+        assert_eq!(entry["category"], format!("item-{i}"));
+    }
 }
 
 #[test]

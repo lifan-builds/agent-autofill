@@ -142,27 +142,24 @@ def _scope_eligibility(
     return (True, bonus, scope_unverified)
 
 
-def _is_chrome_structured_field(field: dict[str, Any]) -> bool:
-    provenance = field.get("provenance")
-    return (
-        isinstance(provenance, dict)
-        and provenance.get("source") == "chrome-structured-address"
-    )
+class _MatchTerms:
+    def __init__(self, field: dict[str, Any]):
+        self.field_id = normalize_form_label(field.get("field_id", ""))
+        self.display = normalize_form_label(field.get("display_name", ""))
+        self.category = normalize_form_label(field.get("category", ""))
+        self.semantics = _field_semantics(field)
 
 
-def _candidate_score(field: dict[str, Any], normalized: str, semantic: str | None) -> int:
-    field_id = normalize_form_label(field.get("field_id", ""))
-    display = normalize_form_label(field.get("display_name", ""))
-    category = normalize_form_label(field.get("category", ""))
-    field_semantics = _field_semantics(field)
+def _candidate_score(terms: _MatchTerms, normalized: str, semantic: str | None) -> int:
+    field_id, display = terms.field_id, terms.display
     score = 0
-    if semantic and semantic in field_semantics:
+    if semantic and semantic in terms.semantics:
         score += 100
     if normalized and normalized == display:
         score += 80
     if normalized and normalized == field_id:
         score += 70
-    if semantic and semantic in {field_id, display, category}:
+    if semantic and semantic in (field_id, display, terms.category):
         score += 40
     if normalized and display:
         norm_pad = f" {normalized} "
@@ -231,12 +228,12 @@ def _decision_fields(
 
 def _enrich_candidate_row(
     candidate: dict[str, Any],
+    gid: str,
     *,
     rank: int,
     score: int,
     group_metadata: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    gid = profile_group_id(candidate)
     row: dict[str, Any] = {
         key: candidate[key]
         for key in (
@@ -284,6 +281,37 @@ def _enrich_candidate_row(
     return row
 
 
+class _Candidate:
+    """Saved metadata prepared once for all inputs in one form."""
+
+    def __init__(
+        self,
+        field: dict[str, Any],
+        bonus: int,
+        unverified: bool,
+        group_metadata: dict[str, dict[str, Any]] | None,
+    ) -> None:
+        self.field = field
+        self.bonus = bonus
+        self.unverified = unverified
+        self.terms = _MatchTerms(field)
+        self.gid = profile_group_id(field)
+        info = (group_metadata or {}).get(self.gid)
+        provenance = field.get("provenance")
+        self.chrome_group = None
+        if isinstance(provenance, dict) and provenance.get("source") == "chrome-structured-address":
+            self.chrome_group = (
+                provenance.get("source_profile_id"),
+                provenance.get("source_guid") or provenance.get("source_guid_hash"),
+            )
+        self.primary = (
+            isinstance(info, dict) and info.get("is_primary") is True
+        ) or (
+            isinstance(provenance, dict) and provenance.get("is_primary") is True
+        )
+        self.matches_self = isinstance(info, dict) and info.get("matches_self_profile") is True
+
+
 def match_form_fields(
     fields: list[dict[str, Any]],
     profile_fields: list[dict[str, Any]],
@@ -295,16 +323,25 @@ def match_form_fields(
 ) -> list[dict[str, Any]]:
     """Return value-free mapping guidance for visible form fields."""
 
-    eligible_fields: list[tuple[dict[str, Any], int, bool]] = []
-    excluded_fields: list[dict[str, Any]] = []
-    for field in profile_fields:
-        ok, bonus, unverified = _scope_eligibility(field, target_origin, purpose)
-        if ok:
-            eligible_fields.append((field, bonus, unverified))
-        else:
-            excluded_fields.append(field)
-
     classified = [classify_form_field(raw) for raw in fields]
+    scorable = [
+        item.routed_status is None and not _is_address_line2_field(raw, item.label)
+        for raw, item in zip(fields, classified, strict=True)
+    ]
+    group_semantics: dict[str, set[str]] = {}
+    group_is_structured: set[str] = set()
+    eligible_fields: list[_Candidate] = []
+    excluded_fields: list[dict[str, Any]] = []
+    for field in (profile_fields if any(scorable) else ()):
+        ok, bonus, unverified = _scope_eligibility(field, target_origin, purpose)
+        if not ok:
+            excluded_fields.append(field)
+            continue
+        candidate = _Candidate(field, bonus, unverified, group_metadata)
+        eligible_fields.append(candidate)
+        group_semantics.setdefault(candidate.gid, set()).update(candidate.terms.semantics)
+        if candidate.chrome_group is not None:
+            group_is_structured.add(candidate.gid)
 
     form_address_semantics: set[str] = set()
     shared_preferred_by_section: dict[str | None, str] = {}
@@ -323,35 +360,16 @@ def match_form_fields(
                 shared_preferred_by_section[item.section] = pref_gid
 
     multi_component_address_form = len(form_address_semantics) >= 2
-    group_semantics: dict[str, set[str]] = {}
-    group_is_structured: dict[str, bool] = {}
-    for field, _, _ in eligible_fields:
-        gid = profile_group_id(field)
-        group_semantics.setdefault(gid, set()).update(_field_semantics(field))
-        if _is_chrome_structured_field(field):
-            group_is_structured[gid] = True
-
     group_address_coverage: dict[str, int] = {
         gid: len(sems & form_address_semantics)
         for gid, sems in group_semantics.items()
     }
     max_address_coverage = max(group_address_coverage.values(), default=0)
 
-    def _group_is_primary(gid: str, field: dict[str, Any]) -> bool:
-        info = (group_metadata or {}).get(gid)
-        if isinstance(info, dict) and info.get("is_primary") is True:
-            return True
-        provenance = field.get("provenance")
-        return isinstance(provenance, dict) and provenance.get("is_primary") is True
-
-    def _group_matches_self(gid: str) -> bool:
-        info = (group_metadata or {}).get(gid)
-        return isinstance(info, dict) and info.get("matches_self_profile") is True
-
     result: list[dict[str, Any]] = []
     address_rows_by_section: dict[str | None, list[tuple[int, str, bool]]] = {}
 
-    for raw, item in zip(fields, classified, strict=True):
+    for raw, item, can_score in zip(fields, classified, scorable, strict=True):
         label = item.label
         normalized = item.normalized_label
         uid = _extract_locator_uid(raw)
@@ -392,7 +410,6 @@ def match_form_fields(
             base["section"] = section
 
         split_phone = _is_split_phone_field(raw, label, semantic)
-        is_address_line2 = _is_address_line2_field(raw, label)
         composite_semantics = _COMPOSITE_SEMANTICS.get(normalized)
         preference = (
             {}
@@ -409,74 +426,49 @@ def match_form_fields(
             preferred_group_id and semantic in _ADDRESS_COMPONENT_SEMANTICS
         )
 
-        def score_field(
-            field: dict[str, Any],
-            scope_bonus: int,
-            normalized=normalized,
-            semantic=semantic,
-            composite_semantics=composite_semantics,
-            preferred_field_ids=preferred_field_ids,
-            preferred_group_id=preferred_group_id,
-            is_address_line2=is_address_line2,
-        ) -> int:
-            if is_address_line2:
-                return 0
-            gid = profile_group_id(field)
-            if (
-                multi_component_address_form
-                and max_address_coverage >= 2
-                and semantic in _ADDRESS_COMPONENT_SEMANTICS
-                and not composite_semantics
-            ):
-                if semantic in _field_semantics(field):
-                    coverage = group_address_coverage.get(gid, 1)
-                    score = 120 + coverage * 60
-                else:
-                    score = _candidate_score(field, normalized, semantic)
-                    if score <= 0:
-                        return 0
+        use_coverage = (
+            multi_component_address_form
+            and max_address_coverage >= 2
+            and semantic in _ADDRESS_COMPONENT_SEMANTICS
+            and not composite_semantics
+        )
+        scored_entries: list[tuple[int, _Candidate]] = []
+        for candidate in (eligible_fields if can_score else ()):
+            terms = candidate.terms
+            if use_coverage and semantic in terms.semantics:
+                score = 120 + group_address_coverage[candidate.gid] * 60
             else:
-                score = _candidate_score(field, normalized, semantic)
+                score = _candidate_score(terms, normalized, semantic)
                 if composite_semantics:
-                    if not (_field_semantics(field) & composite_semantics):
-                        return 0
+                    if terms.semantics.isdisjoint(composite_semantics):
+                        continue
                     score = max(score, 100)
                 if score <= 0:
-                    return 0
-
-            score = max(1, score + scope_bonus)
-            if _group_is_primary(gid, field):
+                    continue
+            score = max(1, score + candidate.bonus)
+            if candidate.primary:
                 score += 50
-            if field.get("field_id") in preferred_field_ids or (
-                isinstance(preferred_group_id, str) and gid == preferred_group_id
+            if candidate.field.get("field_id") in preferred_field_ids or (
+                isinstance(preferred_group_id, str) and candidate.gid == preferred_group_id
             ):
                 score += 1000
-            return score
-
-        scored_entries: list[tuple[int, dict[str, Any], bool]] = []
-        for field, scope_bonus, scope_unverified in eligible_fields:
-            computed = score_field(field, scope_bonus)
-            if computed > 0:
-                scored_entries.append((computed, field, scope_unverified))
+            scored_entries.append((score, candidate))
 
         scored_entries.sort(
-            key=lambda item: (
-                -item[0],
-                0 if _group_is_primary(profile_group_id(item[1]), item[1]) else 1,
-                0 if _group_matches_self(profile_group_id(item[1])) else 1,
-                profile_group_id(item[1]),
-                str(item[1].get("field_id", "")),
+            key=lambda entry: (
+                -entry[0],
+                not entry[1].primary,
+                not entry[1].matches_self,
+                entry[1].gid,
+                str(entry[1].field.get("field_id", "")),
             )
         )
 
         if not scored_entries:
-            excluded_matches = not is_address_line2 and any(
-                _candidate_score(field, normalized, semantic) > 0
-                or bool(
-                    composite_semantics
-                    and (_field_semantics(field) & composite_semantics)
-                )
-                for field in excluded_fields
+            excluded_matches = can_score and any(
+                _candidate_score(terms, normalized, semantic) > 0
+                or (composite_semantics and not terms.semantics.isdisjoint(composite_semantics))
+                for terms in map(_MatchTerms, excluded_fields)
             )
             status = "missing"
             reason = (
@@ -497,7 +489,7 @@ def match_form_fields(
                 "address group or ask for missing components; one matching component "
                 "does not establish a complete address"
             )
-        elif scored_entries[0][2]:
+        elif scored_entries[0][1].unverified:
             status = "ambiguous"
             reason = (
                 "saved profile field is restricted to specific origins or purposes; "
@@ -506,14 +498,8 @@ def match_form_fields(
         elif len(scored_entries) > 1 and scored_entries[0][0] == scored_entries[1][0]:
             status = "ambiguous"
             chrome_groups = {
-                (
-                    field["provenance"].get("source_profile_id"),
-                    field["provenance"].get("source_guid")
-                    or field["provenance"].get("source_guid_hash"),
-                )
-                for _, field, _ in scored_entries
-                if isinstance(field.get("provenance"), dict)
-                and field["provenance"].get("source") == "chrome-structured-address"
+                candidate.chrome_group for _, candidate in scored_entries
+                if candidate.chrome_group is not None
             }
             if len(chrome_groups) > 1:
                 reason = "multiple Chrome profile groups match; acting agent chooses one by meaning before reading values"
@@ -525,12 +511,13 @@ def match_form_fields(
 
         candidate_rows = [
             _enrich_candidate_row(
-                candidate,
+                candidate.field,
+                candidate.gid,
                 rank=rank,
                 score=score,
                 group_metadata=group_metadata,
             )
-            for rank, (score, candidate, _) in enumerate(
+            for rank, (score, candidate) in enumerate(
                 scored_entries[:_MAX_CANDIDATE_ROWS], start=1
             )
         ]
@@ -589,7 +576,7 @@ def _enforce_address_group_coherence(
     *,
     address_row_indices: list[tuple[int, str, bool]],
     group_address_coverage: dict[str, int],
-    group_is_structured: dict[str, bool],
+    group_is_structured: set[str],
     shared_preferred_group_id: str | None,
     group_metadata: dict[str, dict[str, Any]] | None,
 ) -> None:
@@ -605,7 +592,7 @@ def _enforce_address_group_coherence(
     multi_groups = {
         gid
         for gid in candidate_gids
-        if group_address_coverage.get(gid, 0) >= 2 or group_is_structured.get(gid, False)
+        if group_address_coverage.get(gid, 0) >= 2 or gid in group_is_structured
     }
     primary_groups = {
         gid
