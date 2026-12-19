@@ -46,11 +46,12 @@ The extension checks for a visible, unambiguous existing-account login before
 consuming a handle, then verifies origin and fields again at delivery. Hidden,
 multiple-password, and password-creation forms require manual recovery. On a
 username-first page, a paired request fills only the username and leaves the
-handle unused; continue on the site and refresh at the password step.
+handle unused. At the password step, refresh requests and select the same
+request again. The extension checks the form again and skips the username.
 
 Unused manual handles remain only in the open popup after preflight failures.
-Once consumption starts, the popup clears them even on timeout because delivery
-may have occurred. Request a fresh handoff in that case. The broker retains
+If the popup times out after delivery may have started, check the form before
+continuing. Do not fill again or request a fresh handoff. The broker retains
 unconsumed handoffs encrypted for paired discovery, rejects them after expiry,
 and clears the handoff when consumed; they are never
 included in audits or diagnostics. The extension never navigates, clicks, or

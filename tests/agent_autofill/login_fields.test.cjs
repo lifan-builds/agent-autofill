@@ -15,7 +15,7 @@ function fixture({users = 1, passwords = 1, hidden = false, newPassword = false}
     }
     get value() { throw Error('Destination read'); }
     set value(value) { this.currentValue = value; this.validity.valueMissing = !value; this.writes++; }
-    getClientRects() { return hidden ? [] : [1]; }
+    getClientRects() { return hidden || this.hidden ? [] : [1]; }
     dispatchEvent(event) { this.events.push(event.type); }
   }
   const user = Array.from({length: users}, () => new Input());
@@ -58,6 +58,57 @@ test('username-first step fills only the username and does not submit', () => {
   assert.equal(f.user[0].currentValue, 'synthetic-user');
   assert.deepEqual(f.user[0].events, ['input', 'change']);
   assert.equal(f.run('fill', 'https://example.test', 'user', 'secret').state, 'changed');
+});
+
+test('an existing password field can appear during username delivery but needs a separate checked step', () => {
+  const origin = 'https://example.test';
+  for (const change of ['none', 'clear', 'disable', 'replace', 'redirect', 'replaceUser', 'resetAfterCheck']) {
+    const f = fixture();
+    const user = f.user[0], pass = f.pass[0];
+    const form = user.form = pass.form = {action: origin};
+    pass.hidden = true;
+    user.dispatchEvent = event => { if (event.type === 'change') pass.hidden = false; };
+    const first = {attempt:'first'};
+    const next = {attempt:'next', skipUsername:true, usernameAttempt:first.attempt};
+    assert.equal(f.run('check', origin, null, null, first).state, 'username');
+    assert.equal(f.run('username', origin, 'synthetic', null, first).state, 'username_filled');
+    assert.equal(f.run('review', origin, null, null, first).state, 'username_filled');
+    assert.equal(pass.writes, 0);
+    if (change === 'clear') user.validity.valueMissing = true;
+    if (change === 'disable') user.disabled = true;
+    if (change === 'replace') f.pass[0] = Object.assign(fixture().pass[0], {form});
+    if (change === 'redirect') form.action += '/different';
+    if (change === 'replaceUser') {
+      f.user[0] = Object.assign(fixture().user[0], {form, validity:{valueMissing:false}});
+    }
+    const state = f.run('check', origin, null, null, next).state;
+    if (['none', 'resetAfterCheck'].includes(change)) {
+      assert.equal(state, 'password');
+      if (change === 'resetAfterCheck') user.validity.valueMissing = true;
+      assert.equal(f.run('fill', origin, 'synthetic', 'synthetic', next).state,
+        change === 'none' ? 'filled' : 'changed');
+    } else assert.equal(state, 'changed', change);
+    assert.equal(user.writes, 1);
+    assert.equal(f.pass[0].writes, change === 'none' ? 1 : 0);
+  }
+});
+
+test('revealing a replacement or redirecting the form is not a username-only completion', () => {
+  for (const change of ['replace', 'redirect', 'differentForm']) {
+    const f = fixture();
+    const origin = 'https://example.test';
+    const form = f.user[0].form = f.pass[0].form = {action: origin};
+    f.pass[0].hidden = true;
+    f.user[0].dispatchEvent = () => {
+      if (change === 'replace') f.pass[0] = Object.assign(fixture().pass[0], {form});
+      if (change === 'redirect') form.action += '/changed';
+      if (change === 'differentForm') f.pass[0].form = {};
+      f.pass[0].hidden = false;
+    };
+    assert.equal(f.run('check', origin).state, 'username');
+    assert.equal(f.run('username', origin, 'synthetic').state, 'changed');
+    assert.equal(f.pass[0].writes, 0);
+  }
 });
 
 test('reactive replacement never reports a successful fill on a detached field', () => {

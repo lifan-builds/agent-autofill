@@ -17,6 +17,7 @@ let pageState = {tabId: null, origin: null, supported: false};
 let bridgeReady = false;
 let filling = false;
 let refreshingRequests = false;
+let healthRevision = 0;
 const UNCERTAIN = "Delivery uncertain. Check the form before continuing. Do not fill again.";
 const warningKey = tab => "deliveryWarning:" + tab;
 
@@ -158,7 +159,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 1800) {
   return withDeadline(response, timeoutMs, controller);
 }
 
-async function checkBridge() {
+async function checkBridge(revision) {
   let bridgeUrl;
   try {
     bridgeUrl = normalizeBridgeUrl(bridgeInput.value);
@@ -174,6 +175,7 @@ async function checkBridge() {
       method: "OPTIONS",
       mode: "cors",
     });
+    if (revision !== healthRevision) return false;
     bridgeReady = response.status === 204 || response.ok;
     setElementStatus(
       bridgeStatus,
@@ -183,6 +185,7 @@ async function checkBridge() {
       bridgeReady ? "ok" : "warn",
     );
   } catch (_) {
+    if (revision !== healthRevision) return false;
     bridgeReady = false;
     setElementStatus(
       bridgeStatus,
@@ -196,30 +199,34 @@ async function checkBridge() {
 
 async function refreshState() {
   if (filling) return;
+  const revision = ++healthRevision;
   refreshButton.disabled = true;
-  setStatus("Checking local bridge and active origin…");
-  let uncertain = false;
+  let uncertain = status.textContent === UNCERTAIN;
+  if (!uncertain) setStatus("Checking local bridge and active origin…");
   try {
-    pageState = await activeTabState();
-    const key = warningKey(pageState.tabId);
+    const page = await activeTabState();
+    const key = warningKey(page.tabId);
     uncertain = (await chrome.storage.session.get(key))[key];
+    if (revision !== healthRevision) return;
+    pageState = page;
     renderOrigin();
-    await checkBridge();
+    await checkBridge(revision);
   } catch (_) {
+    if (revision !== healthRevision) return;
     pageState = {tabId: null, origin: null, supported: false};
     renderOrigin();
     bridgeReady = false;
     fillButton.disabled = true;
     setElementStatus(bridgeStatus, "Bridge status could not be checked.", "warn");
-  } finally {
-    refreshButton.disabled = false;
-    if (uncertain) {
-      setStatus(UNCERTAIN, "warn");
-    } else if (!bridgeReady || !pageState.supported) {
-      setStatus("Resolve the origin or bridge message above before consuming a handle.", "warn");
-    } else {
-      setStatus("");
-    }
+  }
+  if (revision !== healthRevision) return;
+  refreshButton.disabled = false;
+  if (uncertain) {
+    setStatus(UNCERTAIN, "warn");
+  } else if (!bridgeReady || !pageState.supported) {
+    setStatus("Resolve the origin or bridge message above before consuming a handle.", "warn");
+  } else {
+    setStatus("");
   }
 }
 
@@ -358,6 +365,9 @@ fillButton.addEventListener("click", async () => {
   }
   savePreferences();
   filling = true;
+  // A health check started before this selection no longer owns the popup.
+  const revision = ++healthRevision;
+  refreshButton.disabled = true;
   fillButton.disabled = true;
   setStatus("Checking the active origin before consuming the handle…");
   try {
@@ -383,15 +393,23 @@ fillButton.addEventListener("click", async () => {
     if (!checkedPage.supported) {
       throw new Error("Open the supported HTTPS page before consuming the handle.");
     }
-    if (!(await checkBridge())) {
+    if (!(await checkBridge(revision))) {
       throw new Error("The loopback bridge is unavailable; no handle was consumed.");
     }
     const bridgeUrl = normalizeBridgeUrl(bridgeInput.value);
     const requestedFillMode = selected?.fill_mode || "login";
     const isChromeSaveMode = requestedFillMode === "chrome_save";
     const isNewPasswordMode = requestedFillMode === "signup" || requestedFillMode === "password_change";
-    const options = {attempt: crypto.randomUUID(), fillMode: requestedFillMode, skipUsername: Boolean(session[key])};
+    const prior = session[key];
+    const options = {attempt: crypto.randomUUID(), fillMode: requestedFillMode, skipUsername: Boolean(prior)};
+    if (prior) options.usernameAttempt = prior.attempt;
     const preflight = await loginStep(tab, null, ["check", targetOrigin, null, null, options]);
+    if (prior && (preflight.state === "changed" ||
+        (preflight.newPage && preflight.documentId === prior.documentId))) {
+      started = true;
+      await chrome.storage.session.set({[key]: "used", [warning]: true});
+      return uncertain();
+    }
     const usernameOnly = preflight.state === "username";
     const expectedPasswordState = isChromeSaveMode
       ? "chrome_save"
@@ -399,6 +417,10 @@ fillButton.addEventListener("click", async () => {
         ? "signup_password"
         : "password";
     if (!usernameOnly && preflight.state !== expectedPasswordState) {
+      if (prior && requestedFillMode === "login") {
+        setStatus("Check the form before continuing. No password was sent.", "warn");
+        return;
+      }
       throw new Error(
         isChromeSaveMode
           ? "Open any page on the matching origin to save this credential to Chrome Password Manager. No handle was consumed."
@@ -436,7 +458,8 @@ fillButton.addEventListener("click", async () => {
     if (usernameOnly) {
       const result = await loginStep(tab, preflight.documentId, ["username", targetOrigin, selected.username, null, options]);
       if (!await confirmed(result)) return uncertain();
-      await chrome.storage.session.set({[key]: {usernameTab: tab}, [warning]: false});
+      const receipt = {usernameTab: tab, documentId: preflight.documentId, attempt: options.attempt};
+      await chrome.storage.session.set({[key]: receipt, [warning]: false});
       setStatus("Username sent. Check the form and continue to the password step on the site.", "ok");
       return;
     }
@@ -494,6 +517,7 @@ fillButton.addEventListener("click", async () => {
       detail.textContent = "";
     }
     filling = false;
+    refreshButton.disabled = false;
     updateFillButton();
   }
 });

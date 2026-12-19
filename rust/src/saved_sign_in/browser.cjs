@@ -38,7 +38,7 @@ async function run() {
     checkVisibility() {return true;}
     getClientRects() {return [{}];}
     getBoundingClientRect() {return {x:0,y:0,width:160,height:24};}
-    set value(v) {if (v !== expected) throw Error(); writes++;}
+    set value(v) {if (v !== expected) throw Error(); writes++; this.validity.valueMissing=false;}
     get value() {reads++; throw Error();}
     dispatchEvent() {submits++;}
   }
@@ -79,6 +79,15 @@ async function run() {
       }
     }
     const result = vm.runInContext("(" + injection.func.toString() + ")",page)(...injection.args);
+    if (result === "filled") {
+      if (mode === "reset-after-write") field.validity.valueMissing = true;
+      if (mode === "replace-after-write") {
+        field = new Input();
+        field.validity.valueMissing = false; // Nonempty replacement still has the wrong identity.
+      }
+      if (mode === "expired-after-write") page.Date = {now:()=>Number.MAX_SAFE_INTEGER};
+    }
+    if (injection.args[3] && (injection.args[2] !== null || mode === "lost-review")) throw Error();
     return [{documentId, frameId:0, result}];
   }};
   const fetch = async (url, options) => {
@@ -90,6 +99,7 @@ async function run() {
     if (action === "claim" && mode === "forget-racing") await node("forget-pairing").listeners.click();
     if (action === "ack") {
       acks++;
+      if (mode === "reset-during-ack") field.validity.valueMissing = true;
       if (mode === "forget-ack") await node("forget-pairing").listeners.click();
       if (mode === "lost") throw Error();
       if (mode === "forged-ack") payload.mac = "0".repeat(64);
@@ -127,6 +137,10 @@ async function run() {
   if (mode === "redirect") form.action += "/other";
   await node("refresh-requests").listeners.click();
   const confirmed = node("status").textContent.startsWith("Verification filled");
+  if (mode.endsWith("-after-write") || mode === "lost-review") {
+    if (acks || !node("status").textContent.startsWith("Delivery uncertain.")) throw Error();
+  }
+  if (mode === "reset-during-ack" && (acks !== 1 || !node("status").textContent.startsWith("Delivery uncertain."))) throw Error();
   if (["forget-racing","forget-in-transit","forget-dispatched","forget-ack"].includes(mode)) {
     if (storage.pairingToken || storage.savedSignIn) throw Error();
     const notice = mode === "forget-racing" ? "Verification canceled." : "Delivery uncertain.";

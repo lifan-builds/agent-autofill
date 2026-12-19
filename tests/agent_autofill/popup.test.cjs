@@ -247,6 +247,39 @@ test('username completion permits only the next step and never rewrites the user
   assert.match(next.node('status').textContent, /Login details sent/);
 });
 
+test('a pending health response cannot replace the lost-delivery warning', async () => {
+  for (const healthy of [true, false]) {
+    const f = await fixture();
+    const fetch = f.sandbox.fetch;
+    let settle;
+    f.sandbox.fetch = (url, options) => {
+      if (!settle && options.method === 'OPTIONS') {
+        return new Promise((resolve, reject) => {
+          settle = () => healthy ? resolve({ok:true}) : reject(Error());
+        });
+      }
+      return fetch(url, options);
+    };
+    const pending = vm.runInContext('refreshState()', f.sandbox);
+    await new Promise(resolve => setImmediate(resolve));
+    const execute = f.sandbox.chrome.scripting.executeScript;
+    f.sandbox.chrome.scripting.executeScript = async req => {
+      const reply = await execute(req);
+      if (req.args[0] === 'fill') throw Error();
+      return reply;
+    };
+    await f.click();
+    const warning = f.node('status').textContent;
+    assert.match(warning, /uncertain.*Check the form/);
+    settle();
+    await pending;
+    assert.equal(f.node('status').textContent, warning);
+    await f.node('refresh-requests').listeners.click();
+    assert.equal(f.node('status').textContent, warning);
+    assert.equal(f.calls.filter(c => c.args?.[0] === 'fill').length, 1);
+  }
+});
+
 test('a late script response cannot restore success after the popup timeout', async () => {
   const f = await fixture();
   let resume;

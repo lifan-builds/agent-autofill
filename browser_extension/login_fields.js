@@ -38,12 +38,12 @@ function loginPage(action, expectedOrigin, username, password, options) {
     && !element.matches?.(":disabled, [inert] *")
     && element.getClientRects().length > 0
     && getComputedStyle(element).visibility !== "hidden";
-  const passwordFields = () => [...document.querySelectorAll('input[type="password"]')].filter(usable);
-  const usernameFields = () => [...document.querySelectorAll(
+  const allPasswords = () => [...document.querySelectorAll('input[type="password"]')];
+  const allUsers = () => [...document.querySelectorAll(
     'input[autocomplete="username"], input[type="email"], input[name*="user" i], input[id*="user" i]'
-  )].filter(el => el.type !== "password" && usable(el));
-  const passwords = passwordFields();
-  const usernames = usernameFields();
+  )].filter(el => el.type !== "password");
+  const passwords = allPasswords().filter(usable);
+  const usernames = allUsers().filter(usable);
   if (usernames.length > 1) return {state: "ambiguous"};
   const user = usernames[0];
   let targetPasswords = passwords;
@@ -64,28 +64,6 @@ function loginPage(action, expectedOrigin, username, password, options) {
   if (!pass && !user) return {state: "missing"};
   if (pass && user && pass.form !== user.form) return {state: "ambiguous"};
   const state = pass ? (isNewPasswordMode ? "signup_password" : "password") : "username";
-  if (action === "check") {
-    // Keep references in this document's isolated world. A replacement with
-    // identical attributes is still a different destination.
-    const href = location.href;
-    const fields = [...usernames, ...passwords].map(element => {
-      const {form, name, id, type, autocomplete} = element;
-      const action = form?.action, method = form?.method, target = form?.target;
-      return current => current === element && element.form === form && element.name === name &&
-        element.id === id && element.type === type && element.autocomplete === autocomplete &&
-        form?.action === action && form?.method === method && form?.target === target;
-    });
-    globalThis.checkedLogin = {attempt: opts.attempt, fillMode, state, valid() {
-      const current = [...usernameFields(), ...passwordFields()];
-      return location.href === href && current.length === fields.length &&
-        fields.every((matches, i) => matches(current[i]));
-    }};
-    return {state};
-  }
-  if (!checked || checked.attempt !== opts.attempt || checked.fillMode !== fillMode ||
-      checked.state !== state || !checked.valid()) {
-    return {state: "changed"};
-  }
   // Ask the browser for a missing-input flag. No field value crosses back
   // into JS, even for optional inputs or after synchronous page handlers.
   const missing = element => {
@@ -95,16 +73,71 @@ function loginPage(action, expectedOrigin, username, password, options) {
     try { return element.validity.valueMissing; }
     finally { element.required = false; }
   };
+  if (action === "check") {
+    const continuing = opts.skipUsername && fillMode === "login";
+    const prior = globalThis.usernameStep;
+    if (continuing) {
+      if (prior) {
+        if (prior.attempt !== opts.usernameAttempt || !prior.matches(user, pass)) return {state: "changed"};
+      } else if (allUsers().length || !pass) {
+        return {state: "changed"};
+      }
+    }
+    // Keep references in this document's isolated world. A replacement with
+    // identical attributes is still a different destination.
+    const href = location.href;
+    const rememberForm = form => {
+      const {action, method, target} = form || {};
+      return () => form?.action === action && form?.method === method && form?.target === target;
+    };
+    const remember = element => {
+      const {form, name, id, type, autocomplete} = element;
+      const unchanged = rememberForm(form);
+      return current => current === element && element.form === form && element.name === name &&
+        element.id === id && element.type === type && element.autocomplete === autocomplete && unchanged();
+    };
+    const fields = [...usernames, ...passwords].map(remember);
+    // A username handler may reveal an existing password field. It cannot
+    // choose a different field or turn this operation into a password write.
+    const form = user?.form;
+    const unchanged = rememberForm(form);
+    const hidden = state === "username" && fillMode === "login" && form
+      ? allPasswords().filter(el => el.form === form) : [];
+    const reveal = hidden.length === 1 && !hidden[0].disabled && !hidden[0].readOnly &&
+      hidden[0].autocomplete !== "new-password"
+      ? remember(hidden[0]) : null;
+    globalThis.checkedLogin = {attempt: opts.attempt, fillMode, state, valid(usernameSent) {
+      const current = [...allUsers().filter(usable), ...allPasswords().filter(usable)];
+      if (location.href !== href || !fields.every((matches, i) => matches(current[i]))) return false;
+      return current.length === fields.length ||
+        (usernameSent && current.length === fields.length + 1 && reveal?.(current.at(-1)));
+    }, matches(nextUser, nextPass) {
+      if (location.href !== href || !unchanged() || (nextPass && nextPass.form !== form)) return false;
+      if (hidden.length && nextPass && !reveal?.(nextPass)) return false;
+      return nextUser ? fields[0](nextUser) && !missing(nextUser)
+        : !user.isConnected && !allUsers().length;
+    }};
+    return continuing && !prior ? {state, newPage: true} : {state};
+  }
+  if (!checked || checked.attempt !== opts.attempt || checked.fillMode !== fillMode ||
+      (action !== "review" && checked.state !== state) || !checked.valid(action === "review")) {
+    return {state: "changed"};
+  }
   // The reply can be delayed while handlers replace or clear the form. The
   // final check is document-bound and receives no username or password.
   if (action === "review") {
     if (!checked.written || checked.written.some(missing)) return {state: "changed"};
-    return {state: pass ? "filled" : "username_filled"};
+    if (checked.state !== "username") return {state: "filled"};
+    if (fillMode === "login") globalThis.usernameStep = {attempt: checked.attempt, matches: checked.matches};
+    return {state: "username_filled"};
   }
   if (checked.written || (action !== "fill" && action !== "username") ||
       (action === "fill") !== Boolean(pass)) return {state: "changed"};
-  const written = [];
-  const intact = () => checked.valid() && !written.some(missing);
+  delete globalThis.usernameStep;
+  // A retained username is a prerequisite throughout the password step.
+  // Include it in the final review without ever writing it again.
+  const written = fillMode === "login" && opts.skipUsername && user ? [user] : [];
+  const intact = () => checked.valid(action === "username" && written.length > 0) && !written.some(missing);
   const setValue = (element, value) => {
     if (!value || typeof value !== "string" || !intact()) return false;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(element, value);

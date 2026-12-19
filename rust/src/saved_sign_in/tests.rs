@@ -445,6 +445,21 @@ fn offline_status_fixture() {
 }
 
 #[test]
+fn changes_before_verification_confirmation_never_acknowledge_or_repeat() {
+    for mode in [
+        "reset-after-write",
+        "replace-after-write",
+        "expired-after-write",
+        "lost-review",
+    ] {
+        browser(mode, "indeterminate", 1);
+    }
+    // The single acknowledgement was already sent. Only the popup can
+    // reflect a reset while the authenticated response is in transit.
+    browser("reset-during-ack", "filled", 1);
+}
+
+#[test]
 fn revalidate_destination() {
     for (mode, expected) in [
         ("captcha", "owner_action_required"),

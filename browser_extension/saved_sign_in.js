@@ -3,7 +3,7 @@
 
 // Executed in Chrome's isolated top frame. Only the fixed saved-login challenge
 // layout is supported. A page can decline a write, never authorize one.
-function signInPage(origin, attempt, delivery) {
+function signInPage(origin, attempt, delivery, review = null) {
   const previous = globalThis.savedLoginCheck;
   delete globalThis.savedLoginCheck;
   previous?.observer.disconnect();
@@ -20,11 +20,12 @@ function signInPage(origin, attempt, delivery) {
   const form = document.forms[0];
   const fields = document.querySelectorAll("input");
   const field = fields[0];
+  const mustBeEmpty = !review;
   if (form.id !== "verify-sign-in" || form.method !== "post" || form.action !== location.href ||
       form.target || form.dataset.challenge !== challenge || form.elements.length !== 1 ||
       fields.length !== 1 || field.form !== form || field.type !== "text" ||
       field.id !== "sign-in-code" || field.autocomplete !== "one-time-code" ||
-      !field.required || !field.willValidate || !field.validity.valueMissing ||
+      !field.required || !field.willValidate || field.validity.valueMissing !== mustBeEmpty ||
       !field.isConnected || field.closest("[hidden],[inert],[aria-hidden=true]") ||
       !field.checkVisibility({opacityProperty: true, visibilityProperty: true}) ||
       !field.getClientRects().length) return "owner_action_required";
@@ -32,12 +33,15 @@ function signInPage(origin, attempt, delivery) {
   if (rect.width <= 0 || rect.height <= 0 ||
       document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) !== field) return "refused";
 
-  if (!delivery) {
+  const watch = observer => observer.observe(document, {
+    subtree: true, attributes: true, childList: true, characterData: true,
+  });
+  if (!delivery && !review) {
     const observer = new MutationObserver(() => {
       observer.disconnect();
       delete globalThis.savedLoginCheck;
     });
-    observer.observe(document, {subtree: true, attributes: true, childList: true, characterData: true});
+    watch(observer);
     globalThis.savedLoginCheck = {form, field, challenge, attempt, observer};
     window.addEventListener("pagehide", () => {
       observer.disconnect();
@@ -45,12 +49,23 @@ function signInPage(origin, attempt, delivery) {
     }, {once: true});
     return {challenge};
   }
-  if (previous?.attempt !== attempt || previous.form !== form || previous.field !== field ||
-      previous.challenge !== challenge || delivery.challenge !== challenge ||
-      !/^[0-9]{6}$/.test(delivery.code)) return "refused";
+  if (!previous || previous.attempt !== attempt || previous.form !== form ||
+      previous.field !== field || previous.challenge !== challenge) return "refused";
+  if (review) {
+    if (delivery || !(Date.now() < previous.writtenUntil)) return "refused";
+    if (review === "ack") {
+      globalThis.savedLoginCheck = previous;
+      watch(previous.observer);
+    }
+    return "confirmed";
+  }
+  if (previous.writtenUntil || delivery.challenge !== challenge || !/^[0-9]{6}$/.test(delivery.code)) return "refused";
   if (Date.now() >= delivery.expires) return "expired";
   // No readback, click, input/change handler or submission.
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, delivery.code);
+  // Keep only the checked destination and deadline until the value-free review.
+  globalThis.savedLoginCheck = {...previous, writtenUntil: delivery.expires};
+  watch(previous.observer);
   return "filled";
 }
 
@@ -119,21 +134,33 @@ async function continueSavedSignIn(session, token) {
     if (["refused", "expired", "owner_action_required", "unavailable"].includes(reply.status)) return reply.status;
     if (!/^[a-f0-9]{64}$/.test(reply.receipt) || !Number.isSafeInteger(reply.expires) ||
         typeof reply.code !== "string" || !/^[0-9]{6}$/.test(reply.code)) return "indeterminate";
+    // A script already queued by Chrome cannot be recalled by Forget.
+    const run = async (delivery, review = null) => {
+      const frames = await withDeadline(chrome.scripting.executeScript({
+        target: {tabId: tab, documentIds: [page.documentId]}, world: "ISOLATED", func: signInPage,
+        args: [origin, attempt, delivery, review],
+      }));
+      const frame = frames?.[0];
+      if (!Array.isArray(frames) || frames.length !== 1 || frame?.frameId !== 0 ||
+          frame.error || frame.documentId !== page.documentId || !await active()) return null;
+      return frame.result;
+    };
     let result = "refused";
     if (await active()) {
-      const writes = await withDeadline(chrome.scripting.executeScript({
-        target: {tabId: tab, documentIds: [page.documentId]}, world: "ISOLATED", func: signInPage,
-        args: [origin, attempt, {code: reply.code, expires: reply.expires, challenge: destination.challenge}],
-      }));
-      const write = writes?.[0];
-      // A script already queued by Chrome cannot be recalled by Forget.
-      if (!Array.isArray(writes) || writes.length !== 1 || !await active() || write?.frameId !== 0 ||
-          write.error || write.documentId !== page.documentId ||
-          !["filled", "refused", "expired", "owner_action_required"].includes(write.result)) return "indeterminate";
-      result = write.result;
+      result = await run({code: reply.code, expires: reply.expires, challenge: destination.challenge});
+      if (!["filled", "refused", "expired", "owner_action_required"].includes(result)) return "indeterminate";
+      // The write reply can be delayed. Only acknowledge the same required
+      // field if it is still present and nonempty on the checked document.
+      if (result === "filled" && await run(null, "ack") !== "confirmed") return "indeterminate";
     }
     const ack = await exchange({action: "ack", receipt: reply.receipt, destination, result});
-    return ack.status === result && (result !== "filled" || await active()) ? result : "indeterminate";
+    if (ack.status !== result) return "indeterminate";
+    // The acknowledgement records a point in time. A later reset during
+    // that exchange must not leave a success message on an empty form.
+    if (result === "filled" && (!await active() || await run(null, "display") !== "confirmed")) {
+      return "indeterminate";
+    }
+    return result;
   } catch {
     return claimed ? "indeterminate" : "refused";
   }
