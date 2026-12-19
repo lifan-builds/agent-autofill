@@ -15,6 +15,9 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::fs::{File, TryLockError};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -25,12 +28,69 @@ const WRITE_WINDOW_MS: i64 = 2_000;
 #[derive(Default)]
 pub(crate) struct Session {
     // Process-local, never recovered by searching for the agent's latest row.
-    current: Mutex<Option<String>>,
+    current: Mutex<Option<Attempt>>,
     // No existing connector supplies either authenticated assertion. Only an
     // in-process integration can provide them. See the isolated fixture.
     issuers: Option<Issuers>,
     authorization: Option<String>,
     challenge: Option<String>,
+}
+
+// The paired bridge may be a different process. An encrypted row can survive
+// its issuer, an exclusive file lock cannot. The empty file carries no proof.
+struct Attempt {
+    key: String,
+    path: PathBuf,
+    lock: File,
+}
+
+impl Attempt {
+    fn path(broker: &Broker, key: &str) -> Option<PathBuf> {
+        let id = hex::encode(Sha256::digest(key));
+        Some(
+            broker
+                .store
+                .db_path()?
+                .with_file_name(format!(".sign-in-{id}.lock")),
+        )
+    }
+
+    fn start(broker: &Broker, key: String) -> Option<Self> {
+        let path = Self::path(broker, &key)?;
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .ok()?;
+        let attempt = Self {
+            key,
+            path,
+            lock: file,
+        };
+        attempt.lock.try_lock().ok()?;
+        Some(attempt)
+    }
+
+    fn live(broker: &Broker, key: &str) -> Option<()> {
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(Self::path(broker, key)?)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+            return None;
+        }
+        // Concurrent probes must never see another probe as the issuer.
+        matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)).then_some(())
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 struct Issuers {
@@ -230,6 +290,7 @@ impl Login {
         tab: u32,
         document: &str,
     ) -> Option<Self> {
+        Attempt::live(broker, transaction)?;
         let agent = row["agent_id"].as_str()?;
         let credential = row["credential_id"].as_str()?;
         let origin = row["target_origin"].as_str()?;
@@ -284,17 +345,19 @@ impl Session {
     pub(crate) fn replace(&self, broker: &Broker, next: Option<String>) -> Result<(), BrokerError> {
         let mut current = self.current.lock().unwrap();
         if let Some(previous) = current.take() {
+            let key = previous.key.clone();
+            drop(previous);
             broker.store.update_if(
                 HANDLES,
-                &previous,
-                |row| row["verification"]["state"].is_null(),
+                &key,
+                |row| row["verification"]["state"].is_null() || row["verification"]["state"] == "released",
                 |mut row| {
                     row["verification"] = json!({"state":"cancelled"});
                     row
                 },
             )?;
         }
-        *current = next;
+        *current = next.and_then(|key| Attempt::start(broker, key));
         Ok(())
     }
 
@@ -367,13 +430,14 @@ impl Session {
         {
             return Refused;
         }
-        let Some(key) = self.current.lock().unwrap().take() else {
+        let Some(attempt) = self.current.lock().unwrap().take() else {
             return Unavailable;
         };
+        let key = &attempt.key;
         let mut result = Unavailable;
         let read = broker.store.update_if(
             HANDLES,
-            &key,
+            key,
             |row| row["agent_id"] == agent,
             |mut row| {
                 let v = &row["verification"];
@@ -389,7 +453,7 @@ impl Session {
                             Expired
                         }
                         Filled
-                            if current_login(broker, &row, &key, v["extension"].as_str().unwrap_or(""))
+                            if current_login(broker, &row, key, v["extension"].as_str().unwrap_or(""))
                                 .is_none() =>
                         {
                             Refused
@@ -430,6 +494,7 @@ fn transition(broker: &Broker, extension: &str, pair: &Value, req: Request) -> O
     let mut response = None;
     let key = req.transaction;
     let acknowledging = matches!(req.operation, Operation::Ack { .. });
+    let cancelling = matches!(req.operation, Operation::Cancel { .. });
     let updated = broker.store.update_if(
         HANDLES,
         &key,
@@ -443,11 +508,8 @@ fn transition(broker: &Broker, extension: &str, pair: &Value, req: Request) -> O
                     .flatten()
                     .as_ref()
                     == Some(pair)
-                && if acknowledging {
-                    v["state"] == "released"
-                } else {
-                    v["state"].is_null()
-                }
+                && ((v["state"].is_null() && !acknowledging)
+                    || (v["state"] == "released" && (acknowledging || cancelling)))
         },
         |mut row| {
             let now = Utc::now().timestamp_millis();
@@ -456,7 +518,7 @@ fn transition(broker: &Broker, extension: &str, pair: &Value, req: Request) -> O
                 return row;
             };
             let Some(login) = current_login(broker, &row, &key, extension) else {
-                if !acknowledging {
+                if v["state"].is_null() {
                     row["verification"] = json!({"state":"cancelled"});
                 }
                 return row;
@@ -488,6 +550,8 @@ fn transition(broker: &Broker, extension: &str, pair: &Value, req: Request) -> O
                     }
                     result
                 }
+                // Once released, cancellation cannot prove that no write occurred.
+                Operation::Cancel { .. } if v["state"] == "released" => Indeterminate,
                 _ if now < started || now >= until => Expired,
                 Operation::Cancel { reason } => match reason {
                     Decline::Refused => Refused,
@@ -497,6 +561,9 @@ fn transition(broker: &Broker, extension: &str, pair: &Value, req: Request) -> O
                     match broker.sign_in.verify(&login, &destination, started, now) {
                         Err(status) => status,
                         Ok((code, expires)) => {
+                            if Attempt::live(broker, &key).is_none() {
+                                return row;
+                            }
                             let receipt = hex::encode(rand::random::<[u8; 32]>());
                             let expires = expires.min(until);
                             v["state"] = json!("released");

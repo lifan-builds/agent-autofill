@@ -62,6 +62,10 @@ fn rpc(service: &mut ServerTarget, args: Value) -> Value {
     let mut output = Vec::new();
     serve_io(input.to_string().as_bytes(), &mut output, service).unwrap();
     let response: Value = serde_json::from_slice(&output).unwrap();
+    status_response(response)
+}
+
+fn status_response(response: Value) -> Value {
     let result: Value =
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(result.as_object().unwrap().len() == 1 && result["status"].is_string());
@@ -171,6 +175,43 @@ impl Fixture {
     fn status(&mut self) -> Value {
         rpc(&mut self.service, json!({}))
     }
+    fn next_login(&self, generated: bool) {
+        let ServerTarget::Lazy {
+            opened_conn: Some(conn),
+            ..
+        } = &self.service
+        else {
+            unreachable!()
+        };
+        let (tool, args) = if generated {
+            (
+                "generate_and_store_password",
+                json!({
+                    "confirmed":true, "credential_id":"other", "username":"other@example.test",
+                    "origin":ORIGIN, "purpose":"login", "fill_mode":"login",
+                    "issue_fill_handle":true, "dual_save_chrome":false
+                }),
+            )
+        } else {
+            (
+                "request_credential",
+                json!({
+                    "delivery":"direct", "credential_id":"saved", "target_origin":ORIGIN,
+                    "purpose":"login", "field_ids":["username"]
+                }),
+            )
+        };
+        let result = crate::mcp::dispatch_tool(
+            &conn.broker,
+            tool,
+            args.as_object().unwrap().clone(),
+            Some((AGENT, &self.token)),
+        )
+        .unwrap();
+        if generated {
+            assert!(result["fill_handoff"]["handle"].is_string());
+        }
+    }
     fn check_privacy(&self) {
         let log = self.bridge.store.audits().unwrap();
         let row = self
@@ -211,16 +252,32 @@ fn browser(mode: &str, expected: &str, writes: u64) {
     .unwrap();
     let mut finished = false;
     let mut last_request = None;
+    let mut releases = 0;
+    let mut cancellations = 0;
     for line in BufReader::new(node.stdout.take().unwrap()).lines() {
         let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if req["done"] == true {
             assert_eq!(req["writes"], writes, "{mode}");
             assert_eq!(
                 req["confirmed"],
-                matches!(mode, "confirmed" | "stale" | "reconnect" | "superseded"),
+                matches!(
+                    mode,
+                    "confirmed" | "stale" | "reconnect" | "superseded" | "next-generated"
+                ),
                 "{mode}"
             );
             assert!(req["claims"].as_u64().unwrap() <= 1 && req["acks"].as_u64().unwrap() <= 1);
+            if mode.starts_with("pre-") || mode == "forget-racing" {
+                assert_eq!(req["claims"], u64::from(mode == "forget-racing"));
+                assert_eq!((releases, cancellations), (0, 1));
+            }
+            if mode.starts_with("late-") {
+                assert_eq!(releases, 1);
+                assert_eq!(req["acks"], 1);
+            }
+            if mode.starts_with("forget-") && mode != "forget-racing" {
+                assert_eq!((releases, cancellations), (1, 1));
+            }
             assert_eq!(req["reads"], 0);
             assert_eq!(req["submits"], 0);
             assert_eq!(req["logs"], 0);
@@ -238,6 +295,15 @@ fn browser(mode: &str, expected: &str, writes: u64) {
             f.attest(|_| {});
         }
         if path == "/v1/sign-in" {
+            let message: Value = serde_json::from_str(req["payload"]["message"].as_str().unwrap()).unwrap();
+            match message["operation"]["action"].as_str() {
+                Some("claim") if status == 200 => {
+                    let row = f.bridge.store.get(HANDLES, &f.transaction).unwrap().unwrap();
+                    releases += u32::from(row["verification"]["state"] == "released");
+                }
+                Some("cancel") if status == 200 => cancellations += 1,
+                _ => {}
+            }
             assert!(!body.to_string().contains(&format!("\"{}\"", f.code)));
         }
         writeln!(input, "{}", json!({"status":status,"body":body})).unwrap();
@@ -254,11 +320,15 @@ fn browser(mode: &str, expected: &str, writes: u64) {
         rpc(&mut service(f.reopen(), f.token.clone()), json!({})),
         "unavailable"
     );
-    assert_eq!(
-        rpc(&mut f.service, json!({"status":"filled","agent_id":AGENT})),
-        "refused"
-    );
+    // The forged request is one frame before the real observation. Ending
+    // the stream here would retire the attempt before the genuine request.
+    let forged = json!({"id":1,"method":"tools/call","params":{
+        "name":"saved_sign_in_status","arguments":{"status":"filled","agent_id":AGENT}
+    }});
+    let response = crate::mcp::handle_jsonrpc_line(&forged.to_string(), &mut f.service).unwrap();
+    assert_eq!(status_response(response), "refused");
     match mode {
+        "next-generated" => f.next_login(true),
         "stale" => {
             assert!(
                 f.bridge
@@ -301,6 +371,61 @@ fn browser(mode: &str, expected: &str, writes: u64) {
         json!({"case":mode,"status":expected,"writes":writes,"retry":false,
         "consumed":"unavailable","other_session":"unavailable"})
     );
+}
+
+#[test]
+fn end_issuer_on_eof_errors_or_drop() {
+    for mode in ["eof", "read", "write", "drop"] {
+        let mut f = Fixture::new();
+        assert!(f.consume());
+        f.attest(|_| {});
+        let path = Attempt::path(&f.bridge, &f.transaction).unwrap();
+        assert!(path.exists());
+        match mode {
+            "eof" => serve_io(std::io::empty(), std::io::sink(), &mut f.service).unwrap(),
+            "read" => assert!(serve_io(&[0xff][..], std::io::sink(), &mut f.service).is_err()),
+            "write" => {
+                let ping = br#"{"id":1,"method":"ping"}"#;
+                assert!(serve_io(ping.as_slice(), &mut [][..], &mut f.service).is_err());
+            }
+            _ => f.service = service(f.reopen(), f.token.clone()),
+        }
+        assert!(!path.exists());
+        // An abandoned file without the issuing lock cannot revive the row.
+        File::create(&path).unwrap();
+        assert_eq!(paired_request(&f.bridge, &f.claim(), Some(PAIR)).0, 403);
+        assert_eq!(f.status(), "unavailable");
+    }
+}
+
+#[test]
+fn subsequent_login_retires_claim_and_observation() {
+    for generated in [true, false] {
+        let mut f = Fixture::new();
+        assert!(f.consume());
+        f.attest(|_| {});
+        f.next_login(generated);
+        assert_eq!(paired_request(&f.bridge, &f.claim(), Some(PAIR)).0, 403);
+        assert_eq!(f.status(), "unavailable");
+    }
+    browser("next-generated", "unavailable", 1);
+}
+
+#[test]
+fn forget_before_and_after_release() {
+    browser("forget-racing", "refused", 0);
+    browser("forget-in-transit", "indeterminate", 0);
+    browser("forget-dispatched", "indeterminate", 1);
+    browser("forget-ack", "indeterminate", 1);
+}
+
+#[test]
+fn protected_layout_before_claim_and_at_write() {
+    for layout in ["native", "aria", "shadow", "closed"] {
+        for stage in ["pre", "late"] {
+            browser(&format!("{stage}-{layout}"), "owner_action_required", 0);
+        }
+    }
 }
 
 #[test]

@@ -869,6 +869,15 @@ pub enum ServerTarget {
 }
 
 impl ServerTarget {
+    fn end_sign_in(&self) -> Result<(), BrokerError> {
+        let broker = match self {
+            Self::Lazy { opened_conn: Some(conn), .. } => &conn.broker,
+            Self::Lazy { opened_broker: Some(broker), .. } | Self::Direct { broker, .. } => broker,
+            _ => return Ok(()),
+        };
+        broker.sign_in.replace(broker, None)
+    }
+
     // This observation belongs to the live, service-bound stdio connection.
     // Never create an identity or sync mailbox connectors to look up a result.
     fn sign_in_status(&self, args: &Map<String, Value>) -> Value {
@@ -1085,10 +1094,8 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             return Ok(None);
         }
 
-        if method == "initialize"
-            && let ServerTarget::Lazy { opened_conn: Some(conn), .. } = target
-        {
-            conn.broker.sign_in.replace(&conn.broker, None)?;
+        if method == "initialize" {
+            target.end_sign_in()?;
         }
 
         let result = match method.as_str() {
@@ -1226,6 +1233,17 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
 }
 
 pub fn serve_io<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    target: &mut ServerTarget,
+) -> std::io::Result<()> {
+    let result = serve_frames(reader, writer, target);
+    // EOF, I/O failure and binary replacement all end this stream's authority.
+    let ended = target.end_sign_in().map_err(|_| std::io::Error::other("could not retire sign-in"));
+    result.and(ended)
+}
+
+fn serve_frames<R: Read, W: Write>(
     reader: R,
     mut writer: W,
     target: &mut ServerTarget,

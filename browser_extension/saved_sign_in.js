@@ -11,7 +11,9 @@ function signInPage(origin, attempt, delivery) {
       document.visibilityState !== "visible") return "refused";
   const match = /^\/login\/verify\/([a-zA-Z0-9_-]{1,128})$/.exec(location.pathname);
   if (!match || location.href !== origin + match[0] || document.forms.length !== 1 ||
-      document.querySelector('iframe,object,embed,textarea,select,button,[contenteditable],[role="checkbox"],[role="dialog"],[role="button"],[id*="captcha" i],[class*="captcha" i]')) {
+      document.querySelector('dialog,iframe,object,embed,textarea,select,button,[contenteditable],[role],[aria-modal],[id*="captcha" i],[class*="captcha" i]') ||
+      Array.from(document.querySelectorAll("*")).some(element =>
+        element.shadowRoot || globalThis.chrome?.dom?.openOrClosedShadowRoot?.(element))) {
     return "owner_action_required";
   }
   const challenge = match[1];
@@ -89,8 +91,9 @@ async function continueSavedSignIn(session, token) {
   const attempt = signInNonce();
   const active = async () => {
     const page = await activeTabState();
-    const current = await chrome.storage.session.get("pairingToken");
-    return page.tabId === tab && page.origin === origin && current.pairingToken === token;
+    const current = await chrome.storage.session.get(["pairingToken", "savedSignIn"]);
+    return page.tabId === tab && page.origin === origin && current.pairingToken === token &&
+      current.savedSignIn?.transaction === session.transaction;
   };
   const exchange = operation => signInExchange(session, token, operation);
   const cancel = async reason => {
@@ -118,12 +121,13 @@ async function continueSavedSignIn(session, token) {
         target: {tabId: tab, documentIds: [page.documentId]}, world: "ISOLATED", func: signInPage,
         args: [origin, attempt, {code: reply.code, expires: reply.expires, challenge: destination.challenge}],
       });
-      if (write?.frameId !== 0 || write.documentId !== page.documentId ||
+      // A script already queued by Chrome cannot be recalled by Forget.
+      if (!await active() || write?.frameId !== 0 || write.documentId !== page.documentId ||
           !["filled", "refused", "expired", "owner_action_required"].includes(write.result)) return "indeterminate";
       result = write.result;
     }
     const ack = await exchange({action: "ack", receipt: reply.receipt, destination, result});
-    return ack.status === result ? result : "indeterminate";
+    return ack.status === result && (result !== "filled" || await active()) ? result : "indeterminate";
   } catch {
     return claimed ? "indeterminate" : "refused";
   }

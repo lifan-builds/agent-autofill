@@ -63,6 +63,21 @@ async function run() {
     if (injection.args[2] && mode === "navigate") location.pathname = "/account";
     if (injection.args[2] && mode === "hidden") doc.visibilityState = "hidden";
     if (injection.args[2] && mode === "expired-at-write") page.Date = {now:()=>Number.MAX_SAFE_INTEGER};
+    if (injection.args[2] && mode === "forget-dispatched") await node("forget-pairing").listeners.click();
+    if (mode.startsWith("pre-") || (mode.startsWith("late-") && injection.args[2])) {
+      const layout = mode.split("-")[1];
+      if (layout === "native") doc.querySelector = s => s.split(",").includes("dialog") ? {open:true} : null;
+      if (layout === "aria") doc.querySelector = s => s.includes("[role]") ? {role:"alertdialog"} : null;
+      if (layout === "shadow") {
+        const host = {shadowRoot:{mode:"open", querySelector:()=>new Input()}};
+        doc.querySelectorAll = s => s === "*" ? [field,host] : [field];
+      }
+      if (layout === "closed") {
+        const host = {};
+        doc.querySelectorAll = s => s === "*" ? [field,host] : [field];
+        page.chrome = {dom:{openOrClosedShadowRoot:el => el === host ? {mode:"closed"} : null}};
+      }
+    }
     const result = vm.runInContext("(" + injection.func.toString() + ")",page)(...injection.args);
     return [{documentId, frameId:0, result}];
   }};
@@ -72,14 +87,17 @@ async function run() {
     const payload = JSON.parse(options.body);
     const action = payload.message && JSON.parse(payload.message).operation.action;
     if (action === "claim") claims++;
+    if (action === "claim" && mode === "forget-racing") await node("forget-pairing").listeners.click();
     if (action === "ack") {
       acks++;
+      if (mode === "forget-ack") await node("forget-pairing").listeners.click();
       if (mode === "lost") throw Error();
       if (mode === "forged-ack") payload.mac = "0".repeat(64);
     }
     send({path, payload});
     const {status,body} = await receive();
     if (action === "claim") {
+      if (mode === "forget-in-transit") await node("forget-pairing").listeners.click();
       if (mode === "forge") return {ok:true,json:async()=>({status:"filled",code:expected})};
       if (mode === "new-doc") documentId = "replaced-doc";
       if (mode === "switched-tab") tab.id++;
@@ -109,6 +127,11 @@ async function run() {
   if (mode === "redirect") form.action += "/other";
   await node("refresh-requests").listeners.click();
   const confirmed = node("status").textContent.startsWith("Verification filled");
+  if (["forget-racing","forget-in-transit","forget-dispatched","forget-ack"].includes(mode)) {
+    if (storage.pairingToken || storage.savedSignIn) throw Error();
+    const notice = mode === "forget-racing" ? "Verification canceled." : "Delivery uncertain.";
+    if (!node("status").textContent.startsWith(notice)) throw Error();
+  }
   if (node("status").textContent.includes(expected)) throw Error();
   await node("refresh-requests").listeners.click();
   if (mode === "replace" && !replaced) throw Error();

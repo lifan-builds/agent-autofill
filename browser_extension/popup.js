@@ -16,6 +16,7 @@ let pendingRequests = [];
 let pageState = {tabId: null, origin: null, supported: false};
 let bridgeReady = false;
 let filling = false;
+let refreshingRequests = false;
 
 function selectedRequest() {
   return requestsInput.value === "" ? null : pendingRequests[Number(requestsInput.value)];
@@ -215,17 +216,24 @@ async function pageCheck(tabId, origin, action = "check", username, password, op
 }
 
 async function refreshRequests() {
-  pendingRequests = [];
-  requestsInput.replaceChildren(new Option("Select an approved request", ""));
-  detail.textContent = "";
-  await refreshState();
-  if (!bridgeReady || !pageState.supported) return;
+  if (refreshingRequests) return;
+  refreshingRequests = true;
   try {
+    pendingRequests = [];
+    requestsInput.replaceChildren(new Option("Select an approved request", ""));
+    detail.textContent = "";
+    await refreshState();
+    if (!bridgeReady || !pageState.supported) return;
     const {pairingToken, savedSignIn} = await chrome.storage.session.get(["pairingToken", "savedSignIn"]);
     if (!pairingToken) { detail.textContent = "Pair this browser session to load pending requests and fill handles."; return; }
-    if (savedSignIn && savedSignIn.tab === pageState.tabId) {
-      await chrome.storage.session.remove("savedSignIn");
+    if (savedSignIn && !savedSignIn.started && savedSignIn.tab === pageState.tabId) {
+      // Keep Forget able to cancel, even from a reopened popup. A started
+      // attempt is never automatically retried after an interrupted reply.
+      await chrome.storage.session.set({savedSignIn: {...savedSignIn, started: true}});
       const result = await continueSavedSignIn(savedSignIn, pairingToken);
+      const current = await chrome.storage.session.get("savedSignIn");
+      if (current.savedSignIn?.transaction !== savedSignIn.transaction) return;
+      await chrome.storage.session.remove("savedSignIn");
       const confirmed = result === "filled";
       setStatus(confirmed ? "Verification filled. Review before submitting."
         : result === "indeterminate" ? "Delivery uncertain. Check the page before continuing."
@@ -251,7 +259,10 @@ async function refreshRequests() {
     });
     detail.textContent = pendingRequests.length ? "Choose the account and purpose you approved." : "No current requests for this site. Ask your agent to request extension delivery, then refresh.";
   } catch (error) { setStatus(recoveryMessage(error, "Refresh requests failed."), "error"); }
-  finally { updateFillButton(); }
+  finally {
+    refreshingRequests = false;
+    updateFillButton();
+  }
 }
 
 document.getElementById("refresh-requests").addEventListener("click", refreshRequests);
@@ -265,7 +276,10 @@ async function forgetPairing() {
   const {pairingToken, savedSignIn} = await chrome.storage.session.get(["pairingToken", "savedSignIn"]);
   await chrome.storage.session.remove(["pairingToken", "savedSignIn"]);
   if (savedSignIn && pairingToken) {
-    await signInExchange(savedSignIn, pairingToken, {action: "cancel", reason: "refused"}).catch(() => {});
+    const reply = await signInExchange(savedSignIn, pairingToken, {action: "cancel", reason: "refused"})
+      .catch(() => null);
+    setStatus(reply?.status === "refused" ? "Verification canceled."
+      : "Delivery uncertain. Check the page before continuing.", "warn");
   }
 }
 

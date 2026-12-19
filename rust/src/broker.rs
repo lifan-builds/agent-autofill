@@ -2245,6 +2245,9 @@ impl Broker {
                 "purpose": purpose,
             }),
         )?;
+        if purpose == "login" {
+            self.sign_in.replace(self, None)?;
+        }
         Ok(Value::Object(result))
     }
 
@@ -2311,6 +2314,9 @@ impl Broker {
             .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
             .to_string();
         let transaction = sha256_hex(handle.expose());
+        let login = agent_id.starts_with("service:") && norm_purpose == "login"
+            && target.starts_with("https://") && target == cred_origin;
+        self.sign_in.replace(self, login.then(|| transaction.clone()))?;
         self.store.put(
             "credential-handle",
             &transaction,
@@ -2331,9 +2337,6 @@ impl Broker {
             &now_iso(),
             &json!({ "target_origin": target, "purpose": norm_purpose }),
         )?;
-        let login = agent_id.starts_with("service:") && norm_purpose == "login"
-            && target.starts_with("https://") && target == cred_origin;
-        self.sign_in.replace(self, login.then_some(transaction))?;
         Ok(json!({
             "handle": handle.expose(),
             "username": item["username"],
@@ -2873,6 +2876,9 @@ impl Broker {
         }
 
         let fill_handoff = if issue_fill_handle {
+            // Generated handoffs supersede a saved login but cannot inherit
+            // its verification authority or result.
+            self.sign_in.replace(self, None)?;
             let handle = token_urlsafe_32();
             let expires_at = (Utc::now() + Duration::seconds(expires_in))
                 .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
