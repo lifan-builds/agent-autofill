@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
 
-async function fixture(state = 'password', {paired = true} = {}) {
+async function fixture(state = 'password', {paired = true, storage = {}} = {}) {
   const nodes = new Map();
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, {value: '', textContent: '', disabled: false,
@@ -18,18 +18,21 @@ async function fixture(state = 'password', {paired = true} = {}) {
   const calls = [];
   const pairingToken = '1'.repeat(64);
   const active = {id: 7, url: 'https://example.test/login'};
-  const sandbox = {document: {getElementById: node}, URL, AbortController,
+  if (paired) storage.pairingToken = pairingToken;
+  const sandbox = {document: {getElementById: node}, URL, AbortController, crypto:require('node:crypto').webcrypto, TextEncoder,
     setTimeout, clearTimeout, Option: class {}, loginPage() {},
     chrome: {tabs: {query: async () => [active]},
       storage: {local: {get: async d => d, set: async () => {}},
         session: {
-          get: async () => (paired ? {pairingToken} : {}),
-          set: async () => {},
-          remove: async () => {},
+          get: async () => ({...storage}),
+          set: async changes => Object.assign(storage, changes),
+          remove: async keys => { for (const key of [keys].flat()) delete storage[key]; },
         }},
       scripting: {executeScript: async request => {
         calls.push(request);
-        return [{documentId: 'doc-1', result: {state: request.args[0] === 'check' ? state : 'filled'}}];
+        return [{documentId: 'doc-1', frameId: 0, result: {
+          state: request.args[0] === 'check' ? state : state === 'username' ? 'username_filled' : 'filled'
+        }}];
       }}},
     fetch: async (url, options) => {
       if (options.method === 'OPTIONS') return {status: 204, ok: true};
@@ -42,7 +45,7 @@ async function fixture(state = 'password', {paired = true} = {}) {
   await new Promise(resolve => setImmediate(resolve));
   node('handle').value = 'synthetic-handle';
   node('handle').listeners.input();
-  return {nodes, node, calls, sandbox, active, pairingToken, click: () => node('fill').listeners.click()};
+  return {nodes, node, calls, sandbox, active, pairingToken, storage, click: () => node('fill').listeners.click()};
 }
 
 test('initial refresh works and missing fields preserve the unused handoff', async () => {
@@ -175,6 +178,103 @@ test('username delivery stays bound to the checked document', async () => {
   assert.equal(f.calls.some(call => call.consume), false);
 });
 
+function assertUncertain(f) {
+  const message = f.node('status').textContent;
+  assert.match(message, /Delivery uncertain\. Check the form/);
+  assert.doesNotMatch(message, /retry|fresh|filled|new request|synthetic/i);
+}
+
+test('ambiguous or lost delivery stays stopped after refresh and reopening', async () => {
+  for (const mode of ['consume','invalid-body','username','script','empty','frame','document','duplicate','review']) {
+    const f = await fixture(mode === 'username' ? 'username' : 'password');
+    if (mode === 'username') {
+      vm.runInContext(`pendingRequests = [{handle:'synthetic-handle',agent_id:'codex',username:'synthetic-user',
+        target_origin:'https://example.test',expires_at:new Date(Date.now()+60000).toISOString()}]`, f.sandbox);
+      f.node('requests').value = '0';
+    }
+    const fetch = f.sandbox.fetch;
+    f.sandbox.fetch = async (url, options) => {
+      const response = await fetch(url, options);
+      if (options.method === 'OPTIONS' || url.endsWith('/pending')) return response;
+      if (mode === 'consume') throw new TypeError('synthetic-secret');
+      if (mode === 'invalid-body') response.json = async () => { throw Error('synthetic-secret'); };
+      return response;
+    };
+    const execute = f.sandbox.chrome.scripting.executeScript;
+    f.sandbox.chrome.scripting.executeScript = async request => {
+      const result = await execute(request);
+      if (request.args[0] === 'check') return result;
+      if (request.args[0] === 'review') {
+        assert.deepEqual(Array.from(request.args.slice(2,4)), [null,null]);
+        if (mode === 'review') throw Error('late failure');
+      }
+      if (['script','username'].includes(mode)) throw Error('synthetic-secret');
+      if (mode === 'empty') return [];
+      if (mode === 'duplicate') return result.concat(result);
+      if (mode === 'frame') result[0].frameId = 1;
+      if (mode === 'document') result[0].documentId = 'doc-2';
+      return result;
+    };
+    await f.click();
+    assertUncertain(f);
+    assert.equal(f.node('handle').value, '');
+    assert.equal(f.calls.filter(c => c.consume).length, mode === 'username' ? 0 : 1);
+    assert.equal(f.calls.filter(c => ['fill','username'].includes(c.args?.[0])).length,
+      ['consume','invalid-body'].includes(mode) ? 0 : 1);
+    assert.doesNotMatch(JSON.stringify(f.storage), /synthetic/);
+    await f.node('refresh-requests').listeners.click();
+    assertUncertain(f);
+    const reopened = await fixture('password', {storage:f.storage});
+    assertUncertain(reopened);
+    await reopened.click(); // explicitly present the same manual handle
+    assertUncertain(reopened);
+    assert.equal(reopened.calls.length, 0);
+  }
+});
+
+test('username completion permits only the next step and never rewrites the username', async () => {
+  const f = await fixture('username');
+  vm.runInContext(`pendingRequests = [{handle:'synthetic-handle',agent_id:'codex',username:'synthetic-user',
+    target_origin:'https://example.test',expires_at:new Date(Date.now()+60000).toISOString()}]`, f.sandbox);
+  f.node('requests').value = '0';
+  await f.click();
+  assert.match(f.node('status').textContent, /Username sent/);
+  assert.equal(f.calls.filter(c => c.args?.[0] === 'username').length, 1);
+  const next = await fixture('password', {storage:f.storage});
+  await next.click();
+  assert.equal(next.calls.filter(c => c.consume).length, 1);
+  assert.equal(next.calls.find(c => c.args?.[0] === 'fill').args[4].skipUsername, true);
+  assert.match(next.node('status').textContent, /Login details sent/);
+});
+
+test('a late script response cannot restore success after the popup timeout', async () => {
+  const f = await fixture();
+  let resume;
+  const execute = f.sandbox.chrome.scripting.executeScript;
+  f.sandbox.chrome.scripting.executeScript = async request => {
+    const result = await execute(request);
+    if (request.args[0] === 'fill') await new Promise(resolve => { resume = resolve; });
+    return result;
+  };
+  f.sandbox.setTimeout = callback => setTimeout(callback, 10);
+  await f.click();
+  assertUncertain(f);
+  resume();
+  await new Promise(resolve => setImmediate(resolve));
+  assertUncertain(f);
+  assert.equal(f.calls.filter(c => c.args?.[0] === 'fill').length, 1);
+});
+
+test('a reopened interrupted verification warns without invoking the continuation again', async () => {
+  const f = await fixture('password', {storage:{savedSignIn:{tab:7,started:true}}});
+  assertUncertain(f);
+  let claims = 0;
+  f.sandbox.continueSavedSignIn = async () => { claims++; return 'filled'; };
+  await f.node('refresh-requests').listeners.click();
+  assertUncertain(f);
+  assert.equal(claims, 0);
+});
+
 test('bridge requests reject redirects on every route', async () => {
   const f = await fixture();
   const fetch = f.sandbox.fetch;
@@ -191,7 +291,7 @@ test('bridge requests reject redirects on every route', async () => {
   ]);
 });
 
-test('refresh during pairing lookup preserves the checked origin for consumption', async () => {
+test('navigation during pairing lookup prevents consumption', async () => {
   const f = await fixture();
   f.sandbox.chrome.storage.session.get = async () => {
     f.active.url = 'https://other.test/login';
@@ -199,7 +299,7 @@ test('refresh during pairing lookup preserves the checked origin for consumption
     return {pairingToken: f.pairingToken};
   };
   await f.click();
-  assert.equal(f.calls.find(call => call.consume)?.body.target_origin, 'https://example.test');
+  assert.equal(f.calls.some(call => call.consume), false);
 });
 
 test('signup handoff passes fillMode and dualSaveChrome to loginPage without leaking password', async () => {
@@ -223,9 +323,9 @@ test('signup handoff passes fillMode and dualSaveChrome to loginPage without lea
   f.sandbox.chrome.scripting.executeScript = async request => {
     f.calls.push(request);
     if (request.args[0] === 'check') {
-      return [{documentId: 'doc-1', result: {state: 'signup_password'}}];
+      return [{documentId: 'doc-1', frameId: 0, result: {state: 'signup_password'}}];
     }
-    return [{documentId: 'doc-1', result: {state: 'filled', chromeSaveRequested: true}}];
+    return [{documentId: 'doc-1', frameId: 0, result: {state: 'filled', chromeSaveRequested: true}}];
   };
   void execute;
   vm.runInContext(`pendingRequests = [{handle: 'synthetic-signup-handle', agent_id: 'service:antigravity',
@@ -237,6 +337,8 @@ test('signup handoff passes fillMode and dualSaveChrome to loginPage without lea
   await f.click();
   const fillCall = f.calls.find(call => call.args?.[0] === 'fill');
   assert.deepEqual({...fillCall.args[4]}, {
+    attempt: f.calls.find(call => call.args?.[0] === 'check').args[4].attempt,
+    skipUsername: false,
     fillMode: 'signup',
     dualSaveChrome: true,
     label: 'Example Cloud',
@@ -265,9 +367,9 @@ test('chrome_save handoff saves credential on any matching origin page without p
   f.sandbox.chrome.scripting.executeScript = async request => {
     f.calls.push(request);
     if (request.args[0] === 'check') {
-      return [{documentId: 'doc-save', result: {state: 'chrome_save'}}];
+      return [{documentId: 'doc-save', frameId: 0, result: {state: 'chrome_save'}}];
     }
-    return [{documentId: 'doc-save', result: {state: 'chrome_saved', chromeSaveRequested: true}}];
+    return [{documentId: 'doc-save', frameId: 0, result: {state: 'chrome_saved', chromeSaveRequested: true}}];
   };
   vm.runInContext(`pendingRequests = [{handle: 'synthetic-save-handle', agent_id: 'service:antigravity',
     target_origin: 'https://example.test', username: 'lefthand-lab',

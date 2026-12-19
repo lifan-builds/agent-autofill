@@ -74,7 +74,7 @@ async function signInExchange(session, token, operation) {
     credentials: "omit", cache: "no-store",
   });
   if (!response.ok) throw new Error("Verification unavailable");
-  const {envelope} = await response.json();
+  const {envelope} = await withDeadline(response.json());
   const bytes = Uint8Array.from(atob(envelope.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
   const key = await sign("sign-in-reply/v1:");
   if (bytes[0] !== 128 || bytes.length < 73 ||
@@ -89,10 +89,12 @@ async function signInExchange(session, token, operation) {
 async function continueSavedSignIn(session, token) {
   const {tab, origin} = session;
   const attempt = signInNonce();
+  let href;
   const active = async () => {
     const page = await activeTabState();
+    href ??= page.href;
     const current = await chrome.storage.session.get(["pairingToken", "savedSignIn"]);
-    return page.tabId === tab && page.origin === origin && current.pairingToken === token &&
+    return page.tabId === tab && page.origin === origin && page.href === href && current.pairingToken === token &&
       current.savedSignIn?.transaction === session.transaction;
   };
   const exchange = operation => signInExchange(session, token, operation);
@@ -103,10 +105,12 @@ async function continueSavedSignIn(session, token) {
   let claimed = false;
   try {
     if (!origin.startsWith("https://") || !await active()) return await cancel("refused");
-    const [page] = await chrome.scripting.executeScript({
+    const pages = await withDeadline(chrome.scripting.executeScript({
       target: {tabId: tab}, world: "ISOLATED", func: signInPage, args: [origin, attempt, null],
-    });
-    if (!page?.documentId || page.frameId !== 0 || !page.result?.challenge || !await active()) {
+    }));
+    const page = pages?.[0];
+    if (!Array.isArray(pages) || pages.length !== 1 || !page?.documentId || page.error ||
+        page.frameId !== 0 || !page.result?.challenge || !await active()) {
       return await cancel(page?.result === "owner_action_required" ? page.result : "refused");
     }
     const destination = {tab, origin, document: page.documentId, challenge: page.result.challenge};
@@ -117,12 +121,14 @@ async function continueSavedSignIn(session, token) {
         typeof reply.code !== "string" || !/^[0-9]{6}$/.test(reply.code)) return "indeterminate";
     let result = "refused";
     if (await active()) {
-      const [write] = await chrome.scripting.executeScript({
+      const writes = await withDeadline(chrome.scripting.executeScript({
         target: {tabId: tab, documentIds: [page.documentId]}, world: "ISOLATED", func: signInPage,
         args: [origin, attempt, {code: reply.code, expires: reply.expires, challenge: destination.challenge}],
-      });
+      }));
+      const write = writes?.[0];
       // A script already queued by Chrome cannot be recalled by Forget.
-      if (!await active() || write?.frameId !== 0 || write.documentId !== page.documentId ||
+      if (!Array.isArray(writes) || writes.length !== 1 || !await active() || write?.frameId !== 0 ||
+          write.error || write.documentId !== page.documentId ||
           !["filled", "refused", "expired", "owner_action_required"].includes(write.result)) return "indeterminate";
       result = write.result;
     }

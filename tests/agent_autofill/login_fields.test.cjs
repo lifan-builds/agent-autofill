@@ -9,9 +9,12 @@ const source = readFileSync(join(__dirname, '../../browser_extension/login_field
 
 function fixture({users = 1, passwords = 1, hidden = false, newPassword = false} = {}) {
   class Input {
-    constructor() { this.form = 'login'; this.events = []; this.currentValue = ''; this.isConnected = true; }
-    get value() { return this.currentValue; }
-    set value(value) { this.currentValue = value; }
+    constructor() {
+      this.form = 'login'; this.events = []; this.currentValue = ''; this.isConnected = true;
+      this.required = true; this.validity = {valueMissing:true}; this.writes = 0;
+    }
+    get value() { throw Error('Destination read'); }
+    set value(value) { this.currentValue = value; this.validity.valueMissing = !value; this.writes++; }
     getClientRects() { return hidden ? [] : [1]; }
     dispatchEvent(event) { this.events.push(event.type); }
   }
@@ -30,17 +33,17 @@ function fixture({users = 1, passwords = 1, hidden = false, newPassword = false}
 test('preflight never changes values; delivery supports password-only steps', () => {
   const f = fixture({users: 0});
   assert.equal(f.run('check', 'https://example.test').state, 'password');
-  assert.equal(f.pass[0].value, '');
+  assert.equal(f.pass[0].currentValue, '');
   assert.equal(f.run('fill', 'https://example.test', 'user', 'synthetic').state, 'filled');
-  assert.equal(f.pass[0].value, 'synthetic');
+  assert.equal(f.pass[0].currentValue, 'synthetic');
 });
 test('wrong origin and changed documents never receive values', () => {
   const f = fixture();
   assert.equal(f.run('check', 'https://example.test').state, 'password');
   f.sandbox.location.origin = 'https://other.test';
   assert.equal(f.run('fill', 'https://example.test', 'user', 'synthetic').state, 'origin_changed');
-  assert.equal(f.user[0].value, '');
-  assert.equal(f.pass[0].value, '');
+  assert.equal(f.user[0].currentValue, '');
+  assert.equal(f.pass[0].currentValue, '');
 });
 test('ambiguous, hidden and new-password forms require user recovery', () => {
   assert.equal(fixture({passwords: 2}).run('check', 'https://example.test').state, 'ambiguous');
@@ -50,23 +53,96 @@ test('ambiguous, hidden and new-password forms require user recovery', () => {
 });
 test('username-first step fills only the username and does not submit', () => {
   const f = fixture({passwords: 0});
+  assert.equal(f.run('check', 'https://example.test').state, 'username');
   assert.equal(f.run('username', 'https://example.test', 'synthetic-user').state, 'username_filled');
-  assert.equal(f.user[0].value, 'synthetic-user');
+  assert.equal(f.user[0].currentValue, 'synthetic-user');
   assert.deepEqual(f.user[0].events, ['input', 'change']);
   assert.equal(f.run('fill', 'https://example.test', 'user', 'secret').state, 'changed');
 });
 
 test('reactive replacement never reports a successful fill on a detached field', () => {
   const f = fixture();
+  assert.equal(f.run('check', 'https://example.test').state, 'password');
   f.user[0].dispatchEvent = () => { f.pass[0].isConnected = false; };
   assert.equal(f.run('fill', 'https://example.test', 'synthetic-user', 'synthetic-secret').state, 'changed');
-  assert.equal(f.pass[0].value, '');
+  assert.equal(f.pass[0].currentValue, '');
 });
 
 test('a page that clears the password does not receive a false success', () => {
   const f = fixture();
+  assert.equal(f.run('check', 'https://example.test').state, 'password');
   f.pass[0].dispatchEvent = () => { f.pass[0].value = ''; };
   assert.equal(f.run('fill', 'https://example.test', 'synthetic-user', 'synthetic-secret').state, 'changed');
+  assert.equal(f.pass[0].writes, 2); // one delivery and the page's own clear
+});
+
+test('the same-document field identity and one-time check survive no replacement or replay', () => {
+  const origin = 'https://example.test';
+  for (const change of ['replacement', 'attempt', 'replay']) {
+    const f = fixture();
+    const options = {attempt:'first'};
+    f.run('check', origin, null, null, options);
+    const fill = () => f.run('fill', origin, 'synthetic-user', 'synthetic-secret', options).state;
+    if (change === 'replacement') f.pass[0] = fixture().pass[0];
+    if (change === 'attempt') options.attempt = 'other';
+    if (change === 'replay') assert.equal(fill(), 'filled');
+    assert.equal(fill(), 'changed');
+    assert.equal(f.user[0].writes, change === 'replay' ? 1 : 0);
+    assert.equal(f.pass[0].writes, change === 'replay' ? 1 : 0);
+  }
+});
+
+test('input and change handlers cannot redirect the next write', () => {
+  const origin = 'https://example.test';
+  for (const event of ['input', 'change']) {
+    for (const mutation of ['clear', 'disabled', 'owner', 'action', 'redirect']) {
+      const f = fixture();
+      const form = {action:origin};
+      const u = f.user[0], p = f.pass[0];
+      u.form = p.form = form;
+      u.required = false;
+      f.run('check', origin);
+      u.dispatchEvent = e => {
+        if (e.type !== event) return;
+        if (mutation === 'clear') u.value = '';
+        if (mutation === 'disabled') p.disabled = true;
+        if (mutation === 'owner') p.form = {};
+        if (mutation === 'action') form.action += '/changed';
+        if (mutation === 'redirect') f.sandbox.location.href = origin + '/elsewhere';
+      };
+      assert.equal(f.run('fill', origin, 'synthetic-user', 'synthetic-secret').state, 'changed', mutation);
+      assert.equal(u.required, false);
+      assert.equal(p.writes, 0);
+    }
+  }
+});
+
+test('the final check takes no credentials and detects late changes without another write', () => {
+  const origin = 'https://example.test';
+  for (const mode of ['normal','clear','replace','disable']) {
+    const f = fixture();
+    const p = f.pass[0];
+    f.run('check', origin);
+    assert.equal(f.run('fill', origin, 'synthetic-user', 'synthetic-secret').state, 'filled');
+    if (mode === 'clear') p.validity.valueMissing = true;
+    if (mode === 'replace') f.pass[0] = fixture().pass[0];
+    if (mode === 'disable') p.disabled = true;
+    assert.equal(f.run('review', origin).state, mode === 'normal' ? 'filled' : 'changed');
+    assert.equal(f.run('review', origin).state, 'changed');
+    assert.equal(p.writes, 1);
+    assert.equal(f.user[0].writes, 1);
+  }
+});
+
+test('a new-password handler cannot replace the confirmation field', () => {
+  const f = fixture({passwords:2,newPassword:true});
+  const origin = 'https://example.test', options = {fillMode:'signup'};
+  f.run('check', origin, null, null, options);
+  const original = f.pass[1];
+  f.pass[0].dispatchEvent = () => { f.pass[1] = fixture({newPassword:true}).pass[0]; };
+  assert.equal(f.run('fill', origin, 'synthetic-user', 'synthetic-secret', options).state, 'changed');
+  assert.equal(f.pass[0].writes, 1);
+  assert.equal(original.writes + f.pass[1].writes, 0);
 });
 
 test('signup mode fills new-password and confirm fields and requests Chrome Password Manager dual-save', () => {
@@ -96,9 +172,9 @@ test('signup mode fills new-password and confirm fields and requests Chrome Pass
   );
   assert.equal(res.state, 'filled');
   assert.equal(res.chromeSaveRequested, true);
-  assert.equal(f.user[0].value, 'ada@example.test');
-  assert.equal(f.pass[0].value, 'Synthetic!Strong99');
-  assert.equal(f.pass[1].value, 'Synthetic!Strong99');
+  assert.equal(f.user[0].currentValue, 'ada@example.test');
+  assert.equal(f.pass[0].currentValue, 'Synthetic!Strong99');
+  assert.equal(f.pass[1].currentValue, 'Synthetic!Strong99');
   assert.equal(stored.length, 1);
   assert.equal(stored[0].id, 'ada@example.test');
   assert.equal(stored[0].password, 'Synthetic!Strong99');
@@ -122,10 +198,10 @@ test('password_change mode skips current-password input and fills only new/confi
     {fillMode: 'password_change', dualSaveChrome: false},
   );
   assert.equal(res.state, 'filled');
-  assert.equal(f.user[0].value, '');
-  assert.equal(f.pass[0].value, '');
-  assert.equal(f.pass[1].value, 'Synthetic!Rotated99');
-  assert.equal(f.pass[2].value, 'Synthetic!Rotated99');
+  assert.equal(f.user[0].currentValue, '');
+  assert.equal(f.pass[0].currentValue, '');
+  assert.equal(f.pass[1].currentValue, 'Synthetic!Rotated99');
+  assert.equal(f.pass[2].currentValue, 'Synthetic!Rotated99');
 });
 
 test('rotation rejects current-password-only forms at preflight and delivery', () => {
@@ -138,7 +214,7 @@ test('rotation rejects current-password-only forms at preflight and delivery', (
     f.pass[0].autocomplete = autocomplete;
     assert.equal(f.run('check', 'https://example.test', null, null, options).state, 'missing');
     assert.equal(f.run('fill', 'https://example.test', 'user', 'synthetic', options).state, 'missing');
-    assert.equal(f.pass[0].value, '');
+    assert.equal(f.pass[0].currentValue, '');
     assert.deepEqual(f.pass[0].events, []);
     for (const field of f.user) assert.deepEqual(field.events, []);
   }

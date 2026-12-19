@@ -17,6 +17,31 @@ let pageState = {tabId: null, origin: null, supported: false};
 let bridgeReady = false;
 let filling = false;
 let refreshingRequests = false;
+const UNCERTAIN = "Delivery uncertain. Check the form before continuing. Do not fill again.";
+const warningKey = tab => "deliveryWarning:" + tab;
+
+// Browser-session receipts contain no credentials or reusable handles.
+// A username-only step may still advance to the password step on this tab.
+async function receiptKey(handle) {
+  const bytes = new TextEncoder().encode("popup-delivery/v1:" + handle);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return "attempt:" + Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function withDeadline(promise, timeoutMs = 5000, controller) {
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller?.abort();
+        reject(new Error("The browser did not respond."));
+      }, timeoutMs);
+    });
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function selectedRequest() {
   return requestsInput.value === "" ? null : pendingRequests[Number(requestsInput.value)];
@@ -109,7 +134,7 @@ async function activeTabState() {
     if (!["http:", "https:"].includes(parsed.protocol)) {
       return {tabId: tab.id, origin: null, supported: false};
     }
-    return {tabId: tab.id, origin: parsed.origin, supported: true};
+    return {tabId: tab.id, origin: parsed.origin, href: parsed.href, supported: true};
   } catch (_) {
     return {tabId: tab.id, origin: null, supported: false};
   }
@@ -129,22 +154,8 @@ function renderOrigin() {
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 1800) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, {...options, redirect: "error", signal: controller.signal});
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-function recoveryMessage(error, fallback) {
-  if (error?.name === "AbortError") {
-    return "The loopback bridge timed out; restart fill-server and retry with a fresh handle.";
-  }
-  if (error instanceof TypeError) {
-    return "The loopback bridge could not be reached; start fill-server and retry with a fresh handle.";
-  }
-  return error instanceof Error && error.message ? error.message : fallback;
+  const response = fetch(url, {...options, redirect: "error", signal: controller.signal});
+  return withDeadline(response, timeoutMs, controller);
 }
 
 async function checkBridge() {
@@ -168,7 +179,7 @@ async function checkBridge() {
       bridgeStatus,
       bridgeReady
         ? `Bridge: available at ${bridgeUrl}`
-        : `Bridge: returned HTTP ${response.status}; restart fill-server and retry`,
+        : `Bridge: returned HTTP ${response.status}`,
       bridgeReady ? "ok" : "warn",
     );
   } catch (_) {
@@ -184,10 +195,14 @@ async function checkBridge() {
 }
 
 async function refreshState() {
+  if (filling) return;
   refreshButton.disabled = true;
   setStatus("Checking local bridge and active origin…");
+  let uncertain = false;
   try {
     pageState = await activeTabState();
+    const key = warningKey(pageState.tabId);
+    uncertain = (await chrome.storage.session.get(key))[key];
     renderOrigin();
     await checkBridge();
   } catch (_) {
@@ -195,10 +210,12 @@ async function refreshState() {
     renderOrigin();
     bridgeReady = false;
     fillButton.disabled = true;
-    setElementStatus(bridgeStatus, "Bridge status could not be checked; retry.", "warn");
+    setElementStatus(bridgeStatus, "Bridge status could not be checked.", "warn");
   } finally {
     refreshButton.disabled = false;
-    if (!bridgeReady || !pageState.supported) {
+    if (uncertain) {
+      setStatus(UNCERTAIN, "warn");
+    } else if (!bridgeReady || !pageState.supported) {
       setStatus("Resolve the origin or bridge message above before consuming a handle.", "warn");
     } else {
       setStatus("");
@@ -206,37 +223,49 @@ async function refreshState() {
   }
 }
 
-async function pageCheck(tabId, origin, action = "check", username, password, options) {
-  const args = [action, origin, username ?? null, password ?? null];
-  if (options) args.push(options);
-  const result = await chrome.scripting.executeScript({
-    target: {tabId}, func: loginPage, args,
-  });
-  return {state: result?.[0]?.result?.state, documentId: result?.[0]?.documentId};
+async function loginStep(tabId, documentId, args) {
+  const target = documentId ? {tabId, documentIds: [documentId]} : {tabId};
+  const results = await withDeadline(chrome.scripting.executeScript({target, func: loginPage, args}));
+  const frame = results?.[0];
+  if (!Array.isArray(results) || results.length !== 1 || frame?.frameId !== 0 || frame.error || !frame.documentId ||
+      (documentId && frame.documentId !== documentId)) {
+    throw new Error("The browser could not identify this document. No handle was consumed.");
+  }
+  return {...frame.result, documentId: frame.documentId};
 }
 
 async function refreshRequests() {
-  if (refreshingRequests) return;
+  if (refreshingRequests || filling) return;
   refreshingRequests = true;
+  let verifying = false;
   try {
     pendingRequests = [];
     requestsInput.replaceChildren(new Option("Select an approved request", ""));
     detail.textContent = "";
     await refreshState();
     if (!bridgeReady || !pageState.supported) return;
-    const {pairingToken, savedSignIn} = await chrome.storage.session.get(["pairingToken", "savedSignIn"]);
+    const warning = warningKey(pageState.tabId);
+    const session = await chrome.storage.session.get(["pairingToken", "savedSignIn", warning]);
+    const {pairingToken, savedSignIn} = session;
     if (!pairingToken) { detail.textContent = "Pair this browser session to load pending requests and fill handles."; return; }
-    if (savedSignIn && !savedSignIn.started && savedSignIn.tab === pageState.tabId) {
+    if (savedSignIn?.started && savedSignIn.tab === pageState.tabId) {
+      setStatus(UNCERTAIN, "warn");
+      return;
+    }
+    if (!session[warning] && savedSignIn && savedSignIn.tab === pageState.tabId) {
       // Keep Forget able to cancel, even from a reopened popup. A started
       // attempt is never automatically retried after an interrupted reply.
-      await chrome.storage.session.set({savedSignIn: {...savedSignIn, started: true}});
+      await chrome.storage.session.set({savedSignIn: {...savedSignIn, started: true}, [warning]: true});
+      verifying = true;
+      setStatus("Checking verification delivery…");
       const result = await continueSavedSignIn(savedSignIn, pairingToken);
       const current = await chrome.storage.session.get("savedSignIn");
       if (current.savedSignIn?.transaction !== savedSignIn.transaction) return;
       await chrome.storage.session.remove("savedSignIn");
+      if (result !== "indeterminate") await chrome.storage.session.remove(warning);
       const confirmed = result === "filled";
       setStatus(confirmed ? "Verification filled. Review before submitting."
-        : result === "indeterminate" ? "Delivery uncertain. Check the page before continuing."
+        : result === "indeterminate" ? UNCERTAIN
         : "Verification needs your attention.", confirmed ? "ok" : "warn");
       return;
     }
@@ -244,9 +273,12 @@ async function refreshRequests() {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pairing_token: pairingToken, target_origin: pageState.origin}),
     });
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.error || "Could not load approved requests.");
-    pendingRequests = body.requests || [];
+    const body = await withDeadline(response.json());
+    if (!response.ok) throw new Error();
+    const requests = body.requests || [];
+    const keys = await Promise.all(requests.map(request => receiptKey(request.handle)));
+    const previous = await chrome.storage.session.get(keys);
+    pendingRequests = requests.filter((_, i) => !previous[keys[i]] || previous[keys[i]].usernameTab === pageState.tabId);
     pendingRequests.forEach((request, index) => {
       const modeTag = request.fill_mode === "signup"
         ? " · new password"
@@ -257,9 +289,11 @@ async function refreshRequests() {
             : "";
       requestsInput.add(new Option(`${request.label} · ${request.agent_id} · ${request.purpose}${modeTag}`, String(index)));
     });
-    detail.textContent = pendingRequests.length ? "Choose the account and purpose you approved." : "No current requests for this site. Ask your agent to request extension delivery, then refresh.";
-  } catch (error) { setStatus(recoveryMessage(error, "Refresh requests failed."), "error"); }
-  finally {
+    detail.textContent = pendingRequests.length ? "Choose the account and purpose you approved." : "No current requests for this site.";
+  } catch {
+    if (verifying) setStatus(UNCERTAIN, "warn");
+    else if (status.textContent !== UNCERTAIN) setStatus("Could not load approved requests.", "error");
+  } finally {
     refreshingRequests = false;
     updateFillButton();
   }
@@ -278,8 +312,10 @@ async function forgetPairing() {
   if (savedSignIn && pairingToken) {
     const reply = await signInExchange(savedSignIn, pairingToken, {action: "cancel", reason: "refused"})
       .catch(() => null);
-    setStatus(reply?.status === "refused" ? "Verification canceled."
-      : "Delivery uncertain. Check the page before continuing.", "warn");
+    const canceled = reply?.status === "refused";
+    if (canceled) await chrome.storage.session.remove(warningKey(savedSignIn.tab));
+    else await chrome.storage.session.set({[warningKey(savedSignIn.tab)]: true});
+    setStatus(canceled ? "Verification canceled." : UNCERTAIN, "warn");
   }
 }
 
@@ -303,16 +339,19 @@ agentInput.addEventListener("input", () => { savePreferences(); updateFillButton
 handleInput.addEventListener("input", updateFillButton);
 bridgeInput.addEventListener("change", () => {
   savePreferences();
-  void refreshState();
+  if (!refreshingRequests) void refreshState();
 });
-refreshButton.addEventListener("click", () => void refreshState());
+refreshButton.addEventListener("click", () => {
+  if (!refreshingRequests) void refreshState();
+});
 
 fillButton.addEventListener("click", async () => {
-  if (filling) return;
+  if (filling || refreshingRequests) return;
   const selected = selectedRequest();
   const handle = selected?.handle || handleInput.value;
   const agentId = selected?.agent_id || agentInput.value.trim();
-  let consumptionStarted = false;
+  let started = false;
+  const uncertain = () => setStatus(UNCERTAIN, "warn");
   if (!handle || !agentId) {
     setStatus("Choose an approved request, or enter an agent ID and one-time handle under the manual option.", "warn");
     return;
@@ -326,6 +365,15 @@ fillButton.addEventListener("click", async () => {
     const targetOrigin = checkedPage.origin;
     pageState = checkedPage;
     renderOrigin();
+    const tab = checkedPage.tabId;
+    const warning = warningKey(tab);
+    const key = await receiptKey(handle);
+    const session = await chrome.storage.session.get(["pairingToken", key, warning]);
+    if (session[key] && session[key].usernameTab !== tab) {
+      started = true;
+      setStatus(session[warning] ? UNCERTAIN : "This request was already used. Check the form.", "warn");
+      return;
+    }
     if (selected && selected.target_origin !== targetOrigin) {
       throw new Error("The selected request belongs to another site. Refresh requests. No handle was consumed.");
     }
@@ -342,39 +390,15 @@ fillButton.addEventListener("click", async () => {
     const requestedFillMode = selected?.fill_mode || "login";
     const isChromeSaveMode = requestedFillMode === "chrome_save";
     const isNewPasswordMode = requestedFillMode === "signup" || requestedFillMode === "password_change";
-    const preflight = await pageCheck(
-      checkedPage.tabId,
-      targetOrigin,
-      "check",
-      null,
-      null,
-      isNewPasswordMode || isChromeSaveMode ? {fillMode: requestedFillMode} : undefined,
-    );
-    if (!preflight.documentId) {
-      throw new Error("The browser could not identify this document. Update Chrome and retry. No handle was consumed.");
-    }
-    if (preflight.state === "username") {
-      if (selected?.username) {
-        const result = await chrome.scripting.executeScript({
-          target: {tabId: checkedPage.tabId, documentIds: [preflight.documentId]},
-          func: loginPage,
-          args: isNewPasswordMode
-            ? ["username", targetOrigin, selected.username, null, {fillMode: requestedFillMode}]
-            : ["username", targetOrigin, selected.username, null],
-        });
-        if (result?.[0]?.result?.state !== "username_filled") throw new Error("The page changed. Refresh before trying again.");
-        setStatus("Username filled. Continue on the site, then refresh here for the password step. No handle was consumed.", "ok");
-      } else {
-        setStatus("Enter your username and continue on the site, then try the password step. No handle was consumed.", "warn");
-      }
-      return;
-    }
+    const options = {attempt: crypto.randomUUID(), fillMode: requestedFillMode, skipUsername: Boolean(session[key])};
+    const preflight = await loginStep(tab, null, ["check", targetOrigin, null, null, options]);
+    const usernameOnly = preflight.state === "username";
     const expectedPasswordState = isChromeSaveMode
       ? "chrome_save"
       : isNewPasswordMode
         ? "signup_password"
         : "password";
-    if (preflight.state !== expectedPasswordState) {
+    if (!usernameOnly && preflight.state !== expectedPasswordState) {
       throw new Error(
         isChromeSaveMode
           ? "Open any page on the matching origin to save this credential to Chrome Password Manager. No handle was consumed."
@@ -383,15 +407,39 @@ fillButton.addEventListener("click", async () => {
             : `Login fields are ${preflight.state || "unavailable"}. Open a single existing-account login form and retry. No handle was consumed.`,
       );
     }
-    const currentPage = await activeTabState();
-    if (currentPage.tabId !== checkedPage.tabId || currentPage.origin !== targetOrigin) {
-      throw new Error("The active page changed. Refresh requests. No handle was consumed.");
-    }
-    const {pairingToken} = await chrome.storage.session.get("pairingToken");
+    const {pairingToken} = session;
     if (!pairingToken) {
       throw new Error("Pair this browser session before filling. No handle was consumed.");
     }
-    consumptionStarted = true;
+    if (usernameOnly && (!selected?.username || session[key])) {
+      setStatus("Check the username on the site and continue to the password step. No handle was consumed.", "warn");
+      return;
+    }
+    const current = async () => {
+      const pairing = await chrome.storage.session.get("pairingToken");
+      const page = await activeTabState();
+      return pairing.pairingToken === pairingToken && page.tabId === tab && page.href === checkedPage.href &&
+        (!selected || Date.parse(selected.expires_at) > Date.now());
+    };
+    const confirmed = async result => {
+      const expected = usernameOnly ? "username_filled" : "filled";
+      if (result.state !== expected || !await current()) return false;
+      const review = await loginStep(tab, preflight.documentId, ["review", targetOrigin, null, null, options]);
+      return review.state === expected && await current();
+    };
+    if (!await current()) throw new Error("The active page changed. No handle was consumed.");
+    // Commit the stop before crossing either delivery boundary. Closing the
+    // popup can lose any subsequent reply, including a username-only write.
+    await chrome.storage.session.set({[key]: "used", [warning]: true});
+    started = true;
+    setStatus("Sending login details. Check the form before continuing.");
+    if (usernameOnly) {
+      const result = await loginStep(tab, preflight.documentId, ["username", targetOrigin, selected.username, null, options]);
+      if (!await confirmed(result)) return uncertain();
+      await chrome.storage.session.set({[key]: {usernameTab: tab}, [warning]: false});
+      setStatus("Username sent. Check the form and continue to the password step on the site.", "ok");
+      return;
+    }
     const response = await fetchWithTimeout(`${bridgeUrl}/v1/consume`, {
       method: "POST",
       mode: "cors",
@@ -405,72 +453,44 @@ fillButton.addEventListener("click", async () => {
           ? {login: {tab: checkedPage.tabId, document: preflight.documentId}} : {}),
       }),
     }, 5000);
-    let body;
-    try {
-      body = await response.json();
-    } catch (_) {
-      throw new Error("The bridge returned an invalid response; restart fill-server and retry.");
-    }
+    const body = await withDeadline(response.json());
     if (!response.ok) {
-      throw new Error(body?.error || "The one-time handle was rejected; request a fresh handle.");
+      return setStatus((body?.error === "Credential handle expired" ? "Request expired. " : "") + UNCERTAIN, "warn");
     }
-    if (typeof body?.username !== "string" || typeof body?.password !== "string") {
-      throw new Error("The bridge response did not contain fill data; request a fresh handle.");
-    }
+    if (typeof body?.username !== "string" || !body.username ||
+        (selected?.username && selected.username !== body.username) ||
+        typeof body.password !== "string" || !body.password) return uncertain();
     const activeFillMode = body.fill_mode || requestedFillMode;
+    if (activeFillMode !== requestedFillMode || !await current()) return uncertain();
     const dualSaveChrome = Boolean(body.dual_save_chrome ?? selected?.dual_save_chrome);
-    const fillArgs = activeFillMode !== "login" || dualSaveChrome
-      ? [
-          "fill",
-          targetOrigin,
-          body.username,
-          body.password,
-          {
-            fillMode: activeFillMode,
-            dualSaveChrome,
-            label: body.label || selected?.label || "",
-          },
-        ]
-      : ["fill", targetOrigin, body.username, body.password];
-    const result = await chrome.scripting.executeScript({
-      target: {tabId: checkedPage.tabId, documentIds: [preflight.documentId]},
-      func: loginPage,
-      args: fillArgs,
-    });
-    const filled = result?.[0]?.result;
-    const isSavedOnly = filled?.state === "chrome_saved";
-    const okMessage = isSavedOnly
+    const filled = await loginStep(tab, preflight.documentId, [
+      "fill", targetOrigin, body.username, body.password,
+      {...options, dualSaveChrome, label: body.label || selected?.label || ""},
+    ]);
+    const delivered = isChromeSaveMode ? filled.state === "chrome_saved" && await current() : await confirmed(filled);
+    if (!delivered) return uncertain();
+    const okMessage = isChromeSaveMode
       ? "Chrome Password Manager save requested. Confirm Chrome's Save Password prompt."
       : activeFillMode !== "login"
         ? filled?.chromeSaveRequested
-          ? "New password filled and Chrome Password Manager save requested. Review the page before submitting."
-          : "New password filled. Review the page before submitting and confirm Chrome's Save Password prompt if offered."
-        : "Login filled. Review the page before submitting.";
-    const succeeded = filled?.state === "filled" || isSavedOnly;
-    if (filled?.state === "filled" && activeFillMode === "login" && selected?.purpose === "login" &&
-        result[0].documentId === preflight.documentId && result[0].frameId === 0 &&
-        /^[a-f0-9]{64}$/.test(body.sign_in)) {
-      await chrome.storage.session.set({savedSignIn: {
-        transaction: body.sign_in, tab: checkedPage.tabId, origin: targetOrigin, bridge: bridgeUrl,
-      }});
+          ? "New password sent and Chrome Password Manager save requested. Check the form before submitting."
+          : "New password sent. Check the form before submitting."
+        : "Login details sent. Check the form before submitting.";
+    const completion = {[warning]: false};
+    if (activeFillMode === "login" && selected?.purpose === "login" && /^[a-f0-9]{64}$/.test(body.sign_in)) {
+      completion.savedSignIn = {transaction: body.sign_in, tab, origin: targetOrigin, bridge: bridgeUrl};
     }
-    setStatus(
-      succeeded
-        ? okMessage
-        : "The page changed after delivery. Request a fresh handoff and retry; nothing was submitted.",
-      succeeded ? "ok" : "warn",
-    );
+    await chrome.storage.session.set(completion);
+    setStatus(okMessage, "ok");
   } catch (error) {
-    setStatus(
-      recoveryMessage(error, "Fill failed; request a fresh handle and retry."),
-      "error",
-    );
+    if (started) uncertain();
+    else setStatus(error?.message || "Could not check this form.", "error");
   } finally {
     // Keep an unused handle in this popup for recoverable preflight failures only.
-    if (consumptionStarted) {
+    if (started) {
       handleInput.value = "";
       pendingRequests = [];
-      requestsInput.replaceChildren(new Option("Refresh for a new request", ""));
+      requestsInput.replaceChildren(new Option("Select an approved request", ""));
       detail.textContent = "";
     }
     filling = false;
