@@ -262,11 +262,16 @@ fn browser(mode: &str, expected: &str, writes: u64) {
                 req["confirmed"],
                 matches!(
                     mode,
-                    "confirmed" | "stale" | "reconnect" | "superseded" | "next-generated"
+                    "confirmed" | "stale" | "reinitialize-after-confirmation" | "superseded" | "next-generated"
                 ),
                 "{mode}"
             );
             assert!(req["claims"].as_u64().unwrap() <= 1 && req["acks"].as_u64().unwrap() <= 1);
+            if mode == "reconnect-before-claim" {
+                assert_eq!(req["claims"], 1);
+                assert_eq!(releases, 0);
+                assert_eq!(req["acks"], 0);
+            }
             if mode.starts_with("pre-") || mode == "forget-racing" {
                 assert_eq!(req["claims"], u64::from(mode == "forget-racing"));
                 assert_eq!((releases, cancellations), (0, 1));
@@ -289,6 +294,12 @@ fn browser(mode: &str, expected: &str, writes: u64) {
         if path == "/v1/sign-in" {
             assert!(!payload.contains(&f.session));
             last_request = Some(payload.clone());
+            if mode == "reconnect-before-claim" {
+                // End the issuing stream while the extension's claim is in flight.
+                let ping = br#"{"id":1,"method":"ping"}"#;
+                serve_io(ping.as_slice(), std::io::sink(), &mut f.service).unwrap();
+                f.service = service(f.reopen(), f.token.clone());
+            }
         }
         let (status, body) = route_payload(&f.bridge, path, payload.as_bytes(), Some(PAIR));
         if path == "/v1/consume" {
@@ -296,6 +307,10 @@ fn browser(mode: &str, expected: &str, writes: u64) {
         }
         if path == "/v1/sign-in" {
             let message: Value = serde_json::from_str(req["payload"]["message"].as_str().unwrap()).unwrap();
+            if mode == "reconnect-before-claim" {
+                assert_eq!(message["operation"]["action"], "claim");
+                assert_eq!(status, 403);
+            }
             match message["operation"]["action"].as_str() {
                 Some("claim") if status == 200 => {
                     let row = f.bridge.store.get(HANDLES, &f.transaction).unwrap().unwrap();
@@ -345,7 +360,7 @@ fn browser(mode: &str, expected: &str, writes: u64) {
                     .unwrap()
             );
         }
-        "reconnect" => {
+        "reinitialize-after-confirmation" => {
             crate::mcp::handle_jsonrpc_line(r#"{"id":2,"method":"initialize"}"#, &mut f.service).unwrap();
         }
         "superseded" => {
@@ -371,6 +386,11 @@ fn browser(mode: &str, expected: &str, writes: u64) {
         json!({"case":mode,"status":expected,"writes":writes,"retry":false,
         "consumed":"unavailable","other_session":"unavailable"})
     );
+}
+
+#[test]
+fn reconnect_before_claim_cannot_release_or_write() {
+    browser("reconnect-before-claim", "unavailable", 0);
 }
 
 #[test]
@@ -437,7 +457,7 @@ fn offline_status_fixture() {
         ("forged-ack", "indeterminate", 1),
         ("forge", "indeterminate", 0),
         ("stale", "expired", 1),
-        ("reconnect", "unavailable", 1),
+        ("reinitialize-after-confirmation", "unavailable", 1),
         ("superseded", "unavailable", 1),
     ] {
         browser(mode, expected, writes);
