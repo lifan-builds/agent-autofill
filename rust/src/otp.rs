@@ -678,6 +678,83 @@ fn message_received_at(raw: Option<&str>) -> Option<DateTime<Utc>> {
     parse_iso_datetime(s)
 }
 
+// Only an empty selection is retryable. A mismatch or an expired code is final.
+fn select_email_auth_code(
+    messages: Vec<EmailMessage>,
+    account_id: &str,
+    target_origin: Option<&str>,
+    max_age_seconds: i64,
+) -> Result<Option<(EmailMessage, String)>, BrokerError> {
+    let now = Utc::now();
+    let max_age = chrono::Duration::seconds(max_age_seconds);
+    let mut candidates: Vec<(EmailMessage, String, DateTime<Utc>)> = Vec::new();
+    let mut stale = false;
+    let mut unmatched = false;
+
+    for m in messages {
+        if m.account_id != account_id {
+            return Err(BrokerError::Invalid(
+                "Email message belongs to a different mailbox".into(),
+            ));
+        }
+        let Some(received_at) = message_received_at(m.received_at.as_deref()) else {
+            continue;
+        };
+        let age = now - received_at;
+        if age < chrono::Duration::zero() || age > chrono::Duration::hours(1) {
+            continue;
+        }
+        let codes = extract_email_auth_codes(&m.subject, &m.body);
+        if codes.is_empty() {
+            continue;
+        }
+        if target_origin.is_some_and(|target| !otp_sender_matches(&m.sender, target)) {
+            unmatched = unmatched || age <= max_age;
+            continue;
+        }
+        if age > max_age {
+            stale = true;
+            continue;
+        }
+        for code in codes {
+            candidates.push((m.clone(), code, received_at));
+        }
+    }
+
+    if candidates.is_empty() {
+        if stale {
+            return Err(BrokerError::auth_code(
+                "otp_stale",
+                "Only expired authentication codes were found",
+                "Request a new code on the website, then retry",
+            ));
+        }
+        if unmatched {
+            return Err(BrokerError::auth_code(
+                "otp_service_mismatch",
+                "No recent code matched the target service",
+                "Verify the service's sender domain; complete sign-in manually if it is unsupported",
+            ));
+        }
+        return Ok(None);
+    }
+
+    let newest_received_at = candidates.iter().map(|c| c.2).max().unwrap();
+    let newest: Vec<_> = candidates
+        .into_iter()
+        .filter(|c| c.2 == newest_received_at)
+        .collect();
+    if newest.len() != 1 {
+        return Err(BrokerError::auth_code(
+            "otp_ambiguous",
+            "No unambiguous recent authentication code",
+            "Complete verification manually or request one new code; do not guess",
+        ));
+    }
+    let (msg, code, _) = newest.into_iter().next().unwrap();
+    Ok(Some((msg, code)))
+}
+
 impl Broker {
     fn ensure_email_source(&self, account_id: &str) -> Result<Option<Arc<dyn EmailAdapter>>, BrokerError> {
         if self.removed_email_sources.contains(account_id) {
@@ -1001,92 +1078,43 @@ impl Broker {
             ));
         }
 
-        self.authorized(
-            agent_id,
-            "email.otp",
-            account_id,
-            normalized_target.as_deref(),
-            normalized_purpose.as_deref(),
-        )?;
+        let authorize = || {
+            self.authorized(
+                agent_id,
+                "email.otp",
+                account_id,
+                normalized_target.as_deref(),
+                normalized_purpose.as_deref(),
+            )
+        };
+        authorize()?;
         self.store.purge_legacy_otp_markers()?;
         let adapter = self.ensure_email_source(account_id)?;
-        let now = Utc::now();
         let lookback = (max_age_seconds * 2).clamp(900, 3600);
-        let messages: Vec<EmailMessage> = if let Some(ad) = adapter {
-            ad.recent(lookback)?
-        } else {
-            self.memory_emails
-                .get(account_id)
-                .cloned()
-                .unwrap_or_default()
-        };
-
-        let mut candidates: Vec<(EmailMessage, String, DateTime<Utc>)> = Vec::new();
-        let mut stale = false;
-        let mut unmatched = false;
-
-        for m in messages {
-            let Some(received_at) = message_received_at(m.received_at.as_deref()) else {
-                continue;
+        let sender_target = normalized_target
+            .as_deref()
+            .filter(|_| origin_policy == "target-origin");
+        let check_mailbox = || {
+            let messages = match &adapter {
+                Some(ad) => ad.recent(lookback)?,
+                None => self.memory_emails.get(account_id).cloned().unwrap_or_default(),
             };
-            let age = (now - received_at).num_milliseconds() as f64 / 1000.0;
-            if !(0.0..=3600.0).contains(&age) {
-                continue;
+            select_email_auth_code(messages, account_id, sender_target, max_age_seconds)
+        };
+        let (msg, code) = match check_mailbox()? {
+            Some(found) => found,
+            None => {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                authorize()?;
+                check_mailbox()?.ok_or_else(|| {
+                    BrokerError::auth_code(
+                        "otp_not_found",
+                        "No authentication code was found after one recheck",
+                        "Stop checking this request. Ask the user to verify delivery on the original site",
+                    )
+                })?
             }
-            let codes = extract_email_auth_codes(&m.subject, &m.body);
-            if codes.is_empty() {
-                continue;
-            }
-            if origin_policy == "target-origin"
-                && !otp_sender_matches(&m.sender, normalized_target.as_deref().unwrap_or(""))
-            {
-                unmatched = unmatched || age <= max_age_seconds as f64;
-                continue;
-            }
-            if age > max_age_seconds as f64 {
-                stale = true;
-                continue;
-            }
-            for code in codes {
-                candidates.push((m.clone(), code, received_at));
-            }
-        }
-
-        if candidates.is_empty() {
-            if stale {
-                return Err(BrokerError::auth_code(
-                    "otp_stale",
-                    "Only expired authentication codes were found",
-                    "Request a new code on the website, then retry",
-                ));
-            }
-            if unmatched {
-                return Err(BrokerError::auth_code(
-                    "otp_service_mismatch",
-                    "No recent code matched the target service",
-                    "Verify the service's sender domain; complete sign-in manually if it is unsupported",
-                ));
-            }
-            return Err(BrokerError::auth_code(
-                "otp_not_found",
-                "No authentication code was found in the checked messages",
-                "Wait for delivery and retry; if none arrives, request a new code on the website",
-            ));
-        }
-
-        let newest_received_at = candidates.iter().map(|c| c.2).max().unwrap();
-        let newest: Vec<_> = candidates
-            .into_iter()
-            .filter(|c| c.2 == newest_received_at)
-            .collect();
-        if newest.len() != 1 {
-            return Err(BrokerError::auth_code(
-                "otp_ambiguous",
-                "No unambiguous recent authentication code",
-                "Complete verification manually or request one new code; do not guess",
-            ));
-        }
-        let (msg, code, _) = newest.into_iter().next().unwrap();
+        };
         let used_key = sha256_hex(&format!("{account_id}\0{}", msg.message_id));
         if !self
             .store

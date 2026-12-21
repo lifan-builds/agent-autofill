@@ -39,6 +39,106 @@ def message(sender="otp@example.test", *, age=0, body="Your code is 123456", mid
                         (datetime.now(UTC) - timedelta(seconds=age)).isoformat())
 
 
+@pytest.mark.parametrize("by_recipient", [False, True])
+@pytest.mark.parametrize("arrives", [False, True])
+def test_email_otp_single_retry(monkeypatch, by_recipient, arrives):
+    b = broker()
+    b.store.put("connection", "mail", {"kind": "gmail", "username": "user@example.test"})
+    calls = []
+
+    def recent(lookback):
+        calls.append(("read", lookback))
+        return [message()] if arrives and len(calls) > 1 else []
+
+    b.register_email_adapter("mail", SimpleNamespace(recent=recent))
+    monkeypatch.setattr("agent_autofill.service_otp.sleep", lambda seconds: calls.append(("wait", seconds)))
+    tool = "request_auth_code_for_recipient" if by_recipient else "request_auth_code"
+    args = {"recipient": "user@example.test"} if by_recipient else {"account_id": "mail"}
+    args.update(target_origin="https://example.test", purpose="login", max_age_seconds=600)
+    connection = SimpleNamespace(agent_id="service:test", token=b._test_token)
+    if arrives:
+        result = _call(b, tool, args, connection)
+        assert result["provenance"]["account_id"] == "mail"
+        assert result["provenance"]["message_id"] == "one"
+        if result["code"] != message().body.split()[-1]:
+            pytest.fail("Incorrect code selected")
+        assert result["code"] not in str(b.store.audits())
+        assert b.store.count("otp-consumed") == 1
+    else:
+        with pytest.raises(AuthCodeError) as exc:
+            _call(b, tool, args, connection)
+        assert exc.value.reason == "otp_not_found"
+        assert "stop" in exc.value.next_action.lower()
+        assert b.store.count("otp-consumed") == 0
+    assert calls == [("read", 1200), ("wait", 1), ("read", 1200)]
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize(("fields", "reason"), [
+    ({"sender": "otp@other.test"}, "otp_service_mismatch"),
+    ({"age": 45}, "otp_stale"),
+    ({"body": "Your code is 123456 and your code is 654321"}, "otp_ambiguous"),
+])
+def test_email_otp_retry_preserves_selection(monkeypatch, delayed, fields, reason):
+    b = broker()
+    reads = []
+    waits = []
+
+    def recent(lookback):
+        reads.append(lookback)
+        return [] if delayed and len(reads) == 1 else [message(**fields)]
+
+    b.register_email_adapter("mail", SimpleNamespace(recent=recent))
+    monkeypatch.setattr("agent_autofill.service_otp.sleep", waits.append)
+    with pytest.raises(AuthCodeError) as exc:
+        b.request_auth_code("service:test", "mail", "https://example.test", "login", 30)
+    assert exc.value.reason == reason
+    assert reads == ([900, 900] if delayed else [900])
+    assert waits == ([1] if delayed else [])
+    assert b.store.count("otp-consumed") == 0
+
+
+def test_email_otp_retry_stops_on_source_errors_or_revocation(monkeypatch):
+    b = broker()
+    reads = []
+    waits = []
+
+    def recent(lookback):
+        reads.append(lookback)
+        raise BrokerError("mailbox offline")
+
+    b.register_email_adapter("mail", SimpleNamespace(recent=recent))
+    monkeypatch.setattr("agent_autofill.service_otp.sleep", waits.append)
+    with pytest.raises(BrokerError, match="not configured"):
+        b.request_auth_code_for_recipient("service:test", "other@example.test", "example.test")
+    with pytest.raises(BrokerError, match="mailbox offline"):
+        b.request_auth_code("service:test", "mail", "example.test")
+    assert reads == [900] and not waits
+
+    def revoke(seconds):
+        waits.append(seconds)
+        b.revoke_agent("service:test")
+
+    b.register_email_adapter("mail", SimpleNamespace(recent=lambda age: reads.append(age) or []))
+    monkeypatch.setattr("agent_autofill.service_otp.sleep", revoke)
+    with pytest.raises(AuthorizationError):
+        b.request_auth_code("service:test", "mail", "example.test")
+    assert reads == [900, 900] and waits == [1]
+
+
+def test_email_otp_retry_refuses_a_replaced_mailbox(monkeypatch):
+    b = broker()
+    b.register_email_adapter("mail", SimpleNamespace(recent=lambda _: []))
+
+    def swap(_seconds):
+        b.register_email_adapter("mail", SimpleNamespace(recent=lambda _: pytest.fail("source changed")))
+
+    monkeypatch.setattr("agent_autofill.service_otp.sleep", swap)
+    with pytest.raises(BrokerError, match="Email source changed"):
+        b.request_auth_code("service:test", "mail", "example.test")
+    assert b.store.count("otp-consumed") == 0
+
+
 def test_target_matching_ignores_newer_other_service_and_consumes_only_match():
     b = broker()
     b.email["mail"] = [message(age=10), message("otp@other.test", mid="two")]

@@ -9,6 +9,7 @@ import re
 import unicodedata
 from datetime import UTC, datetime
 from email.utils import getaddresses
+from time import sleep
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -471,6 +472,54 @@ def _extract_email_auth_codes(subject: str, body: str) -> list[str]:
     return _extract_unlabeled_auth_codes(subject)
 
 
+def _select_email_auth_code(
+    messages: list[EmailMessage],
+    account_id: str,
+    target_origin: str | None,
+    max_age_seconds: int,
+) -> tuple[EmailMessage, str] | None:
+    """Only a clean miss can be retried. All other failures are final."""
+    now = datetime.now(UTC)
+    candidates: list[tuple[EmailMessage, str, datetime]] = []
+    stale = False
+    unmatched = False
+    for m in messages:
+        if m.account_id != account_id:
+            raise BrokerError("Email message belongs to a different mailbox")
+        received_at = _message_received_at(m.received_at)
+        if received_at is None:
+            continue
+        age = (now - received_at).total_seconds()
+        if age < 0 or age > 3600:
+            continue
+        codes = _extract_email_auth_codes(m.subject, m.body)
+        if not codes:
+            continue
+        if target_origin is not None and not _otp_sender_matches(m.sender, target_origin):
+            unmatched = unmatched or age <= max_age_seconds
+            continue
+        if age > max_age_seconds:
+            stale = True
+            continue
+        candidates.extend((m, c, received_at) for c in codes)
+    if not candidates:
+        if stale:
+            raise AuthCodeError("otp_stale", "Only expired authentication codes were found",
+                                "Request a new code on the website, then retry")
+        if unmatched:
+            raise AuthCodeError("otp_service_mismatch", "No recent code matched the target service",
+                                "Verify the service's sender domain; complete sign-in manually if it is unsupported")
+        return None
+    # Use the newest message only; never fall back to an older code.
+    newest_received_at = max(item[2] for item in candidates)
+    newest = [item for item in candidates if item[2] == newest_received_at]
+    if len(newest) != 1:
+        raise AuthCodeError("otp_ambiguous", "No unambiguous recent authentication code",
+                            "Complete verification manually or request one new code; do not guess")
+    m, code, _ = newest[0]
+    return m, code
+
+
 class _OtpMixin:
     if TYPE_CHECKING:
         store: Store
@@ -732,61 +781,37 @@ class _OtpMixin:
         normalized_purpose = _normal_text(purpose, "purpose") if purpose else None
         if origin_policy == "target-origin" and not normalized_target:
             raise BrokerError("target-origin OTP selection requires target_origin")
-        self._authorized(
-            agent_id,
-            "email.otp",
-            account_id,
-            normalized_target,
-            normalized_purpose,
-        )
+
+        def authorized_source() -> object | None:
+            self._authorized(agent_id, "email.otp", account_id, normalized_target, normalized_purpose)
+            return self._ensure_email_source(account_id)
+
+        adapter = authorized_source()
         self.store.purge_legacy_otp_markers()
-        adapter = self._ensure_email_source(account_id)
-        now = datetime.now(UTC)
-        candidates: list[tuple[EmailMessage, str, datetime]] = []
-        stale = False
-        unmatched = False
-        messages = (
-            adapter.recent(min(3600, max(900, max_age_seconds * 2)))
-            if adapter is not None and hasattr(adapter, "recent")
-            else self.email.get(account_id, [])
-        )
-        for m in messages:
-            received_at = _message_received_at(m.received_at)
-            if received_at is None:
-                continue
-            age = (now - received_at).total_seconds()
-            if age < 0 or age > 3600:
-                continue
-            codes = _extract_email_auth_codes(m.subject, m.body)
-            if not codes:
-                continue
-            if origin_policy == "target-origin" and not _otp_sender_matches(m.sender, normalized_target):
-                unmatched = unmatched or age <= max_age_seconds
-                continue
-            if age > max_age_seconds:
-                stale = True
-                continue
-            candidates.extend((m, c, received_at) for c in codes)
-        if not candidates:
-            if stale:
-                raise AuthCodeError("otp_stale", "Only expired authentication codes were found",
-                                    "Request a new code on the website, then retry")
-            if unmatched:
-                raise AuthCodeError("otp_service_mismatch", "No recent code matched the target service",
-                                    "Verify the service's sender domain; complete sign-in manually if it is unsupported")
-            raise AuthCodeError("otp_not_found", "No authentication code was found in the checked messages",
-                                "Wait for delivery and retry; if none arrives, request a new code on the website")
-        # Use the newest message only; never fall back to an older code.
-        newest_received_at = max(item[2] for item in candidates)
-        newest = [
-            item
-            for item in candidates
-            if item[2] == newest_received_at
-        ]
-        if len(newest) != 1:
-            raise AuthCodeError("otp_ambiguous", "No unambiguous recent authentication code",
-                                "Complete verification manually or request one new code; do not guess")
-        m, code, _ = newest[0]
+        lookback = min(3600, max(900, max_age_seconds * 2))
+        sender_target = normalized_target if origin_policy == "target-origin" else None
+
+        def check_mailbox() -> tuple[EmailMessage, str] | None:
+            messages = (
+                adapter.recent(lookback)
+                if adapter is not None and hasattr(adapter, "recent")
+                else self.email.get(account_id, [])
+            )
+            return _select_email_auth_code(messages, account_id, sender_target, max_age_seconds)
+
+        selected = check_mailbox()
+        if selected is None:
+            sleep(1)
+            if authorized_source() is not adapter:
+                raise BrokerError("Email source changed during authentication")
+            selected = check_mailbox()
+        if selected is None:
+            raise AuthCodeError(
+                "otp_not_found",
+                "No authentication code was found after one recheck",
+                "Stop checking this request. Ask the user to verify delivery on the original site",
+            )
+        m, code = selected
         used_key = hashlib.sha256(
             f"{account_id}\0{m.message_id}".encode()
         ).hexdigest()

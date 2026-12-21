@@ -5,7 +5,9 @@
 //! macOS Messages AX Unix socket / SQLite chat.db, and loopback HTTP fill-server.
 
 use agent_autofill_rs::broker::Broker;
+use agent_autofill_rs::email_adapter::EmailAdapter;
 use agent_autofill_rs::email_mime::EmailMessage;
+use agent_autofill_rs::error::BrokerError;
 use agent_autofill_rs::fill_server::{pair_browser, start_background};
 use agent_autofill_rs::keychain::{KeyringProvider, MemoryKeychain};
 use agent_autofill_rs::mcp::{Profile, ServerTarget, handle_jsonrpc_line, tools_catalog};
@@ -119,6 +121,200 @@ fn mcp_tools_list_matches_python_catalog_29_of_29_exactly() {
     assert!(rs_out.status.success());
     let rs_rpc: Value = serde_json::from_slice(&rs_out.stdout).unwrap();
     assert_eq!(rs_rpc["result"]["tools"], Value::Array(py_tools));
+}
+
+struct TestInbox {
+    lookbacks: Mutex<Vec<i64>>,
+    delivery: fn(usize) -> Result<Vec<EmailMessage>, BrokerError>,
+}
+
+impl EmailAdapter for TestInbox {
+    fn recent(&self, lookback: i64) -> Result<Vec<EmailMessage>, BrokerError> {
+        let mut reads = self.lookbacks.lock().unwrap();
+        reads.push(lookback);
+        (self.delivery)(reads.len())
+    }
+
+    fn check_connection(&self) -> Result<(), BrokerError> {
+        unreachable!()
+    }
+
+    fn search(&self, _: &str, _: usize) -> Result<Vec<EmailMessage>, BrokerError> {
+        unreachable!()
+    }
+
+    fn get(&self, _: &str) -> Result<EmailMessage, BrokerError> {
+        unreachable!()
+    }
+}
+
+fn otp_target(
+    delivery: fn(usize) -> Result<Vec<EmailMessage>, BrokerError>,
+) -> (ServerTarget, Arc<TestInbox>) {
+    let inbox = Arc::new(TestInbox {
+        lookbacks: Mutex::new(Vec::new()),
+        delivery,
+    });
+    let mut broker = Broker::new(Store::open_in_memory(Some(&[b'a'; 32])).unwrap()).unwrap();
+    let token = broker.create_agent("reader").unwrap();
+    broker
+        .register_email_adapter("mail", inbox.clone(), None)
+        .unwrap();
+    broker
+        .store()
+        .put(
+            "connection",
+            "mail",
+            &json!({
+                "kind":"gmail", "username":"user@example.test"
+            }),
+        )
+        .unwrap();
+    broker
+        .grant(
+            "reader",
+            "email.otp",
+            "mail",
+            Some("https://example.test"),
+            Some("login"),
+            60,
+        )
+        .unwrap();
+    let target = ServerTarget::direct(broker, Some(("reader".into(), token.expose().into())));
+    (target, inbox)
+}
+
+fn otp_message() -> EmailMessage {
+    EmailMessage {
+        message_id: "delayed".into(),
+        account_id: "mail".into(),
+        sender: "otp@example.test".into(),
+        subject: "Verification".into(),
+        body: "Your code is 123456".into(),
+        received_at: Some(Utc::now().to_rfc3339()),
+    }
+}
+
+fn email_otp(target: &mut ServerTarget, mut args: Value) -> Value {
+    let name = if args.get("recipient").is_some() {
+        "request_auth_code_for_recipient"
+    } else {
+        "request_auth_code"
+    };
+    args["target_origin"] = json!("https://example.test");
+    args["purpose"] = json!("login");
+    args["max_age_seconds"] = json!(600);
+    rpc(
+        target,
+        json!({"id":1, "method":"tools/call", "params":{"name":name,"arguments":args}}),
+    )
+}
+
+#[test]
+fn email_otp_single_retry_delivers_once() {
+    let (mut target, inbox) = otp_target(|n| Ok(if n == 1 { vec![] } else { vec![otp_message()] }));
+    let args = json!({"recipient":"user@example.test"});
+    let reply = email_otp(&mut target, args.clone());
+    let result: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(result["code"] == "123456");
+    assert_eq!(result["provenance"]["account_id"], "mail");
+    assert_eq!(result["provenance"]["message_id"], "delayed");
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200, 1200]);
+    let replay = email_otp(&mut target, args);
+    assert_eq!(replay["error"]["reason"], "otp_consumed");
+    assert!(!replay.to_string().contains("123456"));
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200, 1200, 1200]);
+    let ServerTarget::Direct { broker, .. } = target else {
+        unreachable!()
+    };
+    assert_eq!(broker.store().count("otp-consumed").unwrap(), 1);
+    assert!(
+        !json!(broker.store().audits().unwrap())
+            .to_string()
+            .contains("123456")
+    );
+}
+
+#[test]
+fn email_otp_single_retry_stops_after_two_misses() {
+    let (mut target, inbox) = otp_target(|_| Ok(vec![]));
+    let reply = email_otp(&mut target, json!({"account_id":"mail"}));
+    assert_eq!(reply["error"]["reason"], "otp_not_found");
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200, 1200]);
+    assert!(
+        reply["error"]["next_action"]
+            .as_str()
+            .unwrap()
+            .starts_with("Stop")
+    );
+}
+
+#[test]
+fn email_otp_does_not_retry_scope_or_adapter_errors() {
+    let (mut target, inbox) = otp_target(|_| Err(BrokerError::EmailAdapter("offline".into())));
+    let unknown = email_otp(&mut target, json!({"recipient":"other@example.test"}));
+    assert_eq!(unknown["error"]["type"], "BrokerError");
+    let denied = email_otp(&mut target, json!({"account_id":"other"}));
+    assert_eq!(denied["error"]["type"], "AuthorizationError");
+    let failed = email_otp(&mut target, json!({"account_id":"mail"}));
+    assert_eq!(failed["error"]["type"], "IMAPAdapterError");
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200]);
+
+    let (mut target, inbox) = otp_target(|_| {
+        Ok(vec![EmailMessage {
+            sender: "otp@other.test".into(),
+            ..otp_message()
+        }])
+    });
+    let mismatch = email_otp(&mut target, json!({"account_id":"mail"}));
+    assert_eq!(mismatch["error"]["reason"], "otp_service_mismatch");
+    assert!(!mismatch.to_string().contains("123456"));
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200]);
+}
+
+#[test]
+fn email_otp_retry_enforces_freshness() {
+    let (mut target, inbox) = otp_target(|n| {
+        if n == 1 {
+            return Ok(vec![]);
+        }
+        Ok(vec![EmailMessage {
+            received_at: Some((Utc::now() - Duration::seconds(610)).to_rfc3339()),
+            ..otp_message()
+        }])
+    });
+    let reply = email_otp(&mut target, json!({"recipient":"user@example.test"}));
+    assert_eq!(reply["error"]["reason"], "otp_stale");
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200, 1200]);
+}
+
+#[test]
+fn email_otp_retry_rejects_other_mailboxes_and_senders() {
+    let (mut target, inbox) = otp_target(|n| {
+        Ok(match n {
+            1 | 3 => vec![],
+            2 => vec![EmailMessage {
+                account_id: "other".into(),
+                ..otp_message()
+            }],
+            _ => vec![EmailMessage {
+                sender: "otp@other.test".into(),
+                ..otp_message()
+            }],
+        })
+    });
+    let args = json!({"recipient":"user@example.test"});
+    let wrong_mailbox = email_otp(&mut target, args.clone());
+    assert_eq!(wrong_mailbox["error"]["type"], "BrokerError");
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200, 1200]);
+    let wrong_origin = email_otp(&mut target, args);
+    assert_eq!(wrong_origin["error"]["reason"], "otp_service_mismatch");
+    assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200; 4]);
+    let ServerTarget::Direct { broker, .. } = target else {
+        unreachable!()
+    };
+    assert_eq!(broker.store().count("otp-consumed").unwrap(), 0);
 }
 
 #[test]
