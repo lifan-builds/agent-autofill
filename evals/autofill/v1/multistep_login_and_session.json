@@ -1,0 +1,12 @@
+[
+  {"id":"single","expectation":"baseline_expected_pass","steps":["combined"]},
+  {"id":"username-first","expectation":"baseline_expected_pass","steps":["username","password"]},
+  {"id":"subdomain-redirect","expectation":"baseline_expected_pass","steps":["username","redirect:login.care.test","password"]},
+  {"id":"two-factor-mail","expectation":"baseline_expected_pass","steps":["username","password","email"]},
+  {"id":"two-factor-sms","expectation":"baseline_expected_pass","steps":["combined","sms"]},
+  {"id":"sso-portal","expectation":"tracked_gap","steps":["username","redirect:central.test","password","email"],"linked_origins":["https://central.test"]},
+  {"id":"pediatric-switch","expectation":"tracked_gap","steps":["username","redirect:central.test","password","sms","proxy"],"linked_origins":["https://central.test"],"proxy_profiles":["dependent_1"]},
+  {"id":"proxy-after-code","expectation":"tracked_gap","steps":["combined","email","proxy"],"proxy_profiles":["dependent_1"]},
+  {"id":"active-cookie","expectation":"tracked_gap","steps":["authenticated"],"cookie":"fixture_active=yes","controls":["Account","Sign out"]},
+  {"id":"google-only","expectation":"tracked_gap","steps":["google_sso"],"controls":["Continue with Google"],"auth_method":"google_sso"}
+]
