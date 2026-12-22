@@ -708,7 +708,10 @@ impl EmailAdapter for GmailEmailAdapter {
 
 // -- Read-only IMAPS (RFC 3501 over TLS) -------------------------------------
 
+type Imaps = ImapSession<native_tls::TlsStream<TcpStream>>;
+
 pub struct ImapEmailAdapter {
+    idle: Mutex<Option<Imaps>>,
     account_id: String,
     host: String,
     username: String,
@@ -984,6 +987,7 @@ impl ImapEmailAdapter {
         oauth_provider: Option<Arc<OAuthTokenProvider>>,
     ) -> Self {
         Self {
+            idle: Mutex::new(None),
             account_id,
             host,
             username,
@@ -1012,6 +1016,26 @@ impl ImapEmailAdapter {
             .as_ref()
             .filter(|s| !s.is_empty())
             .map(|s| SecretString::new(s.expose().to_string())))
+    }
+
+    fn with_session<T>(
+        &self,
+        mut read: impl FnMut(&mut Imaps) -> Result<T, BrokerError>,
+    ) -> Result<T, BrokerError> {
+        let cached = self.idle.lock().unwrap().take();
+        let mut session = if let Some(mut session) = cached {
+            // Servers can close an idle IMAPS connection. Only retry read-only operations.
+            if let Ok(result) = read(&mut session) {
+                *self.idle.lock().unwrap() = Some(session);
+                return Ok(result);
+            }
+            self.connect()?
+        } else {
+            self.connect()?
+        };
+        let result = read(&mut session)?;
+        *self.idle.lock().unwrap() = Some(session);
+        Ok(result)
     }
 
     fn connect(&self) -> Result<ImapSession<native_tls::TlsStream<TcpStream>>, BrokerError> {
@@ -1074,8 +1098,7 @@ impl EmailAdapter for ImapEmailAdapter {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut session = self.connect()?;
-        let outcome = (|| {
+        self.with_session(|session| {
             let uids = session.uid_search_text(query)?;
             let mut out = Vec::new();
             for uid in uids.iter().rev().take(limit) {
@@ -1084,14 +1107,11 @@ impl EmailAdapter for ImapEmailAdapter {
                 }
             }
             Ok(out)
-        })();
-        session.logout();
-        outcome
+        })
     }
 
     fn recent(&self, max_age_seconds: i64) -> Result<Vec<EmailMessage>, BrokerError> {
-        let mut session = self.connect()?;
-        let outcome = (|| {
+        self.with_session(|session| {
             let since = (Utc::now() - ChronoDuration::seconds(max_age_seconds) - ChronoDuration::days(1))
                 .format("%d-%b-%Y")
                 .to_string();
@@ -1114,16 +1134,11 @@ impl EmailAdapter for ImapEmailAdapter {
                 }
             }
             Ok(out)
-        })();
-        session.logout();
-        outcome
+        })
     }
 
     fn get(&self, message_id: &str) -> Result<EmailMessage, BrokerError> {
-        let mut session = self.connect()?;
-        let outcome = session.uid_fetch(message_id, &self.account_id);
-        session.logout();
-        match outcome? {
+        match self.with_session(|session| session.uid_fetch(message_id, &self.account_id))? {
             Some(msg) => Ok(msg),
             None => Err(BrokerError::Invalid("message not found".into())),
         }

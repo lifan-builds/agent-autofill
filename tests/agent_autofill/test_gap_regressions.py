@@ -54,7 +54,7 @@ def test_email_otp_single_retry(monkeypatch, by_recipient, arrives):
     monkeypatch.setattr("agent_autofill.service_otp.sleep", lambda seconds: calls.append(("wait", seconds)))
     tool = "request_auth_code_for_recipient" if by_recipient else "request_auth_code"
     args = {"recipient": "user@example.test"} if by_recipient else {"account_id": "mail"}
-    args.update(target_origin="https://example.test", purpose="login", max_age_seconds=600)
+    args.update(target_origin="https://example.test", purpose="login", max_age_seconds=600, wait_seconds=1)
     connection = SimpleNamespace(agent_id="service:test", token=b._test_token)
     if arrives:
         result = _call(b, tool, args, connection)
@@ -242,7 +242,7 @@ def test_distinct_safe_otp_failure_reasons(messages, reason):
     b = broker()
     b.email["mail"] = messages
     with pytest.raises(AuthCodeError) as error:
-        b.request_auth_code("service:test", "mail", "https://example.test", "login")
+        b.request_auth_code("service:test", "mail", "https://example.test", "login", wait_seconds=0)
     assert error.value.reason == reason
     assert error.value.next_action
     assert "123456" not in str(error.value)

@@ -21,6 +21,7 @@ from .form_memory import (
 from .form_memory import (
     match_form_fields as _match_form_fields,
 )
+from .handles import Handles
 from .models import EmailMessage, TextMessage, now_iso
 from .service_credentials import (
     _CREDENTIAL_FIELDS,
@@ -209,6 +210,7 @@ __all__ = [
 class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
     def __init__(self, store: Store | None = None):
         self.store = store or Store()
+        self.handles = Handles()
         self.store.purge_legacy_otp_markers()
         self.email: dict[str, list[EmailMessage]] = {}
         self.texts: list[TextMessage] = []

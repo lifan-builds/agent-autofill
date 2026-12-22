@@ -405,7 +405,7 @@ def test_request_verification_link_refuses_wrong_origin_ambiguity_and_expiry():
     )
     with pytest.raises(BrokerError, match="not bound|no unambiguous"):
         b.request_verification_link_for_recipient(
-            "codex", "owner@example.test", "auth.example.test", "verify"
+            "codex", "owner@example.test", "auth.example.test", "verify", wait_seconds=0
         )
     with pytest.raises(BrokerError, match="between 1 and 3600"):
         b.request_verification_link_for_recipient(
@@ -2220,6 +2220,6 @@ def test_messages_otp_ignores_calendar_year_in_billing_alert():
         b.request_messages_auth_code(
             "service:local",
             origin_policy="messages-read",
-            max_age_seconds=300,
+            max_age_seconds=300, wait_seconds=0,
         )
     assert exc.value.reason == "otp_not_found"

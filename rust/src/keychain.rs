@@ -358,6 +358,15 @@ struct VaultPayload {
     version: u32,
 }
 
+impl Drop for VaultPayload {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for secret in self.database_keys.values_mut().chain(self.secrets.values_mut()) {
+            secret.zeroize();
+        }
+    }
+}
+
 impl Default for VaultPayload {
     fn default() -> Self {
         Self {

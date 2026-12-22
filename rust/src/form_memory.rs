@@ -432,6 +432,17 @@ pub fn match_form_fields(
             "required".into(),
             Value::Bool(raw.get("required").and_then(Value::as_bool).unwrap_or(false)),
         );
+        if raw.get("autocomplete").and_then(Value::as_str).is_some_and(|ac|
+            ac.split_whitespace().any(|s| s.eq_ignore_ascii_case("webauthn")))
+            || raw.get("webauthn") == Some(&Value::Bool(true))
+            || normalized.split_whitespace().any(|s| s == "passkey")
+        {
+            let mut hint = json!({"detected":true, "action":"Use Touch ID or the system passkey prompt"});
+            if let Some(uid) = base.get("uid") {
+                hint["trigger_uid"] = uid.clone();
+            }
+            base.insert("passkey_handoff".into(), hint);
+        }
         let lhints = locator_hints(raw);
         if !lhints.is_empty() {
             base.insert("locator_hints".into(), json!(lhints));

@@ -10,7 +10,7 @@
   <a href="https://www.skills.sh/lifan-builds/agent-autofill"><img alt="skills.sh" src="https://skills.sh/b/lifan-builds/agent-autofill"></a>
   <a href="https://glama.ai/mcp/servers/lifan-builds/agent-autofill"><img alt="lifan-builds/agent-autofill MCP server" src="https://glama.ai/mcp/servers/lifan-builds/agent-autofill/badges/score.svg"></a>
   <a href="https://www.python.org/downloads/"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white"></a>
-  <a href="https://modelcontextprotocol.io/"><img alt="MCP local stdio" src="https://img.shields.io/badge/MCP-29%20tools%20stdio-6E56CF"></a>
+  <a href="https://modelcontextprotocol.io/"><img alt="MCP local stdio" src="https://img.shields.io/badge/MCP-31%20tools%20stdio-6E56CF"></a>
   <img alt="macOS first" src="https://img.shields.io/badge/platform-macOS%20first-111827">
   <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-334155"></a>
 </p>
@@ -82,7 +82,7 @@ uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-ins
 <tr>
 <td width="25%"><strong>0 plaintext passwords in chat</strong><br>Keychain-encrypted SQLite vault + one-time origin-bound extension fill handles + Chrome Password Manager dual-save verification.</td>
 <td width="25%"><strong>0 Full Disk Access for 2FA</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no <code>chat.db</code> copy), plus read-only Gmail OAuth &amp; IMAP.</td>
-<td width="25%"><strong>29/29 MCP tools · native Rust</strong><br>Optional <code>agent-autofill-rs</code> uses the same Fernet vault &amp; Keychain without migration and wipes secrets with <code>zeroize</code>.</td>
+<td width="25%"><strong>31/31 MCP tools · native Rust</strong><br>Optional <code>agent-autofill-rs</code> uses the same Fernet vault &amp; Keychain without migration and wipes secrets with <code>zeroize</code>.</td>
 <td width="25%"><strong>One-command setup</strong><br>Pair the MCP server and skill across clients. Refresh installed skills when you upgrade.</td>
 </tr>
 </table>
@@ -279,7 +279,7 @@ selected task needs attention. Replace `login` with `profile`, `email` or
 ### What changed in v0.3.4
 
 - MCP clients start with [ten tools and a router](#find-an-mcp-operation).
-  Use `--profile full` if your client approves each of the 29 tools by name.
+  Use `--profile full` if your client approves each of the 31 tools by name.
 - Setup and diagnostics share ten permission states. Unattended MCP requests
   fail promptly if macOS requires Keychain interaction. If you see
   `blocked_os_auth`, [check the exact executable](docs/troubleshooting.md#keychain-is-unavailable)
@@ -326,9 +326,9 @@ agent-autofill mcp-install --client cursor
 
 ### Find an MCP operation
 
-The default Core profile advertises ten tools for form matching, profile and login reads,
-source discovery, email search and codes, plus `autofill_tools`. Pass these arguments
-to `autofill_tools` to find and use any of the 29 operations.
+Core lists 13 operations and the `autofill_tools` router. Call `get_task_context`,
+`write_records` and `request_otp` directly. To discover any of the 31 operations,
+pass one of these argument sets to `autofill_tools`.
 
 | Goal | Arguments |
 | --- | --- |
@@ -346,7 +346,25 @@ and reconnect. Keep the existing service and database settings.
 
 [Build Rust and compare startup locally](rust/README.md#build-and-verify). Launch times vary by command and machine. To use Rust, point your MCP client to the built `agent-autofill-rs` binary with `serve --service <client>`, keeping your existing service name.
 
-Rust supports all 29 tools, Gmail OAuth, IMAP, Messages and the loopback `fill-server`. It shares the encrypted vault and macOS Keychain with Python. Keep the Python CLI for interactive setup and Chrome intake.
+Rust supports all 31 tools, Gmail OAuth, IMAP, Messages and the loopback `fill-server`. It shares the encrypted vault and macOS Keychain with Python. Keep the Python CLI for interactive setup and Chrome intake.
+
+### Sign-in codes and local handoff
+
+Call `request_otp` with `target_origin` and `purpose`. Add `recipient` to select an inbox.
+The broker checks a saved authenticator first, then polls Messages and email for up to
+15 seconds. Set `wait_seconds` from 0 to 30. A passkey hint means the user can continue
+in the system prompt.
+
+```sh
+agent-autofill credentials add-totp --credential-id ID
+agent-autofill otp-alias add --origin https://site.test --sender-domain mail.test
+agent-autofill otp-alias list
+```
+
+Enter the authenticator URI or Base32 key at the hidden prompt. Save only confirmed sender
+domains or SMS brands (`--brand`). With a compatible local browser client, use `delivery="fmu"`
+for credentials, payment fields or codes. The native broker returns a one-use handle valid
+for 60 seconds on the exact origin. Direct delivery returns the requested values to the caller.
 
 ## Documentation map
 

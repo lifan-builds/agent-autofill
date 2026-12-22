@@ -406,6 +406,7 @@ def test_first_run_otp_refusals(first_run, monkeypatch, capsys, mode):
         account_id="personal",
         target_origin=ORIGIN,
         purpose="login",
+        wait_seconds=0,
     )
     response = _serve(state, monkeypatch, capsys, request)[0]
     expected = ("AuthorizationError" if mode == "expired" else

@@ -1,6 +1,6 @@
 ---
 name: agent-autofill
-description: "Use the installed local Agent Autofill broker as the agent's source of truth for saved profile data, credentials, financial records, email, and Messages. Route work through one of three safe workflows: use saved data, propose new saved entries, or import from a selected Chrome profile."
+description: "Include login, form and address tasks. Use local Agent Autofill for saved profile data, credentials, financial records, email, and Messages. Route work through one of three safe workflows: use saved data, propose new saved entries, or import from a selected Chrome profile."
 license: MIT
 ---
 
@@ -29,6 +29,7 @@ On-demand references:
 ## 1. Use Saved Data
 
 - **Profile/forms:** Pick one `group_id` from `list_profile_groups` → `request_profile_fields(field_ids=..., target_origin=..., purpose=..., group_id=...)`; for multi-field forms, use [Form memory](references/form-memory.md).
+- For a sign-in code, call `request_otp(target_origin, purpose, recipient=...)` once. Prefer `delivery="fmu"` for codes and login or payment fields when the browser client supports handles. If `passkey_handoff.detected` is true, let the user complete the system prompt.
 - **Credentials/financial/OTP:** Route via `match_credentials` → `request_credential`, `match_financial_records` → `request_financial_fields`, `request_auth_code_for_recipient`/`request_auth_code`, `request_messages_auth_code`, and `search_email` per [Retrieval & 2FA OTP](references/retrieval-and-otp.md).
 
 ## 2. Propose & Write

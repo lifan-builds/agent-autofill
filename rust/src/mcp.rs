@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 
-//! Native JSON-lines stdio MCP server matching Python `agent_autofill/server.py` (29/29 tools).
+//! Native JSON-lines stdio MCP server matching Python `agent_autofill/server.py`.
 
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, LazyLock};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::broker::Broker;
 use crate::email_adapter::build_saved_email_adapter;
@@ -129,8 +130,10 @@ pub fn tools_catalog() -> Value {
             "description": "Find credential metadata for an exact site host or same registrable domain (eTLD+1 SSO/Auth subdomains ranked right below exact-host) without returning secrets.",
             "inputSchema": {
                 "type": "object",
-                "required": ["target_origin"],
+                "anyOf": [{"required": ["target_origin"]}, {"required": ["origin"]}],
                 "properties": {
+                    "origin": {"type": "string"},
+                    "webauthn": {"type": "boolean"},
                     "agent_id": {"type": "string"},
                     "target_origin": {"type": "string"},
                     "username_hint": {"type": "string"},
@@ -175,6 +178,7 @@ pub fn tools_catalog() -> Value {
                                 "required": {"type": "boolean"},
                                 "name": {"type": "string"},
                                 "autocomplete": {"type": "string"},
+                                "webauthn": {"type": "boolean"},
                                 "type": {"type": "string"},
                                 "role": {"type": "string"},
                                 "aria_label": {"type": "string"},
@@ -322,13 +326,13 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "request_credential",
-            "description": "Choose direct selected-field delivery or an origin-bound extension handle.",
+            "description": "Choose direct fields or an origin-bound extension or fmu handle.",
             "inputSchema": {
                 "type": "object",
                 "required": ["delivery", "credential_id"],
                 "properties": {
                     "agent_id": {"type": "string"},
-                    "delivery": {"type": "string", "enum": ["direct", "extension"]},
+                    "delivery": {"type": "string", "enum": ["direct", "extension", "fmu"]},
                     "credential_id": {"type": "string"},
                     "field_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5},
                     "target_origin": {"type": "string"},
@@ -344,6 +348,7 @@ pub fn tools_catalog() -> Value {
                 "type": "object",
                 "required": ["record_id", "field_ids"],
                 "properties": {
+                    "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                     "agent_id": {"type": "string"},
                     "record_id": {"type": "string"},
                     "field_ids": {"type": "array", "items": {"type": "string"}},
@@ -380,12 +385,96 @@ pub fn tools_catalog() -> Value {
             }
         }),
         json!({
+            "name": "request_otp",
+            "description": "Check TOTP, then poll Messages and email for target_origin and purpose. Use delivery=fmu for a one-use handle.",
+            "inputSchema": {
+                "type": "object",
+                "required": [
+                    "target_origin",
+                    "purpose"
+                ],
+                "properties": {
+                    "agent_id": {
+                        "type": "string"
+                    },
+                    "target_origin": {
+                        "type": "string"
+                    },
+                    "purpose": {
+                        "type": "string"
+                    },
+                    "recipient": {
+                        "type": "string"
+                    },
+                    "channels": {
+                        "type": "array",
+                        "items": {
+                            "enum": [
+                                "totp",
+                                "messages",
+                                "email"
+                            ]
+                        },
+                        "minItems": 1
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "default": 15,
+                        "minimum": 0,
+                        "maximum": 30
+                    },
+                    "delivery": {
+                        "enum": [
+                            "direct",
+                            "fmu"
+                        ],
+                        "default": "direct"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "request_totp_code",
+            "description": "Generate an authenticator code for a saved credential. Use delivery=fmu for a one-use handle.",
+            "inputSchema": {
+                "type": "object",
+                "required": [
+                    "credential_id",
+                    "target_origin",
+                    "purpose"
+                ],
+                "properties": {
+                    "agent_id": {
+                        "type": "string"
+                    },
+                    "credential_id": {
+                        "type": "string"
+                    },
+                    "target_origin": {
+                        "type": "string"
+                    },
+                    "purpose": {
+                        "type": "string"
+                    },
+                    "delivery": {
+                        "enum": [
+                            "direct",
+                            "fmu"
+                        ],
+                        "default": "direct"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "request_auth_code",
             "description": "Retrieve one recent code matched to target_origin by sender domain. Explicit mailbox-read mode omits service matching. Sender matching is not cryptographic email authentication.",
             "inputSchema": {
                 "type": "object",
                 "required": ["account_id"],
                 "properties": {
+                    "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
+                    "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                     "agent_id": {"type": "string"},
                     "account_id": {"type": "string"},
                     "target_origin": {"type": "string"},
@@ -406,6 +495,8 @@ pub fn tools_catalog() -> Value {
                 "type": "object",
                 "required": ["recipient"],
                 "properties": {
+                    "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
+                    "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                     "agent_id": {"type": "string"},
                     "recipient": {"type": "string"},
                     "target_origin": {"type": "string"},
@@ -437,6 +528,7 @@ pub fn tools_catalog() -> Value {
                 "type": "object",
                 "required": ["recipient", "target_origin", "purpose"],
                 "properties": {
+                    "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
                     "agent_id": {"type": "string"},
                     "recipient": {"type": "string"},
                     "target_origin": {"type": "string"},
@@ -451,6 +543,8 @@ pub fn tools_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
+                    "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                     "agent_id": {"type": "string"},
                     "source_id": {
                         "type": "string",
@@ -590,11 +684,14 @@ fn core_tools() -> Vec<Value> {
     let mut tools = Vec::new();
     for tool in catalog() {
         let description = match tool["name"].as_str().unwrap() {
+            "request_otp" => "Check TOTP, Messages and email for target_origin and purpose. Use delivery=fmu for a handle.",
+            "get_task_context" => "Find authorized context for requested fields.",
+            "write_records" => "Save confirmed records.",
             "list_sources" => "List configured sources.",
             "match_credentials" => "Match login metadata.",
             "request_profile_fields" => "Read selected profile fields.",
             "match_form_fields" => "Rank value-free form matches.",
-            "request_credential" => "Request fields or a site-bound handle.",
+            "request_credential" => "Use delivery=fmu with target_origin and purpose for a handle.",
             "search_email" => "Search one mailbox.",
             "request_auth_code" => "Email code by sender domain. Explicit mailbox-read skips matching.",
             "request_auth_code_for_recipient" => "Match code by recipient and origin.",
@@ -637,6 +734,12 @@ pub fn dispatch_tool(
     mut params: Map<String, Value>,
     bound_identity: Option<(&str, &str)>,
 ) -> Result<Value, BrokerError> {
+    if name == "match_credentials" && let Some(origin) = params.remove("origin") {
+        if params.get("target_origin").is_some_and(|target| target != &origin) {
+            return Err(BrokerError::Invalid("conflicting origins".into()));
+        }
+        params.insert("target_origin".into(), origin);
+    }
     let requested_agent = params
         .remove("agent_id")
         .and_then(|v| v.as_str().map(ToString::to_string));
@@ -689,12 +792,20 @@ pub fn dispatch_tool(
         )?)),
         "record_form_mapping_feedback" => broker.record_form_mapping_feedback(&agent, &params),
         "list_credentials" => Ok(Value::Array(broker.list_credentials(&params)?)),
-        "match_credentials" => Ok(Value::Array(broker.match_credentials(
-            params.get("target_origin"),
-            params.get("username_hint"),
-            params.get("limit"),
-            params.get("offset"),
-        )?)),
+        "match_credentials" => {
+            let mut matches = broker.match_credentials(
+                params.get("target_origin"),
+                params.get("username_hint"),
+                params.get("limit"),
+                params.get("offset"),
+            )?;
+            if params.get("webauthn") == Some(&Value::Bool(true)) {
+                for row in &mut matches {
+                    row["passkey_handoff"] = json!({"detected":true,"action":"Use Touch ID or the system passkey prompt"});
+                }
+            }
+            Ok(Value::Array(matches))
+        }
         "list_financial_records" => Ok(Value::Array(broker.list_financial_records(&params)?)),
         "match_financial_records" => Ok(Value::Array(broker.match_financial_records(&params)?)),
         "write_records" => broker.write_records(&agent, &params),
@@ -728,6 +839,8 @@ pub fn dispatch_tool(
         )),
         "search_email" => broker.search_email(&agent, &params),
         "get_email_message" => broker.get_email_message(&agent, &params),
+        "request_otp" => broker.request_otp(&agent, &params),
+        "request_totp_code" => broker.request_totp_code(&agent, &params),
         "request_auth_code" => broker.request_auth_code(&agent, &params),
         "request_auth_code_for_recipient" => {
             broker.request_auth_code_for_recipient(&agent, &params)
@@ -848,8 +961,78 @@ pub fn register_connections(
 
 pub type BoundIdentity<'a> = (&'a str, &'a str);
 
+struct Vault {
+    broker: Broker,
+    fingerprint: Option<Vec<(String, String)>>,
+    email: HashSet<String>,
+    messages: HashSet<String>,
+}
+
+/// Keep the encrypted connection and adapters warm. Session-specific sign-in
+/// state and service identity belong to exactly one stdio stream.
+#[derive(Default)]
+pub struct SharedVaults(Mutex<HashMap<PathBuf, Vault>>);
+
+impl SharedVaults {
+    fn session(
+        &self,
+        path: PathBuf,
+        provider: &Arc<KeyringProvider>,
+        service: &str,
+        connection: &mut Option<Box<LocalConnection>>,
+    ) -> Result<(), BrokerError> {
+        let mut vaults = self.0.lock().unwrap();
+        let vault = match vaults.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let key = database_key_name(&path);
+                let store = Store::open_with_provider(&path, provider, &key)?;
+                entry.insert(Vault {
+                    broker: Broker::new(store)?,
+                    fingerprint: None,
+                    email: HashSet::new(),
+                    messages: HashSet::new(),
+                })
+            }
+        };
+        if connection.is_none() {
+            let broker = Broker::new(vault.broker.store.clone())?;
+            let name = crate::local::normalize_service_name(service)?;
+            *connection = Some(Box::new(crate::local::pair_service(
+                name,
+                path,
+                Arc::clone(provider),
+                broker,
+            )?));
+        }
+        ServerTarget::sync_connections_inner(
+            &mut vault.broker,
+            Some(provider),
+            &mut vault.fingerprint,
+            &mut vault.email,
+            &mut vault.messages,
+        )?;
+        let session = &mut connection.as_mut().unwrap().broker;
+        session.sources.clone_from(&vault.broker.sources);
+        session
+            .email_adapters
+            .clone_from(&vault.broker.email_adapters);
+        session
+            .message_adapters
+            .clone_from(&vault.broker.message_adapters);
+        session
+            .unavailable_email_sources
+            .clone_from(&vault.broker.unavailable_email_sources);
+        session
+            .removed_email_sources
+            .clone_from(&vault.broker.removed_email_sources);
+        Ok(())
+    }
+}
+
 pub enum ServerTarget {
     Lazy {
+        shared: Option<Arc<SharedVaults>>,
         profile: Profile,
         db: Option<String>,
         key_name: Option<String>,
@@ -869,7 +1052,7 @@ pub enum ServerTarget {
 }
 
 impl ServerTarget {
-    fn end_sign_in(&self) -> Result<(), BrokerError> {
+    pub(crate) fn end_sign_in(&self) -> Result<(), BrokerError> {
         let broker = match self {
             Self::Lazy { opened_conn: Some(conn), .. } => &conn.broker,
             Self::Lazy { opened_broker: Some(broker), .. } | Self::Direct { broker, .. } => broker,
@@ -898,6 +1081,7 @@ impl ServerTarget {
         keyring: Option<Arc<KeyringProvider>>,
     ) -> Self {
         Self::Lazy {
+            shared: None,
             profile,
             db,
             key_name,
@@ -995,6 +1179,7 @@ impl ServerTarget {
             )),
             Self::Lazy {
                 profile: _,
+                shared,
                 db,
                 key_name,
                 service,
@@ -1006,6 +1191,11 @@ impl ServerTarget {
                 managed_email_ids,
                 managed_message_ids,
             } => {
+                if let (Some(pool), Some(svc), Some(provider)) = (shared, service.as_deref(), keyring.as_ref()) {
+                    pool.session(default_database_path(db.as_deref()), provider, svc, opened_conn)?;
+                    let conn = opened_conn.as_deref().unwrap();
+                    return Ok((&conn.broker, Some((&conn.agent_id, conn.token.expose()))));
+                }
                 if opened_conn.is_none() && opened_broker.is_none() {
                     if let Some(svc) = service.as_deref() {
                         let conn = connect_service(svc, db.as_deref(), keyring.clone())?;
@@ -1021,7 +1211,9 @@ impl ServerTarget {
                             .unwrap_or_else(|| database_key_name(&path));
                         let store = Store::open_with_provider(&path, &provider, &kname)?;
                         *active_keyring = Some(provider);
-                        *opened_broker = Some(Box::new(Broker::new(store)?));
+                        let mut local = Broker::new(store)?;
+                        local.forward_handles = true;
+                        *opened_broker = Some(Box::new(local));
                     }
                 }
                 if let Some(conn) = opened_conn.as_deref_mut() {

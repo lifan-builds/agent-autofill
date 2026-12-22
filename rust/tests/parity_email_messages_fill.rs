@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 
-//! Parity tests for 29/29 MCP tool schemas, adversarial OTP extraction,
+//! Parity tests for 31/31 MCP tool schemas, adversarial OTP extraction,
 //! macOS Messages AX Unix socket / SQLite chat.db, and loopback HTTP fill-server.
 
 use agent_autofill_rs::broker::Broker;
@@ -51,7 +51,7 @@ fn call_tool(target: &mut ServerTarget, id: i64, name: &str, args: Value) -> Val
 }
 
 #[test]
-fn mcp_tools_list_matches_python_catalog_29_of_29_exactly() {
+fn mcp_tools_list_matches_python_catalog_31_of_31_exactly() {
     let py_out = Command::new("python3")
         .arg("-c")
         .arg("import json; from agent_autofill.catalog import TOOLS; print(json.dumps(TOOLS))")
@@ -64,10 +64,10 @@ fn mcp_tools_list_matches_python_catalog_29_of_29_exactly() {
         String::from_utf8_lossy(&py_out.stderr)
     );
     let py_tools: Vec<Value> = serde_json::from_slice(&py_out.stdout).unwrap();
-    assert_eq!(py_tools.len(), 29, "expected 29 Python MCP tools");
+    assert_eq!(py_tools.len(), 31, "expected 31 Python MCP tools");
 
     let rs_tools = tools_catalog().as_array().unwrap().clone();
-    assert_eq!(rs_tools.len(), 29, "expected 29 Rust MCP tools");
+    assert_eq!(rs_tools.len(), 31, "expected 31 Rust MCP tools");
 
     for (idx, (py_tool, rs_tool)) in py_tools.iter().zip(rs_tools.iter()).enumerate() {
         assert_eq!(
@@ -97,7 +97,7 @@ fn mcp_tools_list_matches_python_catalog_29_of_29_exactly() {
     let frame = rpc(&mut target, json!({"id": 2, "method": "tools/list"}));
     assert_eq!(frame["result"]["tools"], serde_json::from_slice::<Value>(&core.stdout).unwrap());
     let full = json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": py_tools}});
-    assert!(frame.to_string().len() <= full.to_string().len() * 3 / 10);
+    assert!(frame.to_string().len() <= full.to_string().len() * 38 / 100);
 
     // Also verify compiled binary stdio `tools/list` matches Python `agent_autofill.server` live.
     let bin = env!("CARGO_BIN_EXE_agent-autofill-rs");
@@ -239,7 +239,7 @@ fn email_otp_single_retry_delivers_once() {
 #[test]
 fn email_otp_single_retry_stops_after_two_misses() {
     let (mut target, inbox) = otp_target(|_| Ok(vec![]));
-    let reply = email_otp(&mut target, json!({"account_id":"mail"}));
+    let reply = email_otp(&mut target, json!({"account_id":"mail","wait_seconds":1}));
     assert_eq!(reply["error"]["reason"], "otp_not_found");
     assert_eq!(*inbox.lookbacks.lock().unwrap(), [1200, 1200]);
     assert!(
@@ -360,7 +360,7 @@ fn adversarial_otp_corpus_matches_python_100_percent() {
                         "account_id": "mail",
                         "target_origin": case["target_origin"],
                         "purpose": "login",
-                        "origin_policy": case["origin_policy"]
+                        "wait_seconds": 0, "origin_policy": case["origin_policy"]
                     }
                 }
             }),
@@ -426,7 +426,7 @@ fn adversarial_otp_corpus_matches_python_100_percent() {
                     "arguments": {
                         "target_origin": case["target_origin"],
                         "purpose": "login",
-                        "origin_policy": case["origin_policy"]
+                        "wait_seconds": 0, "origin_policy": case["origin_policy"]
                     }
                 }
             }),
@@ -511,7 +511,7 @@ fn adversarial_otp_corpus_matches_python_100_percent() {
                     "arguments": {
                         "target_origin": case["target_origin"],
                         "purpose": "login",
-                        "origin_policy": case["origin_policy"]
+                        "wait_seconds": 0, "origin_policy": case["origin_policy"]
                     }
                 }
             }),

@@ -64,6 +64,7 @@ const CREDENTIAL_ENTRY_KEYS: &[&str] = &[
     "origin",
     "username",
     "password",
+    "totp_uri",
     "note",
     "sensitivity",
     "allowed_origins",
@@ -321,6 +322,7 @@ type ScopePatchEntry = (String, String, Map<String, Value>, Map<String, Value>);
 type PreparedRecordWrite = (String, String, Map<String, Value>, Option<Map<String, Value>>);
 
 pub struct Broker {
+    pub(crate) forward_handles: bool,
     pub(crate) sign_in: crate::saved_sign_in::Session,
     pub(crate) store: Store,
     pub(crate) sources: BTreeMap<String, Value>,
@@ -340,6 +342,7 @@ impl Broker {
             sources.insert(key, item);
         }
         Ok(Self {
+            forward_handles: false,
             sign_in: Default::default(),
             store,
             sources,
@@ -1953,6 +1956,7 @@ impl Broker {
         meta.insert("name".into(), item["name"].clone());
         meta.insert("origin".into(), item["origin"].clone());
         meta.insert("username".into(), item["username"].clone());
+        meta.insert("has_totp".into(), json!(item.get("totp_uri").and_then(Value::as_str).is_some_and(|u| !u.is_empty())));
         meta.insert("field_ids".into(), json!(CREDENTIAL_FIELDS));
         meta.insert("allowed_origins".into(), item["allowed_origins"].clone());
         meta.insert("allowed_purposes".into(), item["allowed_purposes"].clone());
@@ -2032,7 +2036,7 @@ impl Broker {
             });
         let created_at = now_iso();
         let updated_at = now_iso();
-        Ok(json!({
+        let mut record = json!({
             "credential_id": cid,
             "name": name,
             "origin": stored_origin,
@@ -2046,7 +2050,17 @@ impl Broker {
             "provenance": Value::Object(prov),
             "created_at": created_at,
             "updated_at": updated_at,
-        }))
+        });
+        if let Some(value) = entry.get("totp_uri").filter(|v| !v.is_null()) {
+            crate::totp::validate(value.as_str().ok_or_else(|| BrokerError::Invalid("invalid TOTP configuration".into()))?)?;
+            record["totp_uri"] = value.clone();
+        } else if let Some(current) = self.store.get("credential", &cid)?
+            && current["username"] == record["username"] && current["origin"] == record["origin"]
+            && current["totp_uri"].is_string()
+        {
+            record["totp_uri"] = current["totp_uri"].clone();
+        }
+        Ok(record)
     }
 
     pub fn list_credentials(
@@ -2360,7 +2374,7 @@ impl Broker {
             .ok_or_else(|| {
                 BrokerError::Invalid("delivery must be exactly direct or extension".into())
             })?;
-        if delivery != "direct" && delivery != "extension" {
+        if !matches!(delivery, "direct" | "extension" | "fmu") {
             return Err(BrokerError::Invalid(
                 "delivery must be exactly direct or extension".into(),
             ));
@@ -2379,6 +2393,12 @@ impl Broker {
             ));
         }
 
+        if delivery == "fmu" {
+            let mode = crate::handles::Delivery::parse(params)?;
+            let mut forward = params.clone();
+            forward.entry("field_ids").or_insert_with(||json!(["username","password"]));
+            return mode.finish(self, self.request_credential_fields(agent_id, &forward)?);
+        }
         if delivery == "direct" {
             let fids = params
                 .get("field_ids")
@@ -3543,6 +3563,7 @@ impl Broker {
         agent_id: &str,
         params: &Map<String, Value>,
     ) -> Result<Value, BrokerError> {
+        let delivery = crate::handles::Delivery::parse(params)?;
         let record_id = normal_identifier(params.get("record_id"), "record_id")?;
         let (target, purpose) = self.read_context(
             agent_id,
@@ -3602,7 +3623,7 @@ impl Broker {
                 "purpose": purpose,
             }),
         )?;
-        Ok(Value::Object(out))
+        delivery.finish(self, Value::Object(out))
     }
 
     // -- Scope updates & Batch writes ----------------------------------------

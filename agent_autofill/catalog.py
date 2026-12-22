@@ -97,8 +97,10 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Find credential metadata for an exact site host or same registrable domain (eTLD+1 SSO/Auth subdomains ranked right below exact-host) without returning secrets.",
         "inputSchema": {
             "type": "object",
-            "required": ["target_origin"],
+            "anyOf": [{"required": ["target_origin"]}, {"required": ["origin"]}],
             "properties": {
+                "origin": {"type": "string"},
+                "webauthn": {"type": "boolean"},
                 "agent_id": {"type": "string"},
                 "target_origin": {"type": "string"},
                 "username_hint": {"type": "string"},
@@ -143,6 +145,7 @@ TOOLS: list[dict[str, Any]] = [
                             "required": {"type": "boolean"},
                             "name": {"type": "string"},
                             "autocomplete": {"type": "string"},
+                            "webauthn": {"type": "boolean"},
                             "type": {"type": "string"},
                             "role": {"type": "string"},
                             "aria_label": {"type": "string"},
@@ -305,7 +308,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "request_credential",
-        "description": "Choose direct selected-field delivery or an origin-bound extension handle.",
+        "description": "Choose direct fields or an origin-bound extension or fmu handle.",
         "inputSchema": {
             "type": "object",
             "required": ["delivery", "credential_id"],
@@ -313,7 +316,7 @@ TOOLS: list[dict[str, Any]] = [
                 "agent_id": {"type": "string"},
                 "delivery": {
                     "type": "string",
-                    "enum": ["direct", "extension"],
+                    "enum": ["direct", "extension", "fmu"],
                 },
                 "credential_id": {"type": "string"},
                 "field_ids": {
@@ -339,6 +342,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["record_id", "field_ids"],
             "properties": {
+                "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                 "agent_id": {"type": "string"},
                 "record_id": {"type": "string"},
                 "field_ids": {"type": "array", "items": {"type": "string"}},
@@ -375,12 +379,96 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "request_otp",
+        "description": "Check TOTP, then poll Messages and email for target_origin and purpose. Use delivery=fmu for a one-use handle.",
+        "inputSchema": {
+            "type": "object",
+            "required": [
+                "target_origin",
+                "purpose"
+            ],
+            "properties": {
+                "agent_id": {
+                    "type": "string"
+                },
+                "target_origin": {
+                    "type": "string"
+                },
+                "purpose": {
+                    "type": "string"
+                },
+                "recipient": {
+                    "type": "string"
+                },
+                "channels": {
+                    "type": "array",
+                    "items": {
+                        "enum": [
+                            "totp",
+                            "messages",
+                            "email"
+                        ]
+                    },
+                    "minItems": 1
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "default": 15,
+                    "minimum": 0,
+                    "maximum": 30
+                },
+                "delivery": {
+                    "enum": [
+                        "direct",
+                        "fmu"
+                    ],
+                    "default": "direct"
+                }
+            }
+        }
+    },
+    {
+        "name": "request_totp_code",
+        "description": "Generate an authenticator code for a saved credential. Use delivery=fmu for a one-use handle.",
+        "inputSchema": {
+            "type": "object",
+            "required": [
+                "credential_id",
+                "target_origin",
+                "purpose"
+            ],
+            "properties": {
+                "agent_id": {
+                    "type": "string"
+                },
+                "credential_id": {
+                    "type": "string"
+                },
+                "target_origin": {
+                    "type": "string"
+                },
+                "purpose": {
+                    "type": "string"
+                },
+                "delivery": {
+                    "enum": [
+                        "direct",
+                        "fmu"
+                    ],
+                    "default": "direct"
+                }
+            }
+        }
+    },
+    {
         "name": "request_auth_code",
         "description": "Retrieve one recent code matched to target_origin by sender domain. Explicit mailbox-read mode omits service matching. Sender matching is not cryptographic email authentication.",
         "inputSchema": {
             "type": "object",
             "required": ["account_id"],
             "properties": {
+                "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
+                "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                 "agent_id": {"type": "string"},
                 "account_id": {"type": "string"},
                 "target_origin": {"type": "string"},
@@ -401,6 +489,8 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["recipient"],
             "properties": {
+                "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
+                "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                 "agent_id": {"type": "string"},
                 "recipient": {"type": "string"},
                 "target_origin": {"type": "string"},
@@ -432,6 +522,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["recipient", "target_origin", "purpose"],
             "properties": {
+                "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
                 "agent_id": {"type": "string"},
                 "recipient": {"type": "string"},
                 "target_origin": {"type": "string"},
@@ -446,6 +537,8 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "wait_seconds": {"type": "integer", "default": 15, "minimum": 0, "maximum": 30},
+                "delivery": {"enum": ["direct", "fmu"], "default": "direct"},
                 "agent_id": {"type": "string"},
                 "source_id": {
                     "type": "string",
@@ -588,11 +681,14 @@ TOOLS: list[dict[str, Any]] = [
 TOOLS_BY_NAME = {tool["name"]: tool for tool in TOOLS}
 ROUTER = "autofill_tools"
 _CORE = {
+    "request_otp": "Check TOTP, Messages and email for target_origin and purpose. Use delivery=fmu for a handle.",
+    "get_task_context": "Find authorized context for requested fields.",
+    "write_records": "Save confirmed records.",
     "list_sources": "List configured sources.",
     "match_credentials": "Match login metadata.",
     "request_profile_fields": "Read selected profile fields.",
     "match_form_fields": "Rank value-free form matches.",
-    "request_credential": "Request fields or a site-bound handle.",
+    "request_credential": "Use delivery=fmu with target_origin and purpose for a handle.",
     "search_email": "Search one mailbox.",
     "request_auth_code": "Email code by sender domain. Explicit mailbox-read skips matching.",
     "request_auth_code_for_recipient": "Match code by recipient and origin.",

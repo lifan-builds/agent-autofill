@@ -10,6 +10,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from .handles import Handles, validate_delivery
 from .models import Grant, now_iso
 from .service_scope import (
     _MAX_RECORD_ID_LENGTH,
@@ -36,6 +37,7 @@ from .service_scope import (
     _sso_subdomain_rank,
 )
 from .storage import Store
+from .totp import generate_totp, parse_totp
 
 _PASSWORD_UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -128,6 +130,7 @@ def generate_strong_password(
 
 class _CredentialMixin:
     if TYPE_CHECKING:
+        handles: Handles
         store: Store
 
         def _authorized(
@@ -169,6 +172,7 @@ class _CredentialMixin:
         allowed_origins: list[str] | None = None,
         allowed_purposes: list[str] | None = None,
         provenance: dict[str, Any] | None = None,
+        totp_uri: str | None = None,
     ) -> None:
         record = self._prepare_credential_record(
             {
@@ -178,6 +182,7 @@ class _CredentialMixin:
                 "origin": origin,
                 "username": username,
                 "password": password,
+                "totp_uri": totp_uri,
                 "note": note,
                 "allowed_origins": allowed_origins,
                 "allowed_purposes": allowed_purposes,
@@ -243,14 +248,19 @@ class _CredentialMixin:
 
     def match_credentials(
         self,
-        target_origin: str,
+        target_origin: str | None = None,
         username_hint: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        *,
+        origin: str | None = None,
+        webauthn: bool = False,
     ) -> list[dict]:
         """Find credential metadata for one site without exposing secrets."""
 
-        target = _normalize_origin(target_origin, "target_origin")
+        if origin is not None and target_origin is not None and origin != target_origin:
+            raise BrokerError("conflicting origins")
+        target = _normalize_origin(target_origin if target_origin is not None else origin, "target_origin")
         target_host = _origin_hostname(target)
         target_reg_domain = _registrable_domain(target_host)
         hint = (
@@ -297,6 +307,8 @@ class _CredentialMixin:
                 continue
             metadata = self._credential_metadata(item)
             metadata["match"] = match_kind
+            if webauthn is True:
+                metadata["passkey_handoff"] = {"detected": True, "action": "Use Touch ID or the system passkey prompt"}
             sort_key = (
                 tier,
                 subtier,
@@ -315,6 +327,7 @@ class _CredentialMixin:
             "name": item["name"],
             "origin": item["origin"],
             "username": item["username"],
+            "has_totp": bool(item.get("totp_uri")),
             "field_ids": list(_CREDENTIAL_FIELDS),
             "allowed_origins": list(item["allowed_origins"]),
             "allowed_purposes": list(item["allowed_purposes"]),
@@ -369,7 +382,17 @@ class _CredentialMixin:
             chrome_sync_status = "synced"
         else:
             chrome_sync_status = "pending"
+        uri = entry.get("totp_uri")
+        if uri is not None:
+            if not isinstance(uri, str):
+                raise BrokerError("invalid TOTP configuration")
+            parse_totp(uri)
+        else:
+            current = self.store.get("credential", credential_id)
+            if current and current.get("origin") == stored_origin and current.get("username") == username:
+                uri = current.get("totp_uri")
         return {
+            **({"totp_uri": uri} if uri else {}),
             "credential_id": credential_id,
             "name": name,
             "origin": stored_origin,
@@ -443,6 +466,34 @@ class _CredentialMixin:
         self.store.put("credential", credential_id, updated)
         return self._credential_metadata(updated)
 
+    def add_totp(self, credential_id: str, uri: str) -> None:
+        parse_totp(uri)
+        if not self.store.update_if(
+            "credential", _normal_identifier(credential_id, "credential_id"),
+            lambda row: True, lambda row: {**row, "totp_uri": uri, "updated_at": now_iso()},
+        ):
+            raise CredentialUseError("credential not found")
+
+    def request_totp_code(
+        self, agent_id: str, credential_id: str, target_origin: str,
+        purpose: str, delivery: str = "direct",
+    ) -> dict[str, Any]:
+        validate_delivery(delivery, target_origin, purpose)
+        target = _normalize_origin(target_origin)
+        purpose = _normal_text(purpose, "purpose")
+        cid = _normal_identifier(credential_id, "credential_id")
+        self._authorized(agent_id, "credential.read", cid, target, purpose)
+        raw = self.store.get("credential", cid)
+        if not raw or not raw.get("totp_uri"):
+            raise CredentialUseError("TOTP is not configured")
+        item = self._credential_defaults(cid, raw)
+        _credential_scope_allowed(item, target, purpose, trusted_local=self._is_trusted_local(agent_id))
+        code = generate_totp(item["totp_uri"])
+        self.store.audit(agent_id, "credential.totp", cid, now_iso(), {"target_origin": target})
+        if delivery == "fmu":
+            return self.handles.issue(target, {"code": code})
+        return {"code": code, "provenance": {"source": "totp"}}
+
     def request_credential(
         self,
         agent_id: str,
@@ -461,8 +512,8 @@ class _CredentialMixin:
         exposure boundary when one path is refused.
         """
 
-        if not isinstance(delivery, str) or delivery not in {"direct", "extension"}:
-            raise BrokerError("delivery must be exactly direct or extension")
+        if not isinstance(delivery, str) or delivery not in {"direct", "extension", "fmu"}:
+            raise BrokerError("delivery must be exactly direct or extension or fmu")
         normalized_id = _normal_identifier(credential_id, "credential_id")
         if isinstance(expires_in, bool) or not isinstance(expires_in, int):
             raise BrokerError("expires_in must be an integer")
@@ -471,6 +522,15 @@ class _CredentialMixin:
                 "credential handle lifetime must be between 1 and 300 seconds"
             )
 
+        if delivery == "fmu":
+            validate_delivery(delivery, target_origin, purpose)
+            target = _normalize_origin(target_origin)
+            values = self.request_credential_fields(
+                agent_id, normalized_id, ["username", "password"] if field_ids is None else field_ids,
+                target, purpose,
+            )
+            del values["provenance"]
+            return self.handles.issue(target, values)
         if delivery == "direct":
             if not isinstance(field_ids, list) or not field_ids:
                 raise BrokerError("field_ids must contain 1 to 5 fields")

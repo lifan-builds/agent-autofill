@@ -106,6 +106,8 @@ def _call(
         "request_profile_fields": (broker.request_profile_fields, (agent,)),
         "search_email": (broker.search_email, (agent,)),
         "get_email_message": (broker.get_email_message, (agent,)),
+        "request_otp": (broker.request_otp, (agent,)),
+        "request_totp_code": (broker.request_totp_code, (agent,)),
         "request_auth_code": (broker.request_auth_code, (agent,)),
         "request_auth_code_for_recipient": (broker.request_auth_code_for_recipient, (agent,)),
         "request_messages_auth_code": (broker.request_messages_auth_code, (agent,)),
@@ -287,6 +289,7 @@ def main(argv=None):
             raise
         except (RuntimeError, ValueError) as exc:
             raise SystemExit(str(exc)) from exc
+        broker.handles.shared = bool(broker.store.db.execute("pragma database_list").fetchone()[2])
         _sync_connections(broker)
         return broker, connection
 

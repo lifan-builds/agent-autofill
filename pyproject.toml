@@ -42,6 +42,7 @@ agent_autofill = [
   "review_assets/*.css",
   "review_assets/*.js",
   "bundle/**/*",
+  "otp_aliases.json",
 ]
 
 [tool.pytest.ini_options]

@@ -52,7 +52,7 @@ def test_adversarial_email_otp_corpus(case: dict):
             "mail",
             target_origin=case["target_origin"],
             purpose="login",
-            origin_policy=case["origin_policy"],
+            origin_policy=case["origin_policy"], wait_seconds=0,
         )
         assert result["code"] == case["expected_code"], case["description"]
         assert result["provenance"]["message_id"] == case["id"]
@@ -68,7 +68,7 @@ def test_adversarial_email_otp_corpus(case: dict):
                 "mail",
                 target_origin=case["target_origin"],
                 purpose="login",
-                origin_policy=case["origin_policy"],
+                origin_policy=case["origin_policy"], wait_seconds=0,
             )
         assert exc.value.reason == case["expected_error_reason"], (
             f"{case['id']}: {case['description']}"
@@ -100,7 +100,7 @@ def test_adversarial_messages_otp_corpus(case: dict):
             "service:local",
             target_origin=case["target_origin"],
             purpose="login",
-            origin_policy=case["origin_policy"],
+            origin_policy=case["origin_policy"], wait_seconds=0,
         )
         assert result["code"] == case["expected_code"], case["description"]
         assert result["provenance"]["message_id"] == case["id"]
@@ -115,7 +115,7 @@ def test_adversarial_messages_otp_corpus(case: dict):
                 "service:local",
                 target_origin=case["target_origin"],
                 purpose="login",
-                origin_policy=case["origin_policy"],
+                origin_policy=case["origin_policy"], wait_seconds=0,
             )
         assert exc.value.reason == case["expected_error_reason"], (
             f"{case['id']}: {case['description']}"
@@ -148,7 +148,7 @@ def test_adversarial_messages_ax_snapshot_corpus(case: dict, tmp_path, monkeypat
             "service:local",
             target_origin=case["target_origin"],
             purpose="login",
-            origin_policy=case["origin_policy"],
+            origin_policy=case["origin_policy"], wait_seconds=0,
         )
         assert result["code"] == case["expected_code"], case["description"]
         assert result["provenance"]["message_id"].startswith("ax:")
@@ -159,7 +159,7 @@ def test_adversarial_messages_ax_snapshot_corpus(case: dict, tmp_path, monkeypat
                 "service:local",
                 target_origin=case["target_origin"],
                 purpose="login",
-                origin_policy=case["origin_policy"],
+                origin_policy=case["origin_policy"], wait_seconds=0,
             )
         assert exc.value.reason == case["expected_error_reason"], (
             f"{case['id']}: {case['description']}"

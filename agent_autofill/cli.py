@@ -888,7 +888,34 @@ def _cmd_agents(broker: Broker, _args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_otp_alias(broker: Broker, args: argparse.Namespace) -> int:
+    from .service import BrokerError
+
+    if args.action == "add":
+        try:
+            broker.add_otp_alias(args.origin, args.sender_domain, args.brand)
+        except BrokerError as exc:
+            raise SystemExit(str(exc)) from None
+    else:
+        print(json.dumps(broker.list_otp_aliases(), indent=2))
+    return 0
+
+
 def _cmd_credentials(broker: Broker, args: argparse.Namespace) -> int:
+    if args.action == "add-totp":
+        from .service import BrokerError
+
+        if not args.credential_id:
+            raise SystemExit("--credential-id is required")
+        uri = getpass.getpass("Authenticator URI or Base32 key (hidden): ").strip()
+        if "://" not in uri:
+            uri = "otpauth://totp/Local?secret=" + uri.replace(" ", "")
+        try:
+            broker.add_totp(args.credential_id, uri)
+        except BrokerError as exc:
+            raise SystemExit(str(exc)) from None
+        print("Authenticator saved")
+        return 0
     print(
         json.dumps(
             broker.list_credentials(
@@ -1613,6 +1640,7 @@ _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
     "agent-create": _cmd_agent_create,
     "agents": _cmd_agents,
     "credentials": _cmd_credentials,
+    "otp-alias": _cmd_otp_alias,
     "password-generate": _cmd_password_generate,
     "generate-password": _cmd_password_generate,
     "financial-records": _cmd_financial_records,

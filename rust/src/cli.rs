@@ -53,6 +53,7 @@ Local-first personal information broker (native Rust binary).
 Values stay encrypted locally with zeroize-on-drop memory protection.
 
 commands:
+  daemon ensure|health                            start or inspect the shared local broker
   serve [--service NAME] [--key-name NAME] [--profile core|full]  run the stdio MCP server
   check-keychain                                   check macOS vault access without prompts
   authorize-keychain                               request access once and verify in a fresh process
@@ -823,6 +824,12 @@ pub fn run_cli(args: Vec<String>) -> i32 {
             }
             code
         }
+        "daemon" => {
+            match crate::daemon::command(args.get(idx).map(String::as_str).unwrap_or("health")) {
+                Ok(()) => 0,
+                Err(err) => {eprintln!("Broker unavailable: {err}"); 1}
+            }
+        }
         "serve" => {
             let mut profile = Profile::Core;
             let mut key_name: Option<String> = None;
@@ -880,6 +887,12 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                         }
                     }
                 }
+            }
+            if let Some(name) = service.as_deref() {
+                return match crate::daemon::proxy(name, db.as_deref(), profile) {
+                    Ok(()) => 0,
+                    Err(err) => {eprintln!("MCP server stopped: {err}"); 1}
+                };
             }
             let mut target = ServerTarget::lazy(profile, db, key_name, service, None);
             if let Err(err) = serve_io(io::stdin().lock(), io::stdout().lock(), &mut target) {

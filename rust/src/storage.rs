@@ -12,6 +12,8 @@ use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
+use parking_lot::ReentrantMutex;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::error::BrokerError;
@@ -189,9 +191,11 @@ pub struct AuditWrite {
     pub metadata: Value,
 }
 
+#[derive(Clone)]
 pub struct Store {
-    conn: Connection,
-    cipher: FernetCipher,
+    // Sign-in checks read paired records within an atomic update on this same thread.
+    conn: Arc<ReentrantMutex<Connection>>,
+    cipher: Arc<FernetCipher>,
     db_path: Option<PathBuf>,
 }
 
@@ -330,15 +334,14 @@ impl Store {
         }
 
         let store = Self {
-            conn,
-            cipher,
+            conn: Arc::new(ReentrantMutex::new(conn)),
+            cipher: Arc::new(cipher),
             db_path,
         };
 
         if meta_row.is_none() {
             let sealed = store.seal(&json!({"version": 1}))?;
-            store
-                .conn
+            store.conn.lock()
                 .execute(
                     "insert or ignore into store_meta(key, value) values ('key_check', ?1)",
                     params![sealed],
@@ -369,8 +372,7 @@ impl Store {
     }
 
     pub fn count(&self, namespace: &str) -> Result<usize, BrokerError> {
-        let count: i64 = self
-            .conn
+        let count: i64 = self.conn.lock()
             .query_row(
                 "select count(*) from kv where namespace=?1",
                 params![namespace],
@@ -382,7 +384,7 @@ impl Store {
 
     pub fn put(&self, namespace: &str, key: &str, value: &Value) -> Result<(), BrokerError> {
         let sealed = self.seal(value)?;
-        self.conn
+        self.conn.lock()
             .execute(
                 "insert or replace into kv values (?1,?2,?3)",
                 params![namespace, key, sealed],
@@ -392,8 +394,8 @@ impl Store {
     }
 
     pub fn get(&self, namespace: &str, key: &str) -> Result<Option<Value>, BrokerError> {
-        let row: Option<String> = self
-            .conn
+        let conn = self.conn.lock();
+        let row: Option<String> = conn
             .query_row(
                 "select value from kv where namespace=?1 and key=?2",
                 params![namespace, key],
@@ -408,7 +410,7 @@ impl Store {
     }
 
     pub fn delete(&self, namespace: &str, key: &str) -> Result<(), BrokerError> {
-        self.conn
+        self.conn.lock()
             .execute(
                 "delete from kv where namespace=?1 and key=?2",
                 params![namespace, key],
@@ -418,8 +420,8 @@ impl Store {
     }
 
     pub fn list_keys(&self, namespace: &str) -> Result<Vec<String>, BrokerError> {
-        let mut stmt = self
-            .conn
+        let conn = self.conn.lock();
+        let mut stmt = conn
             .prepare("select key from kv where namespace=?1 order by key")
             .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
         let rows = stmt
@@ -433,8 +435,8 @@ impl Store {
     }
 
     pub fn list_entries(&self, namespace: &str) -> Result<Vec<(String, Value)>, BrokerError> {
-        let mut stmt = self
-            .conn
+        let conn = self.conn.lock();
+        let mut stmt = conn
             .prepare("select key, value from kv where namespace=?1 order by key")
             .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
         let rows = stmt
@@ -457,8 +459,8 @@ impl Store {
         prefix: &str,
     ) -> Result<Vec<(String, Value)>, BrokerError> {
         let like_pattern = format!("{prefix}%");
-        let mut stmt = self
-            .conn
+        let conn = self.conn.lock();
+        let mut stmt = conn
             .prepare("select key, value from kv where namespace=?1 and key like ?2 order by key")
             .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
         let rows = stmt
@@ -500,7 +502,8 @@ impl Store {
             ));
         }
 
-        self.conn
+        let conn = self.conn.lock();
+        conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| BrokerError::Storage(format!("sqlite begin failed: {e}")))?;
 
@@ -567,8 +570,7 @@ impl Store {
             }
 
             if !sealed.is_empty() {
-                let mut stmt = self
-                    .conn
+                let mut stmt = conn
                     .prepare("insert or replace into kv values (?1,?2,?3)")
                     .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
                 for (ns, k, env) in &sealed {
@@ -578,8 +580,7 @@ impl Store {
             }
 
             if !delete_keys.is_empty() {
-                let mut stmt = self
-                    .conn
+                let mut stmt = conn
                     .prepare("delete from kv where namespace=?1 and key=?2")
                     .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
                 for (ns, k) in &delete_keys {
@@ -589,8 +590,7 @@ impl Store {
             }
 
             if !sealed_audits.is_empty() {
-                let mut stmt = self
-                    .conn
+                let mut stmt = conn
                     .prepare(
                         "insert into audit(agent_id,operation,resource,created_at,metadata) values(?1,?2,?3,?4,?5)",
                     )
@@ -605,13 +605,13 @@ impl Store {
 
         match tx_result {
             Ok(()) => {
-                self.conn
+                conn
                     .execute_batch("COMMIT")
                     .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
                 Ok(())
             }
             Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _ = conn.execute_batch("ROLLBACK");
                 Err(err)
             }
         }
@@ -628,7 +628,8 @@ impl Store {
         P: FnOnce(&Value) -> bool,
         U: FnOnce(Value) -> Value,
     {
-        self.conn
+        let conn = self.conn.lock();
+        conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| BrokerError::Storage(format!("sqlite begin failed: {e}")))?;
 
@@ -642,7 +643,7 @@ impl Store {
             }
             let updated = update(current);
             let sealed = self.seal(&updated)?;
-            self.conn
+            conn
                 .execute(
                     "update kv set value=?1 where namespace=?2 and key=?3",
                     params![sealed, namespace, key],
@@ -653,17 +654,17 @@ impl Store {
 
         match outcome {
             Ok(true) => {
-                self.conn
+                conn
                     .execute_batch("COMMIT")
                     .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
                 Ok(true)
             }
             Ok(false) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _ = conn.execute_batch("ROLLBACK");
                 Ok(false)
             }
             Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _ = conn.execute_batch("ROLLBACK");
                 Err(err)
             }
         }
@@ -676,12 +677,12 @@ impl Store {
         value: &Value,
     ) -> Result<bool, BrokerError> {
         let sealed = self.seal(value)?;
-        self.conn
+        let conn = self.conn.lock();
+        conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| BrokerError::Storage(format!("sqlite begin failed: {e}")))?;
         let outcome: Result<bool, BrokerError> = (|| {
-            let exists: Option<i64> = self
-                .conn
+            let exists: Option<i64> = conn
                 .query_row(
                     "select 1 from kv where namespace=?1 and key=?2",
                     params![namespace, key],
@@ -692,7 +693,7 @@ impl Store {
             if exists.is_some() {
                 return Ok(false);
             }
-            self.conn
+            conn
                 .execute(
                     "insert into kv(namespace,key,value) values(?1,?2,?3)",
                     params![namespace, key, sealed],
@@ -702,25 +703,25 @@ impl Store {
         })();
         match outcome {
             Ok(true) => {
-                self.conn
+                conn
                     .execute_batch("COMMIT")
                     .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
                 Ok(true)
             }
             Ok(false) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _ = conn.execute_batch("ROLLBACK");
                 Ok(false)
             }
             Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                let _ = conn.execute_batch("ROLLBACK");
                 Err(err)
             }
         }
     }
 
     pub fn connection_fingerprint(&self) -> Result<Vec<(String, String)>, BrokerError> {
-        let mut stmt = self
-            .conn
+        let conn = self.conn.lock();
+        let mut stmt = conn
             .prepare("select key, value from kv where namespace='connection' order by key")
             .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
         let rows = stmt
@@ -738,7 +739,7 @@ impl Store {
     }
 
     pub fn purge_legacy_otp_markers(&self) -> Result<(), BrokerError> {
-        self.conn
+        self.conn.lock()
             .execute("delete from kv where namespace='otp-used'", [])
             .map_err(|e| BrokerError::Storage(format!("sqlite purge failed: {e}")))?;
         Ok(())
@@ -754,7 +755,7 @@ impl Store {
     ) -> Result<(), BrokerError> {
         let safe = redact_audit(metadata);
         let sealed = self.seal(&safe)?;
-        self.conn
+        self.conn.lock()
             .execute(
                 "insert into audit(agent_id,operation,resource,created_at,metadata) values(?1,?2,?3,?4,?5)",
                 params![agent_id, operation, resource, created_at, sealed],
@@ -764,8 +765,8 @@ impl Store {
     }
 
     pub fn audits(&self) -> Result<Vec<Value>, BrokerError> {
-        let mut stmt = self
-            .conn
+        let conn = self.conn.lock();
+        let mut stmt = conn
             .prepare("select id, agent_id, operation, resource, created_at, metadata from audit order by id")
             .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
         let rows = stmt

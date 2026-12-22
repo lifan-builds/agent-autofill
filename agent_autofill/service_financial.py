@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
+from .handles import Handles, validate_delivery
 from .models import Grant, now_iso
 from .service_scope import (
     _MAX_SCOPE_ITEMS,
@@ -95,6 +96,7 @@ def _normalize_additional_security_code(value: Any) -> str:
 
 class _FinancialMixin:
     if TYPE_CHECKING:
+        handles: Handles
         store: Store
 
         def _authorized(
@@ -593,7 +595,9 @@ class _FinancialMixin:
         field_ids: list[str],
         target_origin: str | None = None,
         purpose: str | None = None,
+        delivery: str = "direct",
     ) -> dict[str, Any]:
+        validate_delivery(delivery, target_origin, purpose)
         record_id = _normal_identifier(record_id, "record_id")
         target, purpose = self._read_context(agent_id, target_origin, purpose)
         self._authorized(agent_id, "financial.read", record_id, target, purpose)
@@ -631,4 +635,7 @@ class _FinancialMixin:
                 "purpose": purpose,
             },
         )
+        if delivery == "fmu":
+            del result["provenance"]
+            return self.handles.issue(target, result)
         return result

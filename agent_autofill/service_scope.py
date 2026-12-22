@@ -160,6 +160,7 @@ _RECORD_ENTRY_KEYS = {
         "origin",
         "username",
         "password",
+        "totp_uri",
         "note",
         "sensitivity",
         "allowed_origins",

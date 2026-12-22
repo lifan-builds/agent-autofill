@@ -10,7 +10,7 @@ Live MCP schemas define tool names and parameter shapes; this file covers non-sc
 
 ## Credentials & Chrome Dual-Save
 
-- **`request_credential(delivery, ...)`:** `delivery="direct"` returns requested `field_ids` + `provenance`; `delivery="extension"` omits `field_ids` and returns a 1–300 s origin-bound fill handle (legacy equivalents: `request_credential_fields`, `request_credential_use`).
+- **`request_credential(delivery, ...)`:** `delivery="fmu"` issues a one-use 60-second handle for a compatible browser client. `delivery="direct"` returns requested `field_ids` + `provenance`; `delivery="extension"` omits `field_ids` and returns a 1–300 s origin-bound fill handle (legacy equivalents: `request_credential_fields`, `request_credential_use`).
 - **`generate_and_store_password(..., confirmed=True)`:** Seals a Chrome-compatible password without plaintext exposure, sets `chrome_sync_status` (`pending` if `dual_save_chrome=True`, else `skipped`), and defaults to returning a one-time handle (`fill_mode`: `signup|password_change|login|chrome_save`) plus dual-save commands. Pass `overwrite=True` only when replacing an existing record.
 - **Chrome Password Manager dual-save (mandatory on new/changed logins):**
   1. **Vault:** Save via `generate_and_store_password` or `write_records(..., confirmed=True)` (`allowed_origins: [origin]`, `sensitivity: "credential"`); verify via `match_credentials`.
@@ -20,7 +20,7 @@ Live MCP schemas define tool names and parameter shapes; this file covers non-sc
 ## `write_records` vs. `update_record_scope`
 
 - **ID aliases:** If both `record_id` and `field_id`/`credential_id` are sent, they must match.
-- **Full replacement (`write_records`, `confirmed: true`):** Atomically replaces the record (`updated_at` broker-assigned). Omitted optional credential fields reset to `""`; omitted financial keys are dropped. Never copy scoped reads back into `write_records` just to preserve fields—hold incomplete updates for user verification.
+- **Full replacement (`write_records`, `confirmed: true`):** Atomically replaces the record (`updated_at` broker-assigned). The authenticator stays enrolled when the origin and username match. Other omitted optional credential fields reset to `""`; omitted financial keys are dropped. Never copy scoped reads back into `write_records` just to preserve fields—hold incomplete updates for user verification.
 - **Scope/metadata patch (`update_record_scope`, `confirmed: true` or `"mode": "update_scope"`):** Patches scope/metadata (`allowed_purposes: ["*"]` → `[]` unrestricted; max 1 `is_default` per financial `kind`) while rejecting secret keys and leaving encrypted values untouched.
 - **Allowed `matching_hints` keys:** `account_last4`, `aliases`, `country`, `currency`, `expiration_month`, `expiration_year`, `hint`, `institution`, `last4` (4 digits), `network`, `nickname`.
 

@@ -5,15 +5,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Iterator
+from pathlib import Path
 import re
 import unicodedata
 from datetime import UTC, datetime
 from email.utils import getaddresses
-from time import sleep
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from .messages_adapter import _sender_matches_filter, is_tapback_reaction_body
+from .handles import Handles, validate_delivery
 from .models import EmailMessage, Grant, TextMessage, now_iso
 from .service_scope import (
     AuthCodeError,
@@ -33,59 +37,31 @@ _OTP_ORIGIN_POLICIES = {"target-origin", "mailbox-read"}
 
 _MESSAGES_OTP_ORIGIN_POLICIES = {"target-origin", "messages-read"}
 
-_OTP_SENDER_DOMAINS = {
-    "accountscenter.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
-    "airfrance.com": {"service-flyingblue.com"},
-    "auth.openai.com": {"tm.openai.com", "tm1.openai.com"},
-    "chatgpt.com": {"tm.openai.com", "tm1.openai.com"},
-    "empower-retirement.com": {"empower.com"},
-    "facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
-    "flyingblue.com": {"service-flyingblue.com"},
-    "identity.airfranceklm.com": {"service-flyingblue.com"},
-    "jal.co.jp": {"jal.com"},
-    "jallogin.jal.co.jp": {"jal.com"},
-    "klm.com": {"service-flyingblue.com"},
-    "m.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
-    "participant.empower-retirement.com": {"empower.com", "empower-retirement.com"},
-    "www.airfrance.com": {"service-flyingblue.com"},
-    "www.facebook.com": {"facebookmail.com", "email.meta.com", "account.meta.com"},
-    "www.flyingblue.com": {"service-flyingblue.com"},
-    "www.jal.co.jp": {"jal.com"},
-    "www.jal.com": {"jal.com"},
-    "www.klm.com": {"service-flyingblue.com"},
-    "www121.jal.co.jp": {"jal.com"},
-}
+_ALIASES = json.loads(Path(__file__).with_name("otp_aliases.json").read_text(encoding="utf8"))
+_OTP_SENDER_DOMAINS = {k: set(v) for k, v in _ALIASES["sender_domains"].items()}
+_SMS_OTP_BRAND_ALIASES = {k: set(v) for k, v in _ALIASES["brands"].items()}
 
-_SMS_OTP_BRAND_ALIASES = {
-    "accounts.google.com": {"google"},
-    "amazon.com": {"amazon", "aws"},
-    "americanexpress.com": {"amex", "american express"},
-    "apple.com": {"apple", "icloud"},
-    "auth.openai.com": {"openai", "chatgpt"},
-    "aws.amazon.com": {"amazon", "aws"},
-    "bankofamerica.com": {"bank of america", "bofa"},
-    "capitalone.com": {"capital one"},
-    "chase.com": {"chase", "jpmorgan"},
-    "chatgpt.com": {"openai", "chatgpt"},
-    "citi.com": {"citi", "citibank"},
-    "citibank.com": {"citi", "citibank"},
-    "empower-retirement.com": {"empower", "empower retirement"},
-    "empower.com": {"empower", "empower retirement"},
-    "facebook.com": {"facebook", "meta"},
-    "fb.com": {"facebook", "meta"},
-    "google.com": {"google"},
-    "icloud.com": {"apple", "icloud"},
-    "instagram.com": {"instagram", "meta"},
-    "live.com": {"microsoft"},
-    "microsoft.com": {"microsoft"},
-    "microsoftonline.com": {"microsoft"},
-    "office.com": {"microsoft"},
-    "openai.com": {"openai", "chatgpt"},
-    "paypal.com": {"paypal"},
-    "twitter.com": {"twitter"},
-    "wellsfargo.com": {"wells fargo"},
-    "x.com": {"twitter"},
-}
+
+def _poll(wait_seconds: int) -> Iterator[int]:
+    if type(wait_seconds) is not int:
+        raise BrokerError("wait_seconds must be an integer")
+    budget = min(30, max(0, wait_seconds))
+    started = monotonic()
+    elapsed = 0
+    yield elapsed
+    for step in (1, 2, 4, 7, 11, 16, 22, 29, 30):
+        remaining = budget - max(elapsed, int(monotonic() - started))
+        if remaining <= 0:
+            break
+        delay = min(step - elapsed, remaining)
+        sleep(delay)
+        elapsed += delay
+        yield elapsed
+
+
+def _alias_key(origin: str) -> str:
+    return hashlib.sha256(origin.encode()).hexdigest()
+
 
 _SMS_OTP_BRAND_STOPWORDS = {
     "and",
@@ -310,7 +286,7 @@ def _normalize_messages_otp_origin_policy(value: Any) -> str:
         raise BrokerError("origin_policy must be target-origin or messages-read")
     return policy
 
-def _otp_sender_matches(sender: str, target_origin: str) -> bool:
+def _otp_sender_matches(sender: str, target_origin: str, domains: tuple[str, ...] = ()) -> bool:
     # Match the parsed address, never display names, body links, or suffix guesses.
     addresses = getaddresses([sender])
     if len(addresses) != 1:
@@ -320,7 +296,7 @@ def _otp_sender_matches(sender: str, target_origin: str) -> bool:
         return False
     domain = address.rsplit("@", 1)[1].lower()
     host = _origin_hostname(target_origin)
-    return domain in ({host} | _OTP_SENDER_DOMAINS.get(host, set()))
+    return domain in domains or domain in ({host} | _OTP_SENDER_DOMAINS.get(host, set()))
 
 def _extract_webotp_bindings(body: str) -> list[tuple[str, str]]:
     """Extract Apple Domain-Bound SMS / WebOTP (@domain #code) pairs."""
@@ -330,7 +306,7 @@ def _extract_webotp_bindings(body: str) -> list[tuple[str, str]]:
         for match in _AUTH_CODE_WEBOTP.finditer(body or "")
     ]
 
-def _messages_otp_matches_target(sender: str, body: str, target_origin: str) -> bool:
+def _messages_otp_matches_target(sender: str, body: str, target_origin: str, brands: tuple[str, ...] = ()) -> bool:
     """Match an incoming SMS/iMessage to target_origin using WebOTP, domain, or service name."""
 
     host = _origin_hostname(target_origin)
@@ -375,7 +351,7 @@ def _messages_otp_matches_target(sender: str, body: str, target_origin: str) -> 
         ):
             return True
 
-    keywords: set[str] = set()
+    keywords = set(brands)
     keywords |= _SMS_OTP_BRAND_ALIASES.get(host, set())
     if reg_domain:
         keywords |= _SMS_OTP_BRAND_ALIASES.get(reg_domain, set())
@@ -477,6 +453,7 @@ def _select_email_auth_code(
     account_id: str,
     target_origin: str | None,
     max_age_seconds: int,
+    domains: tuple[str, ...] = (),
 ) -> tuple[EmailMessage, str] | None:
     """Only a clean miss can be retried. All other failures are final."""
     now = datetime.now(UTC)
@@ -495,7 +472,7 @@ def _select_email_auth_code(
         codes = _extract_email_auth_codes(m.subject, m.body)
         if not codes:
             continue
-        if target_origin is not None and not _otp_sender_matches(m.sender, target_origin):
+        if target_origin is not None and not _otp_sender_matches(m.sender, target_origin, domains):
             unmatched = unmatched or age <= max_age_seconds
             continue
         if age > max_age_seconds:
@@ -522,6 +499,7 @@ def _select_email_auth_code(
 
 class _OtpMixin:
     if TYPE_CHECKING:
+        handles: Handles
         store: Store
         email: dict[str, list[EmailMessage]]
         texts: list[TextMessage]
@@ -534,6 +512,45 @@ class _OtpMixin:
         def _authorized(
             self, agent_id, operation, resource, origin=None, purpose=None
         ) -> Grant: ...
+
+        def match_credentials(self, target_origin: str | None = None, username_hint: str | None = None,
+                              limit: int = 20, offset: int = 0, *, origin: str | None = None, webauthn: bool = False) -> list[dict]: ...
+        def request_totp_code(self, agent_id: str, credential_id: str, target_origin: str,
+                              purpose: str, delivery: str = "direct") -> dict[str, Any]: ...
+
+    def add_otp_alias(self, origin: str, sender_domain: str | None = None,
+                      brand: str | None = None) -> None:
+        target = _normalize_origin(origin)
+        if not sender_domain and not brand:
+            raise BrokerError("provide a sender domain or SMS brand")
+        additions = {}
+        if sender_domain:
+            domain = sender_domain.strip().lower()
+            if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?[.])+[a-z]{2,}", domain):
+                raise BrokerError("invalid sender domain")
+            additions["sender_domains"] = domain
+        if brand:
+            additions["brands"] = _normal_text(brand, "brand").lower()
+        key = _alias_key(target)
+
+        def merge(row: dict) -> dict:
+            for name, value in additions.items():
+                row[name] = sorted({*row.get(name, []), value})
+            return row
+
+        if not self.store.put_if_absent("otp-sender-alias", key, merge({"origin": target})):
+            self.store.update_if("otp-sender-alias", key, lambda row: True, merge)
+
+    def list_otp_aliases(self) -> list[dict]:
+        return [self.store._open(row[0]) for row in self.store.db.execute(
+            "select value from kv where namespace='otp-sender-alias' order by key"
+        )]
+
+    def _learned(self, origin: str | None, kind: str) -> tuple[str, ...]:
+        if not origin:
+            return ()
+        aliases = self.store.get("otp-sender-alias", _alias_key(origin))
+        return tuple(aliases.get(kind, ())) if aliases else ()
 
     def _ensure_email_source(self, account_id: str) -> object | None:
         if account_id in self.removed_email_sources:
@@ -736,6 +753,74 @@ class _OtpMixin:
             return "messages", None
         raise BrokerError("no messages source is configured; run messages-add")
 
+    def request_otp(
+        self, agent_id: str, target_origin: str, purpose: str,
+        recipient: str | None = None, channels: list[str] | None = None,
+        wait_seconds: int = 15, delivery: str = "direct",
+    ) -> dict[str, Any]:
+        target = _normalize_origin(target_origin)
+        purpose = _normal_text(purpose, "purpose")
+        validate_delivery(delivery, target, purpose)
+        if channels is None:
+            channels = ["totp", "messages", "email"]
+        if not isinstance(channels, list) or not channels or any(
+            c not in ("totp", "messages", "email") for c in channels
+        ):
+            raise BrokerError("invalid OTP channels")
+        if recipient is not None:
+            recipient = _normal_text(recipient, "recipient")
+        if "totp" in channels:
+            ids = [m["credential_id"] for m in self.match_credentials(target, limit=100)
+                   if m["has_totp"] and (recipient is None or m["username"].casefold() == recipient.casefold())]
+            if len(ids) > 1:
+                raise AuthCodeError("otp_ambiguous", "Multiple TOTP credentials", "Select a credential")
+            if ids:
+                return self.request_totp_code(agent_id, ids[0], target, purpose, delivery)
+
+        sms = None
+        mail = None
+        if "messages" in channels and (self.texts or self.message_adapters):
+            sms = self._resolve_messages_source(None)
+        if "email" in channels and (self.email or self.email_adapters):
+            accounts = set(self.email) | set(self.email_adapters)
+            if recipient:
+                account = self.resolve_email_account(recipient)
+            elif len(accounts) == 1:
+                account = accounts.pop()
+            else:
+                account = None
+            if account:
+                mail = (account, self._ensure_email_source(account))
+        if not sms and not mail:
+            raise BrokerError("No unique OTP source. Specify recipient or credential.")
+        for _ in _poll(wait_seconds):
+            mismatch = None
+            missing = False
+            for channel in dict.fromkeys(channels):
+                try:
+                    if channel == "messages" and sms:
+                        if self._resolve_messages_source(sms[0])[1] is not sms[1]:
+                            raise BrokerError("Messages source changed during authentication")
+                        return self.request_messages_auth_code(
+                            agent_id, sms[0], target, purpose, wait_seconds=0, delivery=delivery,
+                        )
+                    if channel == "email" and mail:
+                        if self._ensure_email_source(mail[0]) is not mail[1]:
+                            raise BrokerError("Email source changed during authentication")
+                        return self.request_auth_code(
+                            agent_id, mail[0], target, purpose, wait_seconds=0, delivery=delivery,
+                        )
+                except AuthCodeError as exc:
+                    if exc.reason == "otp_not_found":
+                        missing = True
+                    elif exc.reason == "otp_service_mismatch":
+                        mismatch = exc
+                    else:
+                        raise
+            if mismatch and not missing:
+                raise mismatch
+        raise AuthCodeError("otp_not_found", "No recent code found", "Check delivery on the site")
+
     def request_auth_code(
         self,
         agent_id,
@@ -744,6 +829,8 @@ class _OtpMixin:
         purpose=None,
         max_age_seconds=300,
         origin_policy="target-origin",
+        wait_seconds=15,
+        delivery="direct",
     ):
         if (
             isinstance(account_id, str)
@@ -764,8 +851,9 @@ class _OtpMixin:
                 target_origin=target_origin,
                 purpose=purpose,
                 max_age_seconds=max_age_seconds,
-                origin_policy=mapped_policy,
+                origin_policy=mapped_policy, wait_seconds=wait_seconds, delivery=delivery,
             )
+        validate_delivery(delivery, target_origin, purpose)
         origin_policy = _normalize_otp_origin_policy(origin_policy)
         try:
             max_age_seconds = int(max_age_seconds)
@@ -797,18 +885,20 @@ class _OtpMixin:
                 if adapter is not None and hasattr(adapter, "recent")
                 else self.email.get(account_id, [])
             )
-            return _select_email_auth_code(messages, account_id, sender_target, max_age_seconds)
+            return _select_email_auth_code(
+                messages, account_id, sender_target, max_age_seconds, self._learned(sender_target, "sender_domains")
+            )
 
-        selected = check_mailbox()
-        if selected is None:
-            sleep(1)
-            if authorized_source() is not adapter:
+        for elapsed in _poll(wait_seconds):
+            if elapsed and authorized_source() is not adapter:
                 raise BrokerError("Email source changed during authentication")
             selected = check_mailbox()
-        if selected is None:
+            if selected is not None:
+                break
+        else:
             raise AuthCodeError(
                 "otp_not_found",
-                "No authentication code was found after one recheck",
+                "No authentication code was found within the wait window",
                 "Stop checking this request. Ask the user to verify delivery on the original site",
             )
         m, code = selected
@@ -832,6 +922,8 @@ class _OtpMixin:
                 "origin_policy": origin_policy,
             },
         )
+        if delivery == "fmu":
+            return self.handles.issue(_normalize_origin(target_origin), {"code": code})
         return {
             "code": code,
             "provenance": {
@@ -850,6 +942,8 @@ class _OtpMixin:
         purpose=None,
         max_age_seconds=300,
         origin_policy="target-origin",
+        wait_seconds=15,
+        delivery="direct",
     ):
         """Return a code for an exact recipient without exposing source IDs."""
 
@@ -860,7 +954,7 @@ class _OtpMixin:
             target_origin,
             purpose,
             max_age_seconds,
-            origin_policy,
+            origin_policy, wait_seconds, delivery,
         )
 
     def request_verification_link_for_recipient(
@@ -870,6 +964,7 @@ class _OtpMixin:
         target_origin: str,
         purpose: str,
         max_age_seconds: int = 300,
+        wait_seconds: int = 15,
     ) -> dict[str, Any]:
         """Return one recent, target-origin-bound verification link.
 
@@ -891,43 +986,50 @@ class _OtpMixin:
             raise BrokerError("max_age_seconds must be between 1 and 3600 seconds")
 
         account_id = self.resolve_email_account(recipient)
-        self._authorized(
-            agent_id,
-            "email.verification_link",
-            account_id,
-            target,
-            purpose,
-        )
-        self.store.purge_legacy_otp_markers()
         adapter = self._ensure_email_source(account_id)
-        now = datetime.now(UTC)
-        messages = (
-            adapter.recent(max_age_seconds)
-            if adapter is not None and hasattr(adapter, "recent")
-            else self.email.get(account_id, [])
-        )
+        for _ in _poll(wait_seconds):
+            self._authorized(
+                agent_id,
+                "email.verification_link",
+                account_id,
+                target,
+                purpose,
+            )
+            if self._ensure_email_source(account_id) is not adapter:
+                raise BrokerError("Email source changed during authentication")
+            messages = (
+                adapter.recent(max_age_seconds)
+                if adapter is not None and hasattr(adapter, "recent")
+                else self.email.get(account_id, [])
+            )
 
-        candidates: list[tuple[EmailMessage, str]] = []
-        for message in messages:
-            received_at = _message_received_at(message.received_at)
-            if received_at is None:
-                continue
-            age = (now - received_at).total_seconds()
-            if age < 0 or age > max_age_seconds:
-                continue
-            text = f"{message.sender} {message.subject} {message.body}"
-            seen_in_message: set[str] = set()
-            for raw_link in _VERIFICATION_LINK_PATTERN.findall(text):
-                link = raw_link.rstrip(_VERIFICATION_LINK_TRAILING)
-                if link in seen_in_message:
+            now = datetime.now(UTC)
+            candidates: list[tuple[EmailMessage, str]] = []
+            for message in messages:
+                if message.account_id != account_id:
+                    raise BrokerError("Email message belongs to a different mailbox")
+                received_at = _message_received_at(message.received_at)
+                if received_at is None:
                     continue
-                try:
-                    link_origin = _normalize_origin(link, "verification link")
-                except BrokerError:
+                age = (now - received_at).total_seconds()
+                if age < 0 or age > max_age_seconds:
                     continue
-                if _origin_matches(link_origin, target):
-                    seen_in_message.add(link)
-                    candidates.append((message, link))
+                text = f"{message.sender} {message.subject} {message.body}"
+                seen_in_message: set[str] = set()
+                for raw_link in _VERIFICATION_LINK_PATTERN.findall(text):
+                    link = raw_link.rstrip(_VERIFICATION_LINK_TRAILING)
+                    if link in seen_in_message:
+                        continue
+                    try:
+                        link_origin = _normalize_origin(link, "verification link")
+                    except BrokerError:
+                        continue
+                    if _origin_matches(link_origin, target):
+                        seen_in_message.add(link)
+                        candidates.append((message, link))
+
+            if candidates:
+                break
 
         if len(candidates) > 1:
             narrowed = [
@@ -982,9 +1084,12 @@ class _OtpMixin:
         origin_policy: str = "target-origin",
         conversation_scope: str = "*",
         sender: str | None = None,
+        wait_seconds: int = 15,
+        delivery: str = "direct",
     ) -> dict[str, Any]:
         """Return one recent 2FA code from local macOS Messages without exposing text bodies."""
 
+        validate_delivery(delivery, target_origin, purpose)
         policy = _normalize_messages_otp_origin_policy(origin_policy)
         try:
             max_age_seconds = int(max_age_seconds)
@@ -1012,91 +1117,98 @@ class _OtpMixin:
             raise BrokerError("target-origin OTP selection requires target_origin")
 
         resolved_source_id, adapter = self._resolve_messages_source(source_id)
-        try:
-            self._authorized(
-                agent_id,
-                "messages.otp",
-                resolved_source_id,
-                normalized_target,
-                normalized_purpose,
-            )
-        except AuthorizationError:
-            if normalized_scope != "*":
+        self.store.purge_legacy_otp_markers()
+        brands = self._learned(normalized_target, "brands")
+        for elapsed in _poll(wait_seconds):
+            if elapsed and self._resolve_messages_source(resolved_source_id)[1] is not adapter:
+                raise BrokerError("Messages source changed during authentication")
+            try:
                 self._authorized(
                     agent_id,
                     "messages.otp",
-                    normalized_scope,
+                    resolved_source_id,
                     normalized_target,
                     normalized_purpose,
                 )
+            except AuthorizationError:
+                if normalized_scope != "*":
+                    self._authorized(
+                        agent_id,
+                        "messages.otp",
+                        normalized_scope,
+                        normalized_target,
+                        normalized_purpose,
+                    )
+                else:
+                    raise
+
+            lookback = min(3600, max(900, max_age_seconds * 2))
+            if adapter is not None and hasattr(adapter, "recent"):
+                messages = adapter.recent(
+                    lookback,
+                    conversation_scope=normalized_scope,
+                    sender=normalized_sender,
+                )
+            elif adapter is not None and hasattr(adapter, "search"):
+                messages = adapter.search("", normalized_scope, 100)
             else:
-                raise
+                messages = [
+                    m
+                    for m in self.texts
+                    if (normalized_scope == "*" or m.conversation_id == normalized_scope)
+                    and m.sender != "me"
+                ]
+            # Capture `now` after reading the adapter so AX rows stamped "Now" do not
+            # appear microseconds in the future and get silently discarded.
+            now = datetime.now(UTC)
 
-        self.store.purge_legacy_otp_markers()
-        lookback = min(3600, max(900, max_age_seconds * 2))
-        if adapter is not None and hasattr(adapter, "recent"):
-            messages = adapter.recent(
-                lookback,
-                conversation_scope=normalized_scope,
-                sender=normalized_sender,
-            )
-        elif adapter is not None and hasattr(adapter, "search"):
-            messages = adapter.search("", normalized_scope, 100)
+            candidates: list[tuple[TextMessage, str, datetime]] = []
+            stale = False
+            unmatched = False
+            for m in messages:
+                if normalized_scope != "*" and m.conversation_id != normalized_scope:
+                    continue
+                if m.sender == "me" or is_tapback_reaction_body(m.body):
+                    continue
+                if normalized_sender and not _sender_matches_filter(
+                    m.sender, normalized_sender
+                ):
+                    continue
+                received_at = _message_received_at(m.sent_at)
+                if received_at is None:
+                    continue
+                age = (now - received_at).total_seconds()
+                if age < -5 or age > 3600:
+                    continue
+                codes = _extract_auth_codes(m.body)
+                if not codes:
+                    continue
+                if policy == "target-origin" and not _messages_otp_matches_target(
+                    m.sender, m.body, normalized_target or "", brands
+                ):
+                    unmatched = unmatched or age <= max_age_seconds
+                    continue
+                if age > max_age_seconds:
+                    stale = True
+                    continue
+                candidates.extend((m, c, received_at) for c in codes)
+
+            if not candidates:
+                if stale:
+                    raise AuthCodeError(
+                        "otp_stale",
+                        "Only expired authentication codes were found in Messages",
+                        "Request a new SMS code on the website, then retry",
+                    )
+                if unmatched:
+                    raise AuthCodeError(
+                        "otp_service_mismatch",
+                        "No recent Messages code matched the target service",
+                        "Verify the SMS sender or retry with explicit origin_policy='messages-read' or a sender filter if the service sends generic texts",
+                    )
+            else:
+                break
         else:
-            messages = [
-                m
-                for m in self.texts
-                if (normalized_scope == "*" or m.conversation_id == normalized_scope)
-                and m.sender != "me"
-            ]
-        # Capture `now` after reading the adapter so AX rows stamped "Now" do not
-        # appear microseconds in the future and get silently discarded.
-        now = datetime.now(UTC)
-
-        candidates: list[tuple[TextMessage, str, datetime]] = []
-        stale = False
-        unmatched = False
-        for m in messages:
-            if normalized_scope != "*" and m.conversation_id != normalized_scope:
-                continue
-            if m.sender == "me" or is_tapback_reaction_body(m.body):
-                continue
-            if normalized_sender and not _sender_matches_filter(
-                m.sender, normalized_sender
-            ):
-                continue
-            received_at = _message_received_at(m.sent_at)
-            if received_at is None:
-                continue
-            age = (now - received_at).total_seconds()
-            if age < -5 or age > 3600:
-                continue
-            codes = _extract_auth_codes(m.body)
-            if not codes:
-                continue
-            if policy == "target-origin" and not _messages_otp_matches_target(
-                m.sender, m.body, normalized_target or ""
-            ):
-                unmatched = unmatched or age <= max_age_seconds
-                continue
-            if age > max_age_seconds:
-                stale = True
-                continue
-            candidates.extend((m, c, received_at) for c in codes)
-
-        if not candidates:
-            if stale:
-                raise AuthCodeError(
-                    "otp_stale",
-                    "Only expired authentication codes were found in Messages",
-                    "Request a new SMS code on the website, then retry",
-                )
-            if unmatched:
-                raise AuthCodeError(
-                    "otp_service_mismatch",
-                    "No recent Messages code matched the target service",
-                    "Verify the SMS sender or retry with explicit origin_policy='messages-read' or a sender filter if the service sends generic texts",
-                )
             raise AuthCodeError(
                 "otp_not_found",
                 "No authentication code was found in recent Messages",
@@ -1136,6 +1248,8 @@ class _OtpMixin:
                 "origin_policy": policy,
             },
         )
+        if delivery == "fmu":
+            return self.handles.issue(_normalize_origin(target_origin), {"code": code})
         return {
             "code": code,
             "provenance": {

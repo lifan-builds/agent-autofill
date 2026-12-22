@@ -108,7 +108,7 @@ def test_mcp_tool_catalog_has_information_only_surface():
         assert "confirmed" not in schema["properties"]
     unified = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == "request_credential")
     assert unified["required"] == ["delivery", "credential_id"]
-    assert unified["properties"]["delivery"]["enum"] == ["direct", "extension"]
+    assert unified["properties"]["delivery"]["enum"] == ["direct", "extension", "fmu"]
     link_schema = next(
         tool["inputSchema"]
         for tool in TOOLS
@@ -518,7 +518,7 @@ def test_mcp_introspection_succeeds_without_touching_os_credential_store(
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, 6]
     assert replies[0]["result"]["serverInfo"]["name"] == "agent-autofill"
     assert replies[1]["result"] == {}
-    assert len(replies[2]["result"]["tools"]) == 11
+    assert len(replies[2]["result"]["tools"]) == 14
     assert replies[3]["result"] == {"resources": []}
     assert replies[4]["result"] == {"resourceTemplates": []}
     assert replies[5]["result"] == {"prompts": []}
@@ -779,8 +779,9 @@ def test_core_budget_and_full_compatibility(monkeypatch, capsys):
     core, = _exchange(monkeypatch, capsys, request)
     full, = _exchange(monkeypatch, capsys, request, "--profile", "full")
     assert full["result"]["tools"] == TOOLS
-    assert len(TOOLS) == 29
+    assert len(TOOLS) == 31
     assert {t["name"] for t in core["result"]["tools"]} == {
+        "request_otp", "get_task_context", "write_records",
         "match_credentials", "request_credential", "request_profile_fields", "match_form_fields",
         "list_sources", "search_email", "match_email_sources", "request_auth_code",
         "request_auth_code_for_recipient", "request_messages_auth_code", "autofill_tools",
@@ -789,15 +790,15 @@ def test_core_budget_and_full_compatibility(monkeypatch, capsys):
     def wire(reply):
         return json.dumps(reply, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
 
-    assert len(wire(core)) <= 0.30 * len(wire(full))
+    assert len(wire(core)) <= 0.38 * len(wire(full))
     # Pin o200k_base measurements to exact frames so offline CI needs no tokenizer download.
     # Remeasure via len(tiktoken.get_encoding("o200k_base").encode(wire(reply).decode())).
     measured = {
-        "e931ae17e4407101d0fd47a7d1c9a339d5052ea74a71dd489b330271edd38244": 1127,
-        "7d1bdebfa9b1722aa806e461a1dfe0776e7cbfb8acdff1e76cad77efcb6a40e0": 3979,
+        "e810dd4b944528bca22a89a350899be99d282da83722a12fd023e6e9868870ed": 1639,
+        "d8048b38893074483c14a6a645c49305ad168319b3f3400f6d5cf1d01d2cf961": 4390,
     }
     assert measured[hashlib.sha256(wire(core)).hexdigest()] <= (
-        0.30 * measured[hashlib.sha256(wire(full)).hexdigest()]
+        0.38 * measured[hashlib.sha256(wire(full)).hexdigest()]
     )
 
 

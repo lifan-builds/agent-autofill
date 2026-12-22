@@ -30,80 +30,14 @@ const VERIFICATION_LINK_TRAILING: &[char] = &[
     '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '\'',
 ];
 
-static OTP_SENDER_DOMAINS: LazyLock<HashMap<&'static str, &'static [&'static str]>> =
-    LazyLock::new(|| {
-        HashMap::from([
-            (
-                "accountscenter.facebook.com",
-                &["facebookmail.com", "email.meta.com", "account.meta.com"][..],
-            ),
-            ("airfrance.com", &["service-flyingblue.com"][..]),
-            ("auth.openai.com", &["tm.openai.com", "tm1.openai.com"][..]),
-            ("chatgpt.com", &["tm.openai.com", "tm1.openai.com"][..]),
-            ("empower-retirement.com", &["empower.com"][..]),
-            (
-                "facebook.com",
-                &["facebookmail.com", "email.meta.com", "account.meta.com"][..],
-            ),
-            ("flyingblue.com", &["service-flyingblue.com"][..]),
-            ("identity.airfranceklm.com", &["service-flyingblue.com"][..]),
-            ("jal.co.jp", &["jal.com"][..]),
-            ("jallogin.jal.co.jp", &["jal.com"][..]),
-            ("klm.com", &["service-flyingblue.com"][..]),
-            (
-                "m.facebook.com",
-                &["facebookmail.com", "email.meta.com", "account.meta.com"][..],
-            ),
-            (
-                "participant.empower-retirement.com",
-                &["empower.com", "empower-retirement.com"][..],
-            ),
-            ("www.airfrance.com", &["service-flyingblue.com"][..]),
-            (
-                "www.facebook.com",
-                &["facebookmail.com", "email.meta.com", "account.meta.com"][..],
-            ),
-            ("www.flyingblue.com", &["service-flyingblue.com"][..]),
-            ("www.jal.co.jp", &["jal.com"][..]),
-            ("www.jal.com", &["jal.com"][..]),
-            ("www.klm.com", &["service-flyingblue.com"][..]),
-            ("www121.jal.co.jp", &["jal.com"][..]),
-        ])
-    });
-
-static SMS_OTP_BRAND_ALIASES: LazyLock<HashMap<&'static str, &'static [&'static str]>> =
-    LazyLock::new(|| {
-        HashMap::from([
-            ("accounts.google.com", &["google"][..]),
-            ("amazon.com", &["amazon", "aws"][..]),
-            ("americanexpress.com", &["amex", "american express"][..]),
-            ("apple.com", &["apple", "icloud"][..]),
-            ("auth.openai.com", &["openai", "chatgpt"][..]),
-            ("aws.amazon.com", &["amazon", "aws"][..]),
-            ("bankofamerica.com", &["bank of america", "bofa"][..]),
-            ("capitalone.com", &["capital one"][..]),
-            ("chase.com", &["chase", "jpmorgan"][..]),
-            ("chatgpt.com", &["openai", "chatgpt"][..]),
-            ("citi.com", &["citi", "citibank"][..]),
-            ("citibank.com", &["citi", "citibank"][..]),
-            ("empower-retirement.com", &["empower", "empower retirement"][..]),
-            ("empower.com", &["empower", "empower retirement"][..]),
-            ("facebook.com", &["facebook", "meta"][..]),
-            ("fb.com", &["facebook", "meta"][..]),
-            ("google.com", &["google"][..]),
-            ("icloud.com", &["apple", "icloud"][..]),
-            ("instagram.com", &["instagram", "meta"][..]),
-            ("live.com", &["microsoft"][..]),
-            ("microsoft.com", &["microsoft"][..]),
-            ("microsoftonline.com", &["microsoft"][..]),
-            ("office.com", &["microsoft"][..]),
-            ("openai.com", &["openai", "chatgpt"][..]),
-            ("paypal.com", &["paypal"][..]),
-            ("twitter.com", &["twitter"][..]),
-            ("wellsfargo.com", &["wells fargo"][..]),
-            ("x.com", &["twitter"][..]),
-        ])
-    });
+#[derive(serde::Deserialize)]
+struct Aliases {
+    sender_domains: HashMap<String, Vec<String>>,
+    brands: HashMap<String, Vec<String>>,
+}
+static ALIASES: LazyLock<Aliases> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../agent_autofill/otp_aliases.json")).unwrap()
+});
 
 const SMS_OTP_BRAND_STOPWORDS: &[&str] = &[
     "and", "app", "auth", "code", "com", "for", "login", "mail", "net", "not", "one", "org", "otp",
@@ -423,6 +357,10 @@ fn extract_header_addresses(sender: &str) -> Vec<String> {
 }
 
 pub fn otp_sender_matches(sender: &str, target_origin: &str) -> bool {
+    sender_matches(sender, target_origin, &[])
+}
+
+fn sender_matches(sender: &str, target_origin: &str, learned: &[String]) -> bool {
     let addresses = extract_header_addresses(sender);
     if addresses.len() != 1 {
         return false;
@@ -436,12 +374,12 @@ pub fn otp_sender_matches(sender: &str, target_origin: &str) -> bool {
     let Ok(host) = origin_hostname(target_origin) else {
         return false;
     };
-    if domain == host {
+    if domain == host || learned.contains(&domain) {
         return true;
     }
-    OTP_SENDER_DOMAINS
+    ALIASES.sender_domains
         .get(host.as_str())
-        .is_some_and(|aliases| aliases.contains(&domain.as_str()))
+        .is_some_and(|aliases| aliases.contains(&domain))
 }
 
 pub fn extract_webotp_bindings(body: &str) -> Vec<(String, String)> {
@@ -458,6 +396,10 @@ pub fn extract_webotp_bindings(body: &str) -> Vec<(String, String)> {
 }
 
 pub fn messages_otp_matches_target(sender: &str, body: &str, target_origin: &str) -> bool {
+    sms_matches(sender, body, target_origin, &[])
+}
+
+fn sms_matches(sender: &str, body: &str, target_origin: &str, learned: &[String]) -> bool {
     let Ok(host) = origin_hostname(target_origin) else {
         return false;
     };
@@ -467,15 +409,15 @@ pub fn messages_otp_matches_target(sender: &str, body: &str, target_origin: &str
     if let Some(ref rd) = reg_domain {
         allowed_domains.insert(rd.clone());
     }
-    if let Some(aliases) = OTP_SENDER_DOMAINS.get(host.as_str()) {
-        for a in *aliases {
+    if let Some(aliases) = ALIASES.sender_domains.get(host.as_str()) {
+        for a in aliases {
             allowed_domains.insert((*a).to_string());
         }
     }
     if let Some(ref rd) = reg_domain
-        && let Some(aliases) = OTP_SENDER_DOMAINS.get(rd.as_str())
+        && let Some(aliases) = ALIASES.sender_domains.get(rd.as_str())
     {
-        for a in *aliases {
+        for a in aliases {
             allowed_domains.insert((*a).to_string());
         }
     }
@@ -528,15 +470,15 @@ pub fn messages_otp_matches_target(sender: &str, body: &str, target_origin: &str
         }
     }
 
-    let mut keywords: HashSet<String> = HashSet::new();
-    if let Some(aliases) = SMS_OTP_BRAND_ALIASES.get(host.as_str()) {
-        for a in *aliases {
+    let mut keywords: HashSet<String> = learned.iter().cloned().collect();
+    if let Some(aliases) = ALIASES.brands.get(host.as_str()) {
+        for a in aliases {
             keywords.insert((*a).to_string());
         }
     }
     if let Some(ref rd) = reg_domain {
-        if let Some(aliases) = SMS_OTP_BRAND_ALIASES.get(rd.as_str()) {
-            for a in *aliases {
+        if let Some(aliases) = ALIASES.brands.get(rd.as_str()) {
+            for a in aliases {
                 keywords.insert((*a).to_string());
             }
         }
@@ -684,6 +626,7 @@ fn select_email_auth_code(
     account_id: &str,
     target_origin: Option<&str>,
     max_age_seconds: i64,
+    domains: &[String],
 ) -> Result<Option<(EmailMessage, String)>, BrokerError> {
     let now = Utc::now();
     let max_age = chrono::Duration::seconds(max_age_seconds);
@@ -708,7 +651,7 @@ fn select_email_auth_code(
         if codes.is_empty() {
             continue;
         }
-        if target_origin.is_some_and(|target| !otp_sender_matches(&m.sender, target)) {
+        if target_origin.is_some_and(|target| !sender_matches(&m.sender, target, domains)) {
             unmatched = unmatched || age <= max_age;
             continue;
         }
@@ -755,7 +698,192 @@ fn select_email_auth_code(
     Ok(Some((msg, code)))
 }
 
+fn poll_with<T>(
+    wait: u64,
+    clock: impl Fn() -> u64,
+    sleep: impl Fn(u64),
+    mut attempt: impl FnMut() -> Result<T, BrokerError>,
+) -> Result<T, BrokerError> {
+    let mut elapsed = 0;
+    for step in [1, 2, 4, 7, 11, 16, 22, 29, 30] {
+        let result = attempt();
+        if !matches!(&result,Err(BrokerError::AuthCode{reason,..}) if reason=="otp_not_found") {
+            return result;
+        }
+        let used = elapsed.max(clock());
+        if used >= wait {
+            return result;
+        }
+        let delay = (step.min(wait) - elapsed).min(wait - used);
+        sleep(delay);
+        elapsed += delay;
+    }
+    attempt()
+}
+
 impl Broker {
+    fn learned(&self, target: Option<&str>, kind: &str) -> Result<Vec<String>, BrokerError> {
+        let Some(origin) = target else {
+            return Ok(Vec::new());
+        };
+        let row = self.store.get("otp-sender-alias", &sha256_hex(origin))?;
+        Ok(crate::scope::value_string_vec(
+            row.as_ref().and_then(|v| v.get(kind)),
+        ))
+    }
+
+    fn poll(
+        &self,
+        params: &Map<String, Value>,
+        mut attempt: impl FnMut() -> Result<Value, BrokerError>,
+    ) -> Result<Value, BrokerError> {
+        let wait = match params.get("wait_seconds") {
+            None => 15,
+            Some(v) => v
+                .as_i64()
+                .ok_or_else(|| BrokerError::Invalid("wait_seconds must be an integer".into()))?
+                .clamp(0, 30) as u64,
+        };
+        let fp = self.store.connection_fingerprint()?;
+        let start = std::time::Instant::now();
+        poll_with(
+            wait,
+            || start.elapsed().as_secs(),
+            |s| std::thread::sleep(std::time::Duration::from_secs(s)),
+            || {
+                if self.store.connection_fingerprint()? != fp {
+                    return Err(BrokerError::Invalid(
+                        "Source changed during authentication".into(),
+                    ));
+                }
+                attempt()
+            },
+        )
+    }
+
+    pub fn request_otp(
+        &self,
+        agent: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, BrokerError> {
+        let delivery = crate::handles::Delivery::parse(params)?;
+        let origin = crate::scope::normalize_origin(params.get("target_origin"), "target_origin")?;
+        let purpose = normal_text(params.get("purpose"), "purpose", true, true)?;
+        let channels: Vec<String> = match params.get("channels") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| BrokerError::Invalid("invalid OTP channels".into()))?,
+            None => ["totp", "messages", "email"].map(String::from).to_vec(),
+        };
+        if channels.is_empty()
+            || channels
+                .iter()
+                .any(|c| !matches!(c.as_str(), "totp" | "messages" | "email"))
+        {
+            return Err(BrokerError::Invalid("invalid OTP channels".into()));
+        }
+        let recipient = params.get("recipient").filter(|v| !v.is_null());
+        if recipient.is_some() {
+            normal_text(recipient, "recipient", true, true)?;
+        }
+        let mut options = json!({"target_origin":origin,"purpose":purpose});
+        if channels.iter().any(|c| c == "totp") {
+            let matches = self.match_credentials(
+                Some(&options["target_origin"]),
+                None,
+                Some(&json!(100)),
+                None,
+            )?;
+            let mut ids = matches.iter().filter(|m| {
+                m["has_totp"] == true
+                    && recipient.is_none_or(|v| {
+                        v.as_str().is_some_and(|s| {
+                            s.eq_ignore_ascii_case(m["username"].as_str().unwrap_or_default())
+                        })
+                    })
+            });
+            if let Some(row) = ids.next() {
+                if ids.next().is_some() {
+                    return Err(BrokerError::auth_code(
+                        "otp_ambiguous",
+                        "Multiple TOTP credentials",
+                        "Select a credential",
+                    ));
+                }
+                let mut args = params.clone();
+                args.insert("credential_id".into(), row["credential_id"].clone());
+                return self.request_totp_code(agent, &args);
+            }
+        }
+        let mut selected = Vec::new();
+        for c in &channels {
+            match c.as_str() {
+                "messages"
+                    if !self.message_adapters.is_empty() || !self.memory_texts.is_empty() =>
+                {
+                    options["source_id"] = json!(self.resolve_messages_source(None)?.0);
+                    if !selected.contains(&"messages") {
+                        selected.push("messages")
+                    }
+                }
+                "email" if !self.email_adapters.is_empty() || !self.memory_emails.is_empty() => {
+                    let accounts: HashSet<_> = self
+                        .email_adapters
+                        .keys()
+                        .chain(self.memory_emails.keys())
+                        .collect();
+                    if recipient.is_some() {
+                        options["account_id"] = json!(self.resolve_email_account(recipient)?);
+                    } else if accounts.len() == 1 {
+                        options["account_id"] = json!(accounts.into_iter().next().unwrap());
+                    } else {
+                        continue;
+                    }
+                    if !selected.contains(&"email") {
+                        selected.push("email")
+                    }
+                }
+                _ => {}
+            }
+        }
+        if selected.is_empty() {
+            return Err(BrokerError::Invalid(
+                "No unique OTP source. Specify recipient or credential.".into(),
+            ));
+        }
+        let args = options.as_object().unwrap();
+        let result = self.poll(params, || {
+            let mut mismatch = None;
+            let mut missing = false;
+            for channel in &selected {
+                let result = if *channel == "messages" {
+                    self.messages_once(agent, args)
+                } else {
+                    self.email_once(agent, args)
+                };
+                match result {
+                    Err(BrokerError::AuthCode { ref reason, .. }) if reason == "otp_not_found" => {
+                        missing = true
+                    }
+                    Err(BrokerError::AuthCode { ref reason, .. })
+                        if reason == "otp_service_mismatch" =>
+                    {
+                        mismatch = Some(result)
+                    }
+                    _ => return result,
+                }
+            }
+            if !missing && let Some(error) = mismatch {
+                return error;
+            }
+            Err(BrokerError::auth_code(
+                "otp_not_found",
+                "No recent code found",
+                "Check delivery on the site",
+            ))
+        })?;
+        delivery.finish(self, result)
+    }
+
     fn ensure_email_source(&self, account_id: &str) -> Result<Option<Arc<dyn EmailAdapter>>, BrokerError> {
         if self.removed_email_sources.contains(account_id) {
             return Err(BrokerError::Invalid(
@@ -1015,6 +1143,15 @@ impl Broker {
         agent_id: &str,
         params: &Map<String, Value>,
     ) -> Result<Value, BrokerError> {
+        let delivery = crate::handles::Delivery::parse(params)?;
+        delivery.finish(self, self.poll(params, || self.email_once(agent_id, params))?)
+    }
+
+    fn email_once(
+        &self,
+        agent_id: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, BrokerError> {
         let account_id = params
             .get("account_id")
             .and_then(Value::as_str)
@@ -1048,7 +1185,7 @@ impl Broker {
                 };
                 forwarded.insert("origin_policy".into(), mapped);
             }
-            return self.request_messages_auth_code(agent_id, &forwarded);
+            return self.messages_once(agent_id, &forwarded);
         }
 
         let origin_policy = normalize_otp_origin_policy(params.get("origin_policy"))?;
@@ -1078,43 +1215,23 @@ impl Broker {
             ));
         }
 
-        let authorize = || {
-            self.authorized(
-                agent_id,
-                "email.otp",
-                account_id,
-                normalized_target.as_deref(),
-                normalized_purpose.as_deref(),
-            )
-        };
-        authorize()?;
-        self.store.purge_legacy_otp_markers()?;
+        self.authorized(
+            agent_id, "email.otp", account_id,
+            normalized_target.as_deref(), normalized_purpose.as_deref(),
+        )?;
         let adapter = self.ensure_email_source(account_id)?;
         let lookback = (max_age_seconds * 2).clamp(900, 3600);
-        let sender_target = normalized_target
-            .as_deref()
-            .filter(|_| origin_policy == "target-origin");
-        let check_mailbox = || {
-            let messages = match &adapter {
-                Some(ad) => ad.recent(lookback)?,
-                None => self.memory_emails.get(account_id).cloned().unwrap_or_default(),
-            };
-            select_email_auth_code(messages, account_id, sender_target, max_age_seconds)
+        let target = normalized_target.as_deref().filter(|_| origin_policy == "target-origin");
+        let messages = match &adapter {
+            Some(ad) => ad.recent(lookback)?,
+            None => self.memory_emails.get(account_id).cloned().unwrap_or_default(),
         };
-        let (msg, code) = match check_mailbox()? {
-            Some(found) => found,
-            None => {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                authorize()?;
-                check_mailbox()?.ok_or_else(|| {
-                    BrokerError::auth_code(
-                        "otp_not_found",
-                        "No authentication code was found after one recheck",
-                        "Stop checking this request. Ask the user to verify delivery on the original site",
-                    )
-                })?
-            }
-        };
+        let domains = self.learned(target,"sender_domains")?;
+        let (msg, code) = select_email_auth_code(messages, account_id, target, max_age_seconds, &domains)?
+            .ok_or_else(|| BrokerError::auth_code(
+                "otp_not_found", "No authentication code was found within the wait window",
+                "Stop checking this request. Ask the user to verify delivery on the original site",
+            ))?;
         let used_key = sha256_hex(&format!("{account_id}\0{}", msg.message_id));
         if !self
             .store
@@ -1168,6 +1285,10 @@ impl Broker {
         agent_id: &str,
         params: &Map<String, Value>,
     ) -> Result<Value, BrokerError> {
+        self.poll(params, || self.link_once(agent_id, params))
+    }
+
+    fn link_once(&self, agent_id: &str, params: &Map<String, Value>) -> Result<Value, BrokerError> {
         let target_raw = params
             .get("target_origin")
             .and_then(Value::as_str)
@@ -1188,7 +1309,6 @@ impl Broker {
         )?;
         self.store.purge_legacy_otp_markers()?;
         let adapter = self.ensure_email_source(&account_id)?;
-        let now = Utc::now();
         let messages: Vec<EmailMessage> = if let Some(ad) = adapter {
             ad.recent(max_age_seconds)?
         } else {
@@ -1198,8 +1318,15 @@ impl Broker {
                 .unwrap_or_default()
         };
 
+        let now = Utc::now();
         let mut candidates: Vec<(EmailMessage, String)> = Vec::new();
         for message in messages {
+            if message.account_id != account_id {
+                return Err(BrokerError::Invalid(
+                    "Email message belongs to a different mailbox".into(),
+                ));
+            }
+            let mut seen = HashSet::new();
             let Some(received_at) = message_received_at(message.received_at.as_deref()) else {
                 continue;
             };
@@ -1210,7 +1337,8 @@ impl Broker {
             let text = format!("{} {} {}", message.sender, message.subject, message.body);
             for m in RE_VERIFICATION_LINK.find_iter(&text) {
                 let link = m.as_str().trim_end_matches(VERIFICATION_LINK_TRAILING);
-                if let Ok(link_origin) = normalize_origin_str(link, "verification link")
+                if seen.insert(link)
+                    && let Ok(link_origin) = normalize_origin_str(link, "verification link")
                     && origin_matches(Some(&link_origin), Some(&target))
                 {
                     candidates.push((message.clone(), link.to_string()));
@@ -1218,6 +1346,29 @@ impl Broker {
             }
         }
 
+        if candidates.len() > 1 {
+            let narrowed: Vec<_> = candidates.iter().filter(|(_,link)| {
+                Url::parse(link).is_ok_and(|url| {
+                    static AUTH_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+                        r"(?i)(?:^|[/_.-])(?:verify|verification|confirm|confirmation|activate|activation|auth|login|log-in|signin|sign-in|magic|session|callback|sso|oauth|token|reset|invite|accept|approve|challenge|register|signup|sign-up|validate|redeem)(?:$|[/_.-])"
+                    ).unwrap());
+                    static AUTH_QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+                        r"(?i)(?:^|&)(?:token|code|signature|sig|expires|key|nonce|oobcode|ticket|hash|secret|auth|jwt|session|verify|confirm|magic|state)="
+                    ).unwrap());
+                    AUTH_PATH.is_match(url.path()) || AUTH_QUERY.is_match(url.query().unwrap_or_default())
+                })
+            }).cloned().collect();
+            if narrowed.len() == 1 {
+                candidates = narrowed;
+            }
+        }
+        if candidates.is_empty() {
+            return Err(BrokerError::auth_code(
+                "otp_not_found",
+                "no unambiguous recent verification link associated with target origin",
+                "Check delivery on the site",
+            ));
+        }
         if candidates.len() != 1 {
             return Err(BrokerError::Invalid(
                 "no unambiguous recent verification link associated with target origin".into(),
@@ -1331,6 +1482,15 @@ impl Broker {
         agent_id: &str,
         params: &Map<String, Value>,
     ) -> Result<Value, BrokerError> {
+        let delivery = crate::handles::Delivery::parse(params)?;
+        delivery.finish(self, self.poll(params, || self.messages_once(agent_id, params))?)
+    }
+
+    fn messages_once(
+        &self,
+        agent_id: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, BrokerError> {
         let policy = normalize_messages_otp_origin_policy(params.get("origin_policy"))?;
         let max_age_seconds = parse_max_age_seconds(params.get("max_age_seconds"))?;
         let normalized_target = match params.get("target_origin") {
@@ -1366,6 +1526,7 @@ impl Broker {
             ));
         }
 
+        let brands = self.learned(normalized_target.as_deref(), "brands")?;
         let source_id_opt = match params.get("source_id") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.as_str()),
@@ -1444,10 +1605,11 @@ impl Broker {
                 continue;
             }
             if policy == "target-origin"
-                && !messages_otp_matches_target(
+                && !sms_matches(
                     &m.sender,
                     &m.body,
                     normalized_target.as_deref().unwrap_or(""),
+                    &brands,
                 )
             {
                 unmatched = unmatched || age <= max_age_seconds as f64;
@@ -1681,7 +1843,38 @@ impl Broker {
 
 #[cfg(test)]
 mod tests {
-    use super::{messages_otp_matches_target, otp_sender_matches};
+    use super::{messages_otp_matches_target, otp_sender_matches, poll_with, BrokerError};
+
+    #[test]
+    fn polling_uses_one_deadline_and_stops_on_terminal_results() {
+        for delay in [3, 8, 18, 31] {
+            let seconds = std::cell::Cell::new(0);
+            let mut reads = Vec::new();
+            let outcome = poll_with(
+                30,
+                || seconds.get(),
+                |t| seconds.set(seconds.get() + t),
+                || {
+                    reads.push(seconds.get());
+                    if seconds.get() < delay {
+                        Err(BrokerError::auth_code("otp_not_found", "missing", "stop"))
+                    } else {
+                        Ok(seconds.get())
+                    }
+                },
+            );
+            assert_eq!(
+                outcome.ok(),
+                match delay {
+                    3 => Some(4),
+                    8 => Some(11),
+                    18 => Some(22),
+                    _ => None,
+                }
+            );
+            assert_eq!(reads, [0, 1, 2, 4, 7, 11, 16, 22, 29, 30][..reads.len()]);
+        }
+    }
 
     #[test]
     fn jal_origins_match_jal_com_sender() {

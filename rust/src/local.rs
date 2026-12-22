@@ -101,16 +101,25 @@ pub fn connect_service(
     let service = normalize_service_name(service_name)?;
     let path = default_database_path(database_path);
     let provider = keyring.unwrap_or_else(|| Arc::new(KeyringProvider::system()));
+    let key_name = database_key_name(&path);
+    let store = Store::open_with_provider(&path, &provider, &key_name)?;
+    let broker = Broker::new(store)?;
+
+    pair_service(service, path, provider, broker)
+}
+
+pub(crate) fn pair_service(
+    service: String,
+    path: PathBuf,
+    provider: Arc<KeyringProvider>,
+    broker: Broker,
+) -> Result<LocalConnection, BrokerError> {
     let agent_id = format!("service:{service}");
     let secret_name = token_secret_name(&path, &service);
     let lock_suffix = secret_name.rsplit(':').next().unwrap_or("service");
     let lock_filename = format!("service-{lock_suffix}.lock");
 
     let _lock = acquire_lock_file(&lock_filename)?;
-    let key_name = database_key_name(&path);
-    let store = Store::open_with_provider(&path, &provider, &key_name)?;
-    let broker = Broker::new(store)?;
-
     let raw = provider.get_secret(&secret_name)?;
     let token = match raw {
         Some(bytes) => {

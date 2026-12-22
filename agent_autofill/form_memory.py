@@ -380,6 +380,12 @@ def match_form_fields(
             "normalized_label": normalized,
             "required": bool(raw.get("required", False)),
         }
+        if ("webauthn" in str(raw.get("autocomplete", "")).lower().split()
+                or raw.get("webauthn") is True or "passkey" in normalized.split()):
+            base["passkey_handoff"] = {
+                "detected": True, "action": "Use Touch ID or the system passkey prompt",
+                **({"trigger_uid": uid} if uid else {}),
+            }
         locator_hints = _locator_hints(raw)
         if locator_hints:
             base["locator_hints"] = locator_hints

@@ -1,0 +1,207 @@
+{
+  "brands": {
+    "accounts.google.com": [
+      "google"
+    ],
+    "airfrance.com": [
+      "air france"
+    ],
+    "amazon.com": [
+      "amazon",
+      "aws"
+    ],
+    "americanexpress.com": [
+      "american express",
+      "amex"
+    ],
+    "apple.com": [
+      "apple",
+      "icloud"
+    ],
+    "att.com": [
+      "at&t"
+    ],
+    "auth.openai.com": [
+      "chatgpt",
+      "openai"
+    ],
+    "aws.amazon.com": [
+      "amazon",
+      "aws"
+    ],
+    "bankofamerica.com": [
+      "bank of america",
+      "bofa"
+    ],
+    "capitalone.com": [
+      "capital one"
+    ],
+    "chase.com": [
+      "chase",
+      "jpmorgan"
+    ],
+    "chatgpt.com": [
+      "chatgpt",
+      "openai"
+    ],
+    "citi.com": [
+      "citi",
+      "citibank"
+    ],
+    "citibank.com": [
+      "citi",
+      "citibank"
+    ],
+    "empower-retirement.com": [
+      "empower",
+      "empower retirement"
+    ],
+    "empower.com": [
+      "empower",
+      "empower retirement"
+    ],
+    "facebook.com": [
+      "facebook",
+      "meta"
+    ],
+    "fb.com": [
+      "facebook",
+      "meta"
+    ],
+    "flyingblue.com": [
+      "flying blue"
+    ],
+    "google.com": [
+      "google"
+    ],
+    "icloud.com": [
+      "apple",
+      "icloud"
+    ],
+    "instagram.com": [
+      "instagram",
+      "meta"
+    ],
+    "jal.co.jp": [
+      "jal",
+      "japan airlines"
+    ],
+    "kaiserpermanente.org": [
+      "kaiser permanente"
+    ],
+    "kp.org": [
+      "kaiser permanente"
+    ],
+    "live.com": [
+      "microsoft"
+    ],
+    "microsoft.com": [
+      "microsoft"
+    ],
+    "microsoftonline.com": [
+      "microsoft"
+    ],
+    "office.com": [
+      "microsoft"
+    ],
+    "openai.com": [
+      "chatgpt",
+      "openai"
+    ],
+    "paypal.com": [
+      "paypal"
+    ],
+    "t-mobile.com": [
+      "t mobile",
+      "t-mobile"
+    ],
+    "twitter.com": [
+      "twitter"
+    ],
+    "uhc.com": [
+      "unitedhealthcare"
+    ],
+    "verizon.com": [
+      "verizon"
+    ],
+    "wellsfargo.com": [
+      "wells fargo"
+    ],
+    "x.com": [
+      "twitter"
+    ]
+  },
+  "sender_domains": {
+    "accountscenter.facebook.com": [
+      "account.meta.com",
+      "email.meta.com",
+      "facebookmail.com"
+    ],
+    "airfrance.com": [
+      "service-flyingblue.com"
+    ],
+    "auth.openai.com": [
+      "tm.openai.com",
+      "tm1.openai.com"
+    ],
+    "chatgpt.com": [
+      "tm.openai.com",
+      "tm1.openai.com"
+    ],
+    "empower-retirement.com": [
+      "empower.com"
+    ],
+    "facebook.com": [
+      "account.meta.com",
+      "email.meta.com",
+      "facebookmail.com"
+    ],
+    "flyingblue.com": [
+      "service-flyingblue.com"
+    ],
+    "identity.airfranceklm.com": [
+      "service-flyingblue.com"
+    ],
+    "jal.co.jp": [
+      "jal.com"
+    ],
+    "jallogin.jal.co.jp": [
+      "jal.com"
+    ],
+    "klm.com": [
+      "service-flyingblue.com"
+    ],
+    "m.facebook.com": [
+      "account.meta.com",
+      "email.meta.com",
+      "facebookmail.com"
+    ],
+    "participant.empower-retirement.com": [
+      "empower-retirement.com",
+      "empower.com"
+    ],
+    "www.airfrance.com": [
+      "service-flyingblue.com"
+    ],
+    "www.facebook.com": [
+      "account.meta.com",
+      "email.meta.com",
+      "facebookmail.com"
+    ],
+    "www.flyingblue.com": [
+      "service-flyingblue.com"
+    ],
+    "www.jal.co.jp": [
+      "jal.com"
+    ],
+    "www.jal.com": [
+      "jal.com"
+    ],
+    "www.klm.com": [
+      "service-flyingblue.com"
+    ],
+    "www121.jal.co.jp": [
+      "jal.com"
+    ]
+  }
+}
