@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.5
+
+- The setup guide, Agent Inbox and interactive demo bring the next action
+  into view on smaller screens. Profile review shows each proposed change
+  alongside its previous meaning before you save.
+- The Chrome popup groups the active site and bridge status above the request
+  picker. Use the arrow keys to highlight a request, press Enter to select it,
+  then choose **Fill selected login**. Long account names wrap in the picker.
+- This release also includes the shared local broker, single-use FMU handoffs,
+  adaptive verification code polling and support for time-based one-time passwords.
+
 ## 0.3.4
 
 ### First run and permissions

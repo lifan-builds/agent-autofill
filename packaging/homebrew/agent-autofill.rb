@@ -3,8 +3,7 @@
 class AgentAutofill < Formula
   desc "Local-first personal information broker and MCP server for AI agents (native Rust)"
   homepage "https://github.com/lifan-builds/agent-autofill"
-  url "https://files.pythonhosted.org/packages/7d/87/06223be5c6c8a5508c9ef366f6ec2d61d888f01099d52f482e7369600cf3/agent_autofill-0.3.4.tar.gz"
-  sha256 "5ccb41dc0302a9ac23de7fbb1ef297012e99d3aa9ee5da8791e72b459db924ae"
+  url "https://github.com/lifan-builds/agent-autofill/archive/refs/tags/v0.3.5.tar.gz"
   license "AGPL-3.0-only"
   head "https://github.com/lifan-builds/agent-autofill.git", branch: "main"
 
