@@ -16,7 +16,7 @@ from pathlib import Path
 from subprocess import DEVNULL, SubprocessError, run
 from typing import Any
 
-from . import __version__
+from . import __version__, signing
 from .plugin_setup import (
     SKILL_NAMES,
     install_antigravity_plugin,
@@ -92,6 +92,9 @@ def _upgrade_steps(kind: str) -> list[tuple[str, list[str]]]:
             steps.append(("uv_sync", ["uv", "--directory", root, "sync"]))
         else:
             steps.append(("pip_sync", [sys.executable, "-m", "pip", "install", "-e", root]))
+        if (sys.platform == "darwin" and signing.configured()
+                and signing.install_path().is_file() and not signing.install_path().is_symlink()):
+            steps.append(("native_install", [str(REPO_ROOT / "scripts/build-rust.sh"), "--install"]))
         return steps
     if kind == "uvx":
         return [

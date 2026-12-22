@@ -312,6 +312,17 @@ pub fn build_status_snapshot(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    let installation = json!({
+        "runtime": "rust",
+        "version": PACKAGE_VERSION,
+        "executable": exe_path,
+    });
+    #[cfg(target_os = "macos")]
+    let installation = {
+        let mut info = installation;
+        info["native_signing"] = crate::signing::inspect(std::path::Path::new(&exe_path));
+        info
+    };
     let open_result = Store::open_with_provider(&path, &provider, &key_name).and_then(Broker::new);
     match open_result {
         Err(err) => {
@@ -348,11 +359,7 @@ pub fn build_status_snapshot(
             Ok(json!({
                 "status": "needs-attention",
                 "task": task,
-                "installation": {
-                    "runtime": "rust",
-                    "version": PACKAGE_VERSION,
-                    "executable": exe_path,
-                },
+                "installation": installation,
                 "broker": {
                     "status": "unavailable",
                     "summary": "The encrypted local broker could not be opened",
@@ -516,11 +523,7 @@ pub fn build_status_snapshot(
 
             Ok(json!({
                 "task": task,
-                "installation": {
-                    "runtime": "rust",
-                    "version": PACKAGE_VERSION,
-                    "executable": exe_path,
-                },
+                "installation": installation,
                 "readiness_scope": "Local prerequisites only; the task still needs authorized access",
                 "status": status,
                 "next_action": next_action,
@@ -601,6 +604,9 @@ fn print_status_human(snapshot: &Value, title: &str) {
             inst.get("runtime").and_then(Value::as_str).unwrap_or("rust"),
             inst.get("version").and_then(Value::as_str).unwrap_or(PACKAGE_VERSION)
         );
+        if let Some(summary) = inst.get("native_signing").and_then(|s| s["summary"].as_str()) {
+            println!("Native signing: {summary}");
+        }
     }
     println!(
         "Next action: {}",
@@ -683,8 +689,8 @@ fn read_existing_item(backend: &dyn crate::keychain::KeychainBackend) -> Result<
         Ok(_) => Err("Existing vault item missing or empty. Nothing was created."),
         Err(err) => match err.os_status {
             Some(-128) => Err("Keychain request cancelled."),
-            Some(-25293) => Err("Keychain access denied. Check the requesting executable."),
-            Some(-25308) => Err("Keychain interaction unavailable."),
+            Some(-25293) => Err("Keychain access denied (-25293). Check the requesting executable."),
+            Some(-25308) => Err("Keychain interaction unavailable (-25308)."),
             _ => Err("Could not read the existing Keychain item."),
         },
     }
@@ -811,6 +817,8 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                     eprintln!("error: Cannot identify this executable. No read attempted.");
                     return 1;
                 };
+                let signing = crate::signing::inspect(&path);
+                eprintln!("Native signing: {}", signing["summary"].as_str().unwrap_or_default());
                 authorize_keychain(&crate::keychain::MacOsKeychain, || {
                     verify_in_fresh_process(&path, &original)
                 })

@@ -212,15 +212,19 @@ impl KeychainBackend for MacOsKeychain {
     ) -> Result<Option<Zeroizing<String>>, CredentialStoreError> {
         use security_framework::passwords::get_generic_password;
         Self::ensure_default_keychain()?;
-        match get_generic_password(service, account) {
+        let data = if crate::local_keychain::configured(service, account) {
+            crate::local_keychain::read()
+        } else {
+            get_generic_password(service, account).map_err(|e| e.code())
+        };
+        match data {
             Ok(raw_bytes) => {
                 let raw = Zeroizing::new(raw_bytes);
                 let text = String::from_utf8(raw.to_vec())
                     .map_err(|_| CredentialStoreError::generic())?;
                 Ok(Some(Zeroizing::new(text)))
             }
-            Err(err) => {
-                let code = err.code();
+            Err(code) => {
                 if code == -25300 {
                     // errSecItemNotFound
                     return Ok(None);
@@ -238,6 +242,10 @@ impl KeychainBackend for MacOsKeychain {
     ) -> Result<(), CredentialStoreError> {
         use security_framework::passwords::set_generic_password;
         Self::ensure_default_keychain()?;
+        if crate::local_keychain::configured(service, account) {
+            return crate::local_keychain::write(password)
+                .map_err(CredentialStoreError::from_macos_status);
+        }
         set_generic_password(service, account, password.as_bytes())
             .map_err(|err| CredentialStoreError::from_macos_status(err.code()))
     }

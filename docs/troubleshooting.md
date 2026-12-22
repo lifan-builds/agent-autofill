@@ -23,9 +23,18 @@ prompt:
 ```
 
 If you already chose **Always Allow** and the check fails, stop. Repeating
-authorization can cause more prompts. Review whether macOS permits this exact
-build to read the item. Python permission does not transfer to Rust, and
-rebuilding can change an ad hoc signature.
+authorization can cause more prompts. Check `agent-autofill-rs doctor` for
+the executable and signing state. An ad-hoc signature identifies a single
+build by its code hash. A rebuild changes the hash. A local certificate
+alone can still leave the login Keychain tied to that hash.
+
+For a current native broker, run `agent-autofill setup-signing --binary
+/absolute/path/to/agent-autofill-rs` once. For an older broker, follow the
+[source install instructions](../rust/README.md#macos-install-and-upgrades).
+The locally signed broker and its fixed `agent-autofill-keychain` client
+check each other's certificate and app identifier. Only that client requests
+the consolidated vault item for local builds. Python has its own Keychain
+permissions. A signature alone cannot establish that consent was granted.
 
 For first-time consent only, run the same executable with `authorize-keychain`
 in Terminal when you are ready for a system prompt. Check the app and item.
@@ -35,7 +44,7 @@ After one successful read, the command starts the same executable with
 in this session. Cancellation, denial, a missing item or an unverified check
 returns nonzero.
 
-Both commands read only the existing `agent-autofill` / `vault:v1` item and
+Both Keychain commands read only the existing `agent-autofill` / `vault:v1` item and
 print only status. Neither opens the database nor tests mail access.
 
 For the Python CLI, read the failure category before changing settings:

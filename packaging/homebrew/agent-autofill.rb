@@ -14,13 +14,30 @@ class AgentAutofill < Formula
     cd "rust" do
       system "cargo", "install", *std_cargo_args
     end
+    libexec.install "agent_autofill/signing.py" if OS.mac? && File.exist?("agent_autofill/signing.py")
+  end
+
+  def post_install
+    return unless OS.mac?
+
+    # Personal signing keys belong on the user's Mac, never in a bottle.
+    if (libexec/"signing.py").exist?
+      system "/usr/bin/python3", libexec/"signing.py", bin/"agent-autofill-rs"
+    elsif (Pathname.new(Dir.home)/".agent-autofill/signing").exist? || ENV["AGENT_AUTOFILL_CODESIGN_IDENTITY"]
+      # The 0.3.5 sdist predates the standalone installer.
+      system "agent-autofill", "sign-binary", "--binary", bin/"agent-autofill-rs"
+    end
   end
 
   def caveats
     <<~EOS
       `agent-autofill-rs` reads your existing SQLite Fernet vault (~/.agent-autofill.sqlite3)
       and macOS Keychain (`vault:v1`, Gmail/IMAP OAuth refresh tokens, and local service tokens)
-      with zero migration required.
+      using the same vault format.
+
+      On macOS run `agent-autofill setup-signing --binary #{opt_bin}/agent-autofill-rs`
+      before the first `#{opt_bin}/agent-autofill-rs authorize-keychain`.
+      Use the Python CLI from the same release. Upgrades reuse your signing certificate.
 
       MCP server (14 Core tools, 31 with --profile full).
       Binding a service adds saved_sign_in_status (15 Core, 32 Full):

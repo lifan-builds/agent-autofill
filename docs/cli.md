@@ -161,6 +161,13 @@ release. Normal CLI and MCP startup work offline. Run
 or add `--no-setup` to skip the refresh. For Homebrew, run
 `brew upgrade agent-autofill`. Restart your MCP server after upgrading.
 
+On macOS, [set up native signing](../rust/README.md#macos-install-and-upgrades)
+before granting persistent Keychain access. A Git checkout's `agent-autofill update`
+rebuilds an existing configured local broker. Python package upgrades leave
+the separate native executable in place. Homebrew signs after installation
+using your configured identity. The 0.3.5 archive predates local Keychain
+support, so use a source build or Homebrew HEAD until the next release.
+
 Profile, credential, and financial metadata lists accept `--offset` and
 `--limit` (up to 100 per page). Continue at offset 100, 200, and so on until an
 empty page. `doctor` inventory counts cover all saved records.

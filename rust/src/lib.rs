@@ -16,6 +16,8 @@ pub mod form_classify;
 pub mod form_memory;
 pub mod handles;
 pub mod keychain;
+#[cfg(target_os = "macos")]
+mod local_keychain;
 pub mod local;
 pub mod mcp;
 pub mod messages_adapter;
@@ -24,6 +26,8 @@ pub mod peer_auth;
 mod saved_sign_in;
 pub mod scope;
 pub mod secrets;
+#[cfg(any(target_os = "macos", test))]
+mod signing;
 pub mod storage;
 mod telemetry;
 pub mod totp;

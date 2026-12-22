@@ -506,6 +506,16 @@ def _interactive_profile(broker: Broker, args: argparse.Namespace) -> bool:
     return True
 
 
+def _cmd_signing(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from . import signing
+
+    return signing.run(
+        Path(args.binary) if args.binary else None,
+        setup=args.command == "setup-signing",
+        requested=args.identity,
+    )
+
+
 def _cmd_update(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     from .update import run_update
 
@@ -1649,6 +1659,8 @@ def _cmd_start_or_onboard(
 
 
 _NO_BROKER_HANDLERS: dict[str, Callable[[argparse.ArgumentParser, argparse.Namespace], int]] = {
+    "setup-signing": _cmd_signing,
+    "sign-binary": _cmd_signing,
     "update": _cmd_update,
     "plugin-setup": _cmd_plugin_setup,
     "review-agent": _cmd_review_agent,

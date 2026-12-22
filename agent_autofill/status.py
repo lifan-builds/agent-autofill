@@ -35,13 +35,20 @@ from .storage import CredentialStoreError, macos_keychain_non_interactive
 from .update import get_update_status
 
 
-def _installation_status() -> dict[str, str]:
-    return {
+def _installation_status() -> dict[str, Any]:
+    installation: dict[str, Any] = {
         "version": __version__,
         "package_path": str(Path(__file__).resolve().parent),
         "python_executable": sys.executable,
         "resolved_python": str(Path(sys.executable).resolve()),
     }
+    if sys.platform == "darwin":
+        from . import signing
+
+        binary = signing.installed_binary()
+        if binary.is_file():
+            installation["native_signing"] = {"path": str(binary), **signing.inspect(binary)}
+    return installation
 
 
 def _keychain_status(broker: Broker) -> dict[str, Any]:
@@ -608,6 +615,8 @@ def _print_status(
         print(f"Installation: {installation['version']}")
         print(f"Package: {installation['package_path']}")
         print(f"Python: {installation['python_executable']} -> {installation['resolved_python']}")
+        if signing := installation.get("native_signing"):
+            print(f"Native broker {signing['path']}: {signing['summary']}")
     update = snapshot.get("update")
     if isinstance(update, dict):
         print(f"Check for updates with {update['check_command']}")

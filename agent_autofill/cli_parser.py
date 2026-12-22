@@ -672,6 +672,14 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
         help="install the Agent Autofill skill and register its MCP server with selected clients",
     )
     configure_plugin_setup_parser(plugin_setup)
+    for signing_command, help_text in (
+        ("setup-signing", "set up a dedicated macOS signing identity and sign the native broker"),
+        ("sign-binary", "sign a native broker build with the configured macOS identity"),
+    ):
+        signing = sub.add_parser(signing_command, help=help_text)
+        signing.add_argument("--binary", help="path to the trusted agent-autofill-rs executable")
+        signing.add_argument("--identity", help="exact Developer ID Application name or fingerprint")
+
     update_cmd = sub.add_parser(
         "update",
         help="check for updates or upgrade Agent Autofill and resync installed plugins/skills",

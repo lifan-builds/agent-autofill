@@ -10,17 +10,17 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd "$ROOT_DIR/rust"
 cargo build --release --locked
 
-BIN="$ROOT_DIR/rust/target/release/agent-autofill-rs"
+BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/rust/target}/release/agent-autofill-rs"
 if [[ "$(uname -s)" == Darwin ]]; then
-  codesign -f -s "${AGENT_AUTOFILL_CODESIGN_IDENTITY:--}" \
-    --identifier com.lifanbuilds.agent-autofill-rs "$BIN"
-fi
-echo "Built $BIN ($(du -h "$BIN" | awk '{print $1}'))"
-"$BIN" --version
-
-if [[ "${1:-}" == "--install" ]]; then
+  python3 "$ROOT_DIR/agent_autofill/signing.py" "$BIN" "$@"
+  if [[ "${1:-}" == "--install" ]]; then
+    BIN="${AGENT_AUTOFILL_BIN_DIR:-$HOME/.local/bin}/agent-autofill-rs"
+  fi
+elif [[ "${1:-}" == "--install" ]]; then
   INSTALL_DIR="${AGENT_AUTOFILL_BIN_DIR:-$HOME/.local/bin}"
   mkdir -p "$INSTALL_DIR"
   install -m 755 "$BIN" "$INSTALL_DIR/agent-autofill-rs"
   echo "Installed $INSTALL_DIR/agent-autofill-rs"
 fi
+echo "Built $BIN ($(du -h "$BIN" | awk '{print $1}'))"
+"$BIN" --version
