@@ -2416,6 +2416,18 @@ impl Broker {
         purpose: &str,
         expires_in: i64,
     ) -> Result<Value, BrokerError> {
+        self.credential_handle(agent_id, credential_id, target_origin, purpose, expires_in, false)
+    }
+
+    pub(crate) fn credential_handle(
+        &self,
+        agent_id: &str,
+        credential_id: &str,
+        target_origin: &str,
+        purpose: &str,
+        expires_in: i64,
+        chrome_save: bool,
+    ) -> Result<Value, BrokerError> {
         if target_origin.is_empty() || purpose.is_empty() {
             return Err(BrokerError::CredentialUse(
                 "target_origin and purpose are required".into(),
@@ -2466,34 +2478,34 @@ impl Broker {
             ));
         }
 
+        if chrome_save && target != normalize_origin_str(cred_origin, "origin")? {
+            return Err(BrokerError::CredentialUse("chrome_save requires the saved origin".into()));
+        }
         let handle = token_urlsafe_32();
         let expires_at = (Utc::now() + Duration::seconds(expires_in))
             .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
             .to_string();
         let transaction = sha256_hex(handle.expose());
-        let login = agent_id.starts_with("service:") && norm_purpose == "login"
+        let login = !chrome_save && agent_id.starts_with("service:") && norm_purpose == "login"
             && target.starts_with("https://") && target == cred_origin;
         self.sign_in.replace(self, login.then(|| transaction.clone()))?;
-        self.store.put(
-            "credential-handle",
-            &transaction,
-            &json!({
-                "agent_id": agent_id,
-                "credential_id": cid,
-                "purpose": norm_purpose,
-                "target_origin": target,
-                "expires_at": expires_at,
-                "consumed": false,
-                "credential_handle": handle.expose(),
-            }),
-        )?;
-        self.store.audit(
-            agent_id,
-            "credential.use",
-            &cid,
-            &now_iso(),
-            &json!({ "target_origin": target, "purpose": norm_purpose }),
-        )?;
+        let mut pending = json!({
+            "agent_id": agent_id,
+            "credential_id": cid,
+            "purpose": norm_purpose,
+            "target_origin": target,
+            "expires_at": expires_at,
+            "consumed": false,
+            "credential_handle": handle.expose(),
+        });
+        let audit = if chrome_save {
+            pending["fill_mode"] = json!("chrome_save");
+            json!({"fill_mode": "chrome_save"})
+        } else {
+            json!({"target_origin": target, "purpose": norm_purpose})
+        };
+        self.store.put("credential-handle", &transaction, &pending)?;
+        self.store.audit(agent_id, "credential.use", &cid, &now_iso(), &audit)?;
         Ok(json!({
             "handle": handle.expose(),
             "username": item["username"],

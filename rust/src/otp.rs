@@ -716,6 +716,7 @@ fn poll_with<T>(
         }
         let delay = (step.min(wait) - elapsed).min(wait - used);
         sleep(delay);
+        crate::telemetry::otp_retry();
         elapsed += delay;
     }
     attempt()
@@ -806,6 +807,7 @@ impl Broker {
                 }
                 let mut args = params.clone();
                 args.insert("credential_id".into(), row["credential_id"].clone());
+                crate::telemetry::otp_attempt("totp");
                 return self.request_totp_code(agent, &args);
             }
         }
@@ -850,6 +852,7 @@ impl Broker {
             let mut mismatch = None;
             let mut missing = false;
             for channel in &selected {
+                crate::telemetry::otp_attempt(channel);
                 let result = if *channel == "messages" {
                     self.messages_once(agent, args)
                 } else {

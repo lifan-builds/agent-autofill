@@ -596,6 +596,12 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
     access.add_argument(
         "--json", action="store_true", help="print access metadata as JSON"
     )
+    from .importers import FORMATS
+
+    importer = sub.add_parser("import", help="preview or import selected vault exports")
+    importer.add_argument("source", choices=FORMATS)
+    importer.add_argument("files", nargs="+", help="selected local export files")
+    importer.add_argument("--confirm", action="store_true", help="apply the import after preview")
     doctor = sub.add_parser(
         "doctor", help="check broker, Keychain, source, agent, and grant readiness"
     )
@@ -607,6 +613,8 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="exit non-zero when the vault, Keychain, or requested task needs attention",
     )
+    doctor.add_argument("--check-binary-drift", action="store_true",
+                        help="compare the local Rust binary with this Python package")
     for command in (quickstart, doctor):
         command.add_argument(
             "--task", choices=("profile", "login", "email", "messages"),

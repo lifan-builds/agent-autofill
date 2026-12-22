@@ -236,7 +236,7 @@ fn shared_daemon_redeems_python_handles_and_reloads_in_place() {
     fs::copy(env!("CARGO_BIN_EXE_agent-autofill-rs"), &binary).unwrap();
     let command = || {
         let mut c = Command::new(&binary);
-        c.env("HOME", home.path());
+        c.env("HOME", home.path()).env_remove("AGENT_AUTOFILL_METRICS_PATH");
         c
     };
     let mut children: Vec<_> = (0..10)
@@ -280,6 +280,26 @@ fn shared_daemon_redeems_python_handles_and_reloads_in_place() {
         }
     }
     let _cleanup = Cleanup(pid);
+    for child in &mut children {
+        writeln!(child.stdin.as_mut().unwrap(), "{}", json!({"id": 2, "method":"tools/list"})).unwrap();
+    }
+    for child in &mut children {
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 15);
+    }
+    let metrics = home.path().join(".local/state/agent-autofill/metrics.jsonl");
+    assert_eq!(metrics.metadata().unwrap().mode() & 0o777, 0o600);
+    let lines = fs::read_to_string(&metrics).unwrap();
+    assert_eq!(lines.lines().count(), 10);
+    for line in lines.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event.as_object().unwrap().len(), 10);
+        assert_eq!(event["op"], "tools/list");
+        assert_eq!(event["outcome"], "ok");
+        assert!(!line.contains("fixture"));
+    }
     let sock = home.path().join(".local/state/agent-autofill/broker.sock");
     assert_eq!(sock.metadata().unwrap().mode() & 0o777, 0o600);
     let py=Command::new("python3").arg("-c").arg(r#"

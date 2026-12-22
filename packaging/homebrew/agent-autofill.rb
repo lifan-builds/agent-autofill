@@ -22,7 +22,8 @@ class AgentAutofill < Formula
       and macOS Keychain (`vault:v1`, Gmail/IMAP OAuth refresh tokens, and local service tokens)
       with zero migration required.
 
-      Drop-in MCP server (add --profile full for all 29 tools):
+      MCP server (14 Core tools, 31 with --profile full).
+      Binding a service adds saved_sign_in_status (15 Core, 32 Full):
         agent-autofill-rs serve --service <antigravity|codex|devin>
 
       Loopback browser-extension fill bridge:

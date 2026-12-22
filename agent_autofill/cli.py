@@ -1238,6 +1238,42 @@ def _cmd_quickstart(broker: Broker, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_import(broker: Broker, args: argparse.Namespace) -> int:
+    from .importers import import_exports
+
+    try:
+        report = import_exports(args.source, args.files, broker, confirmed=args.confirm)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+def _check_binary_drift(args: argparse.Namespace) -> int:
+    import shutil
+    import subprocess
+
+    from . import __version__
+
+    binary = shutil.which("agent-autofill-rs") or str(Path.home() / ".local/bin/agent-autofill-rs")
+    try:
+        output = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                timeout=5, check=True).stdout
+        match = re.match(r"agent-autofill-rs (\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\s*$",
+                         output, re.MULTILINE)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        match = None
+    version = match.group(1) if match else None
+    status = "ok" if version == __version__ else "mismatch" if version else "unavailable"
+    if args.json:
+        print(json.dumps({"binary_drift": status, "python_version": __version__,
+                          "rust_version": version}))
+    else:
+        prefix = "" if status == "ok" else f"Warning: binary {status}. "
+        print(f"{prefix}Python {__version__}, agent-autofill-rs {version or 'unavailable'}")
+    return int(args.strict and status != "ok")
+
+
 def _cmd_doctor(broker: Broker, args: argparse.Namespace) -> int:
     snapshot = _status_snapshot(broker, args.task)
     _print_status(snapshot, "Agent Autofill doctor", as_json=args.json)
@@ -1663,6 +1699,7 @@ _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
     "quickstart": _cmd_quickstart,
     "status": _cmd_quickstart,
     "doctor": _cmd_doctor,
+    "import": _cmd_import,
     "inbox": _cmd_inbox,
     "data": _cmd_data,
     "inventory": _cmd_data,
@@ -1675,6 +1712,8 @@ _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
 
 
 def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if args.command == "doctor" and args.check_binary_drift:
+        return _check_binary_drift(args)
     no_broker_handler = _NO_BROKER_HANDLERS.get(args.command)
     if no_broker_handler is not None:
         return no_broker_handler(parser, args)

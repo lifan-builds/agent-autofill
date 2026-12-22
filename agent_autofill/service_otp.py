@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from .messages_adapter import _sender_matches_filter, is_tapback_reaction_body
 from .handles import Handles, validate_delivery
 from .models import EmailMessage, Grant, TextMessage, now_iso
+from .telemetry import otp_attempt, otp_retry
 from .service_scope import (
     AuthCodeError,
     AuthorizationError,
@@ -55,6 +56,7 @@ def _poll(wait_seconds: int) -> Iterator[int]:
             break
         delay = min(step - elapsed, remaining)
         sleep(delay)
+        otp_retry()
         elapsed += delay
         yield elapsed
 
@@ -778,6 +780,7 @@ class _OtpMixin:
             if len(ids) > 1:
                 raise AuthCodeError("otp_ambiguous", "Multiple TOTP credentials", "Select a credential")
             if ids:
+                otp_attempt("totp")
                 return self.request_totp_code(agent_id, ids[0], target, purpose, delivery)
 
         sms = None
@@ -802,12 +805,14 @@ class _OtpMixin:
             for channel in dict.fromkeys(channels):
                 try:
                     if channel == "messages" and sms:
+                        otp_attempt("messages")
                         if self._resolve_messages_source(sms[0])[1] is not sms[1]:
                             raise BrokerError("Messages source changed during authentication")
                         return self.request_messages_auth_code(
                             agent_id, sms[0], target, purpose, wait_seconds=0, delivery=delivery,
                         )
                     if channel == "email" and mail:
+                        otp_attempt("email")
                         if self._ensure_email_source(mail[0]) is not mail[1]:
                             raise BrokerError("Email source changed during authentication")
                         return self.request_auth_code(

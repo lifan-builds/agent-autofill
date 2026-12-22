@@ -1190,7 +1190,12 @@ class _CredentialMixin:
         target_origin: str,
         purpose: str,
         expires_in: int = 60,
+        *,
+        fill_mode: str | None = None,
+        confirmed: bool = False,
     ) -> dict:
+        if fill_mode is not None and (fill_mode != "chrome_save" or confirmed is not True):
+            raise CredentialUseError("chrome_save requires confirmed=true")
         if not target_origin or not purpose:
             raise CredentialUseError("target_origin and purpose are required")
         if expires_in < 1 or expires_in > 300:
@@ -1226,6 +1231,8 @@ class _CredentialMixin:
             and not _registrable_domains_match(credential_host, target_host)
         ):
             raise CredentialUseError("target origin does not match credential origin")
+        if fill_mode and target != _normalize_origin(item["origin"]):
+            raise CredentialUseError("chrome_save requires the saved origin")
         handle = secrets.token_urlsafe(32)
         self.store.put(
             "credential-handle",
@@ -1240,6 +1247,7 @@ class _CredentialMixin:
                 ).isoformat(),
                 "consumed": False,
                 "credential_handle": handle,
+                **({"fill_mode": fill_mode} if fill_mode else {}),
             },
         )
         self.store.audit(
@@ -1247,7 +1255,7 @@ class _CredentialMixin:
             "credential.use",
             credential_id,
             now_iso(),
-            {"target_origin": target, "purpose": purpose},
+            {"fill_mode": fill_mode} if fill_mode else {"target_origin": target, "purpose": purpose},
         )
         return {
             "handle": handle,

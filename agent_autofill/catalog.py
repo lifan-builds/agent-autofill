@@ -673,7 +673,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "request_credential_use",
-        "description": "Request a short-lived origin-bound handle; the password is never returned.",
+        "description": "Request an origin-bound handle. Use chrome_save only with explicit user confirmation.",
         "inputSchema": {
             "type": "object",
             "required": ["credential_id", "target_origin", "purpose"],
@@ -683,6 +683,8 @@ TOOLS: list[dict[str, Any]] = [
                 "target_origin": {"type": "string"},
                 "purpose": {"type": "string"},
                 "expires_in": {"type": "integer"},
+                "fill_mode": {"type": "string", "enum": ["chrome_save"]},
+                "confirmed": {"type": "boolean"},
             },
         },
     },

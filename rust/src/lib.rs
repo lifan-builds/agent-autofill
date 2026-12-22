@@ -25,4 +25,5 @@ mod saved_sign_in;
 pub mod scope;
 pub mod secrets;
 pub mod storage;
+mod telemetry;
 pub mod totp;

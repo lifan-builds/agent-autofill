@@ -434,3 +434,67 @@ print(json.dumps({
         rs_db_key.expose()
     );
 }
+
+#[test]
+fn selected_export_is_readable_and_save_back_requires_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let seed = r#"
+import json, sys
+from pathlib import Path
+from agent_autofill.importers import import_bitwarden
+from agent_autofill.service import Broker
+from agent_autofill.storage import Store
+db = Path(sys.argv[1])
+b = Broker(Store(db, key=b"x"*32))
+token = b.create_agent("service:fixture")
+b.enable_trusted_local("service:fixture")
+export = db.with_suffix(".json")
+export.write_text(json.dumps({"items": [
+    {"type": 1, "name": "Fixture", "login": {
+        "username": "sample", "password": "synthetic-only",
+        "totp": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        "uris": [{"uri": "https://provider.test"}, {"uri": "https://portal.test/signin"}]}},
+    {"type": 4, "name": "Guardian", "persona": "guardian", "identity": {"firstName": "Fixture"}}
+]}))
+result = import_bitwarden(export, b)
+assert result["added"] == 2
+print(json.dumps([token, b.list_credentials()[0]["credential_id"],
+    b.store.db.execute("select key from kv where namespace='profile'").fetchone()[0]]))
+"#;
+    let ids: Vec<String> = serde_json::from_str(&run_python(seed, &[db.to_str().unwrap()])).unwrap();
+    let open = || Store::open_with_key(&db, &[b'x'; 32]).unwrap();
+    let store = open();
+    let profile = store.get("profile", &ids[2]).unwrap().unwrap();
+    assert_eq!(profile["persona"], "guardian");
+    let broker = Broker::new(store).unwrap();
+    let params = json!({"target_origin": "https://portal.test"});
+    let rows = broker.match_credentials(params.as_object().unwrap()).unwrap();
+    assert_eq!(rows[0]["match"], "linked-origin");
+    assert_eq!(rows[0]["has_totp"], true);
+    let agent = "service:fixture";
+    let mut target = ServerTarget::direct(broker, Some((agent.into(), ids[0].clone())));
+    let origin = "https://provider.test";
+    let mut save = |confirmed: bool, site: &str| {
+        let request = json!({"id":1, "method":"tools/call", "params":{
+            "name":"request_credential_use", "arguments":{
+                "credential_id":ids[1], "target_origin":site, "purpose":"save",
+                "fill_mode":"chrome_save", "confirmed":confirmed
+            }
+        }});
+        handle_jsonrpc_line(&request.to_string(), &mut target).unwrap()
+    };
+    assert!(save(false, origin).get("error").is_some());
+    assert!(save(true, "https://other.provider.test").get("error").is_some());
+    let response = save(true, origin);
+    assert!(!response.to_string().contains("synthetic-only"));
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let receiver = Broker::new(open()).unwrap();
+    let handle = result["handle"].as_str().unwrap();
+    let approved = receiver.consume_credential_handle(handle, agent, Some(origin)).unwrap();
+    assert_eq!(approved["fill_mode"], "chrome_save");
+    assert_eq!(approved["password"], "synthetic-only");
+    assert!(receiver.consume_credential_handle(handle, agent, Some(origin)).is_err());
+    assert!(!json!(receiver.store().audits().unwrap()).to_string().contains("synthetic-only"));
+}

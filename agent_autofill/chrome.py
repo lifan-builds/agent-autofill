@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import tempfile
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .models import now_iso
 from .service import Broker, BrokerError, _normalize_origin
+from .service_scope import _registrable_domain
 
 
 class ChromeImportError(RuntimeError):
@@ -462,19 +464,95 @@ def _chrome_credential_id(item: dict) -> str:
     return _opaque_hash_id(item["origin"], item["username"])
 
 
+def _revision_time(item: dict) -> str:
+    """Normalize export timestamps and Chrome microseconds since 1601 to UTC."""
+    value = item.get("date_last_used") or item.get("updated_at")
+    if not value:
+        return ""
+    if isinstance(value, (int, float)) or str(value).isdecimal():
+        n = float(value)
+        if n > 10**16:
+            stamp = datetime(1601, 1, 1, tzinfo=UTC) + timedelta(microseconds=n)
+        else:
+            stamp = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=n / 1000 if n > 10**11 else n)
+    else:
+        stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    return stamp.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _account_scope(item: dict) -> tuple:
+    parsed = urlparse(item["origin"])
+    host = parsed.hostname or ""
+    user = item["username"].strip()
+    if "@" in user:
+        user = user.casefold()
+    return parsed.scheme, _registrable_domain(host) or host, parsed.port, user
+
+
+def _deduplicate_logins(items: list[dict]) -> dict[str, dict]:
+    """Prefer the latest exact account revision. Never merge different sibling secrets."""
+    revisions: dict[str, dict] = {}
+    for item in items:
+        key = _chrome_credential_id(item)
+        stamp = _revision_time(item)
+        if stamp:
+            item = dict(item, date_last_used=stamp)
+        prior = revisions.get(key)
+        if prior:
+            prior_stamp = prior.get("date_last_used") or ""
+            if prior_stamp > stamp:
+                continue
+            if prior_stamp == stamp and any(prior.get(k) != item.get(k) for k in ("password", "totp_uri")):
+                raise ChromeImportError("Conflicting login revisions need distinct dates")
+        revisions[key] = item
+
+    groups: dict[tuple, list[dict]] = {}
+    for item in revisions.values():
+        group = (*_account_scope(item), item["password"], item.get("totp_uri"))
+        groups.setdefault(group, []).append(item)
+
+    result: dict[str, dict] = {}
+    for siblings in groups.values():
+        # Prefer a shorter (usually apex) origin for equally recent copies.
+        siblings.sort(key=lambda row: (len(row["origin"]), row["origin"]))
+        winner = max(siblings, key=_revision_time)
+        if len(siblings) > 1:
+            links = dict.fromkeys(
+                origin for row in siblings
+                for origin in (row["origin"], *row.get("linked_origins", []))
+            )
+            links.pop(winner["origin"])
+            winner = dict(winner, linked_origins=list(links))
+        result[_chrome_credential_id(winner)] = winner
+    return result
+
+
 def _chrome_password_plan(profile_dir: str | Path, broker: Broker, items: list[dict]) -> dict:
     source_profile_id = _profile_source_id(profile_dir)
-    source_by_id = {_chrome_credential_id(item): item for item in items}
+    source_by_id = _deduplicate_logins(items)
     existing = {}
-    for metadata in broker.list_credentials():
-        provenance = metadata.get("provenance")
-        if not isinstance(provenance, dict):
+    siblings: dict[tuple, list[dict]] = {}
+    for metadata in _iter_all_credential_metadata(broker):
+        provenance = metadata.get("provenance", {})
+        if provenance.get("source") != "chrome-password-manager":
             continue
-        if (
-            provenance.get("source") == "chrome-password-manager"
-            and provenance.get("source_profile_id") == source_profile_id
-        ):
+        if provenance.get("source_profile_id") == source_profile_id:
             existing[metadata["credential_id"]] = metadata
+        elif metadata["credential_id"] not in source_by_id:
+            siblings.setdefault(_account_scope(metadata), []).append(metadata)
+    # A previously synced profile owns its record and grants. Retain that ID
+    # when another profile exports an identical login on a sibling host.
+    for key, row in list(source_by_id.items()):
+        for other in siblings.get(_account_scope(row), []):
+            other_key = other["credential_id"]
+            if other_key == key:
+                continue
+            prior = broker.store.get("credential", other_key)
+            if prior and prior.get("password") == row["password"]:
+                del source_by_id[key]
+                break
     added = []
     updated = []
     unchanged = []
@@ -484,15 +562,22 @@ def _chrome_password_plan(profile_dir: str | Path, broker: Broker, items: list[d
             added.append(credential_id)
             continue
         password = stored.get("password", "")
-        if isinstance(password, str) and hmac.compare_digest(
+        saved_time = _revision_time({"date_last_used": stored.get("date_last_used")})
+        stamp = _revision_time(item)
+        if saved_time > stamp:
+            unchanged.append(credential_id)
+        elif (stamp == saved_time
+              and set(item.get("linked_origins", ())) <= set(stored.get("linked_origins", ()))
+              and isinstance(password, str) and hmac.compare_digest(
             password.encode("utf-8"), item["password"].encode("utf-8")
-        ):
+        )):
             unchanged.append(credential_id)
         else:
             updated.append(credential_id)
     stale = sorted(set(existing) - set(source_by_id))
     return {
         "source_profile_id": source_profile_id,
+        "source_by_id": source_by_id,
         "processed_count": len(items),
         "unique_count": len(source_by_id),
         "added": added,
@@ -512,9 +597,9 @@ def preview_chrome_password_manager(
 
     items = _read_chrome_passwords(profile_dir, safe_storage_password)
     plan = _chrome_password_plan(profile_dir, broker, items)
-    source_by_id = {_chrome_credential_id(item): item for item in items}
+    source_by_id = plan["source_by_id"]
     existing_by_id = {}
-    for metadata in broker.list_credentials():
+    for metadata in _iter_all_credential_metadata(broker):
         provenance = metadata.get("provenance")
         if not isinstance(provenance, dict):
             continue
@@ -576,7 +661,7 @@ def sync_chrome_password_manager(
     items = _read_chrome_passwords(profile_dir, safe_storage_password)
     plan = _chrome_password_plan(profile_dir, broker, items)
     source_profile_id = plan["source_profile_id"]
-    source_by_id = {_chrome_credential_id(item): item for item in items}
+    source_by_id = plan["source_by_id"]
     for credential_id in plan["added"] + plan["updated"]:
         item = source_by_id[credential_id]
         broker.put_credential(
@@ -586,6 +671,8 @@ def sync_chrome_password_manager(
             item["username"],
             item["password"],
             allowed_origins=[item["origin"]],
+            date_last_used=item.get("date_last_used"),
+            linked_origins=item.get("linked_origins"),
             provenance={
                 "source": "chrome-password-manager",
                 "source_profile_id": source_profile_id,

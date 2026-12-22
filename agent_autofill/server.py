@@ -12,6 +12,7 @@ from importlib import import_module
 from typing import Any
 
 from . import ATTRIBUTION, __version__
+from .telemetry import measure
 from .catalog import ROUTER, TOOLS, TOOLS_BY_NAME, core_tools
 from .local import LocalConnection, connect_service, default_database_path
 from .service import AuthCodeError, Broker, BrokerError
@@ -299,19 +300,21 @@ def main(argv=None):
         if tool == ROUTER:
             action = arguments.get("action")
             if action == "list" and arguments.keys() == {"action"}:
-                return list(TOOLS_BY_NAME)
+                with measure(ROUTER, {}):
+                    return list(TOOLS_BY_NAME)
             name = arguments.get("name")
             if not isinstance(name, str) or name not in TOOLS_BY_NAME:
                 raise BrokerError("unknown operation")
             if action == "describe" and arguments.keys() == {"action", "name"}:
-                return TOOLS_BY_NAME[name]
+                with measure(ROUTER, {}):
+                    return TOOLS_BY_NAME[name]
             if action != "call" or arguments.keys() - {"action", "name", "arguments"}:
                 raise BrokerError("invalid router arguments")
             tool = name
             arguments = arguments.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise BrokerError("tool arguments must be an object")
-        with macos_keychain_non_interactive():
+        with measure(tool, arguments), macos_keychain_non_interactive():
             active_broker, active_conn = _ensure_broker()
             return _call(active_broker, tool, arguments, active_conn)
 
@@ -351,9 +354,10 @@ def main(argv=None):
                 elif name == "ping":
                     result = {}
                 elif name == "tools/list":
-                    if advertised_tools is None:
-                        advertised_tools = core_tools()
-                    result = {"tools": advertised_tools}
+                    with measure("tools/list", {}):
+                        if advertised_tools is None:
+                            advertised_tools = core_tools()
+                        result = {"tools": advertised_tools}
                 elif name == "resources/list":
                     result = {"resources": []}
                 elif name == "resources/templates/list":

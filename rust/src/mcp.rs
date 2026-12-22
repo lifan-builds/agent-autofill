@@ -649,7 +649,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "request_credential_use",
-            "description": "Request a short-lived origin-bound handle; the password is never returned.",
+            "description": "Request an origin-bound handle. Use chrome_save only with explicit user confirmation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["credential_id", "target_origin", "purpose"],
@@ -658,7 +658,9 @@ pub fn tools_catalog() -> Value {
                     "credential_id": {"type": "string"},
                     "target_origin": {"type": "string"},
                     "purpose": {"type": "string"},
-                    "expires_in": {"type": "integer"}
+                    "expires_in": {"type": "integer"},
+                    "fill_mode": {"type": "string", "enum": ["chrome_save"]},
+                    "confirmed": {"type": "boolean"}
                 }
             }
         }),
@@ -819,7 +821,12 @@ pub fn dispatch_tool(
                 .get("expires_in")
                 .and_then(Value::as_i64)
                 .unwrap_or(60);
-            broker.request_credential_use(&agent, cid, to, purpose, expires_in)
+            let save = match params.get("fill_mode") {
+                None | Some(Value::Null) => false,
+                Some(mode) if mode == "chrome_save" && params.get("confirmed") == Some(&Value::Bool(true)) => true,
+                _ => return Err(BrokerError::CredentialUse("chrome_save requires confirmed=true".into())),
+            };
+            broker.credential_handle(&agent, cid, to, purpose, expires_in, save)
         }
         "request_financial_fields" => broker.request_financial_fields(&agent, &params),
         "generate_and_store_password" => broker.generate_and_store_password(&agent, &params),
@@ -1097,9 +1104,9 @@ impl ServerTarget {
             let action = args.remove("action");
             let action = action.as_ref().and_then(Value::as_str);
             if action == Some("list") && args.is_empty() {
-                return Ok(Value::Array(
-                    catalog().iter().map(|t| t["name"].clone()).collect(),
-                ));
+                return crate::telemetry::measure(ROUTER, false, false, || {
+                    Ok(Value::Array(catalog().iter().map(|t| t["name"].clone()).collect()))
+                });
             }
             let requested = args.remove("name");
             let tool = catalog()
@@ -1107,7 +1114,7 @@ impl ServerTarget {
                 .find(|t| Some(&t["name"]) == requested.as_ref())
                 .ok_or_else(|| BrokerError::Invalid("unknown operation".into()))?;
             if action == Some("describe") && args.is_empty() {
-                return Ok(tool.clone());
+                return crate::telemetry::measure(ROUTER, false, false, || Ok(tool.clone()));
             }
             let nested = args.remove("arguments");
             if action != Some("call") || !args.is_empty() {
@@ -1122,10 +1129,19 @@ impl ServerTarget {
         } else {
             (name, args)
         };
-        #[cfg(target_os = "macos")]
-        let _keychain_lock = crate::keychain::MacOsKeychain::disable_user_interaction()?;
-        let (broker, bound) = self.ensure_broker()?;
-        dispatch_tool(broker, operation, arguments, bound)
+        let label = catalog().iter().filter_map(|tool| tool["name"].as_str())
+            .find(|&name| name == operation).unwrap_or("unknown");
+        let handle = label == "request_credential_use" ||
+            arguments.get("delivery").and_then(Value::as_str) == Some("fmu");
+        let persona = ["persona", "personas"].iter().any(|key| {
+            arguments.get(*key).is_some_and(|v| !v.is_null())
+        });
+        crate::telemetry::measure(label, handle, persona, || {
+            #[cfg(target_os = "macos")]
+            let _keychain_lock = crate::keychain::MacOsKeychain::disable_user_interaction()?;
+            let (broker, bound) = self.ensure_broker()?;
+            dispatch_tool(broker, operation, arguments, bound)
+        })
     }
 
     fn sync_connections_inner(
@@ -1294,7 +1310,7 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                 },
             }),
             "ping" => json!({}),
-            "tools/list" => {
+            "tools/list" => crate::telemetry::measure("tools/list", false, false, || {
                 let mut tools = match target {
                     ServerTarget::Lazy { profile: Profile::Full, .. } => TOOLS.clone(),
                     _ => Value::Array(core_tools()),
@@ -1306,8 +1322,8 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
                     }));
                 }
-                Value::Object(Map::from_iter([("tools".into(), tools)]))
-            }
+                Ok(Value::Object(Map::from_iter([("tools".into(), tools)])))
+            })?,
             "resources/list" => json!({ "resources": [] }),
             "resources/templates/list" => json!({ "resourceTemplates": [] }),
             "prompts/list" => json!({ "prompts": [] }),
@@ -1322,7 +1338,9 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                 };
                 let payload = if tool_name == SIGN_IN_STATUS {
                     if req_id.is_null() {return Ok(None);}
-                    target.sign_in_status(&arguments)
+                    crate::telemetry::measure(SIGN_IN_STATUS, false, false, || {
+                        Ok(target.sign_in_status(&arguments))
+                    })?
                 } else {
                     target.invoke(&tool_name, arguments)?
                 };

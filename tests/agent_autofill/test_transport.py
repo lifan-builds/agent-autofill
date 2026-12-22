@@ -795,7 +795,7 @@ def test_core_budget_and_full_compatibility(monkeypatch, capsys):
     # Remeasure via len(tiktoken.get_encoding("o200k_base").encode(wire(reply).decode())).
     measured = {
         "98ffdf38c3c4b0f8886c197a2bf38ca7a3dc50d65c445eddca295d4339b83123": 1754,
-        "29c82d1fc154a44723cd44bb6bc61f5222ff1fed48f2d592ba716613ccf4f0f0": 4711,
+        "68aa2c170694aa83bd8cad1e7cfec78ab365529ea97ebe14059e70bc90608ba7": 4733,
     }
     assert measured[hashlib.sha256(wire(core)).hexdigest()] <= (
         0.38 * measured[hashlib.sha256(wire(full)).hexdigest()]
