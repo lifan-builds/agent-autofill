@@ -510,19 +510,19 @@ def build_setup_html(
 <style>
 :root {{
   color-scheme: light dark;
-  --bg: #f6f7f9;
+  --bg: #f3f7f7;
   --surface: #ffffff;
   --surface-sub: #f1f3f7;
   --rail: #eef0f5;
   --border: #dadfe8;
   --border-strong: #c5ccd8;
-  --ink: #131822;
+  --ink: #132d3e;
   --ink-2: #3a4354;
   --muted: #586274;
-  --accent: #214fd1;
-  --accent-hover: #193fb0;
+  --accent: #006859;
+  --accent-hover: #004d44;
   --accent-ink: #ffffff;
-  --accent-soft: #eaf0ff;
+  --accent-soft: #e1f5ee;
   --focus: #214fd1;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.04);
@@ -578,10 +578,10 @@ def build_setup_html(
     --ink: #edf0f6;
     --ink-2: #c5ccd9;
     --muted: #939eb2;
-    --accent: #638cff;
-    --accent-hover: #7ca0ff;
+    --accent: #79e3c6;
+    --accent-hover: #9ff2db;
     --accent-ink: #0a1020;
-    --accent-soft: #182542;
+    --accent-soft: #193c3b;
     --focus: #7ca0ff;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
     --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.25);
@@ -637,10 +637,10 @@ def build_setup_html(
   --ink: #edf0f6;
   --ink-2: #c5ccd9;
   --muted: #939eb2;
-  --accent: #638cff;
-  --accent-hover: #7ca0ff;
+  --accent: #79e3c6;
+  --accent-hover: #9ff2db;
   --accent-ink: #0a1020;
-  --accent-soft: #182542;
+  --accent-soft: #193c3b;
   --focus: #7ca0ff;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.25);
@@ -709,85 +709,24 @@ a {{ color: var(--accent); text-decoration: none; }}
 a:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
 :focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px; }}
 
-/* Top Workbench Bar */
-.topbar {{
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}}
-
-.topbar-inner {{
-  max-width: 1220px;
-  margin: 0 auto;
-  padding: 0 24px;
-  min-height: 56px;
+/* Setup controls */
+.topbar {{ position: sticky; top: 0; z-index: 20; background: #132d3e; color: white; }}
+.topbar :focus-visible {{ outline-color: #80ebce; }}
+.topbar-inner,.brand,.loopback-chip,.topbar-controls,.readiness,.summary-counts {{
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
   flex-wrap: wrap;
+  gap: 12px;
 }}
-
-.brand {{
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-weight: 650;
-  font-size: 0.9375rem;
-  letter-spacing: -0.015em;
-  color: var(--ink);
-}}
-
-.brand-mark {{
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: var(--accent-soft);
-  color: var(--accent);
-}}
-
-.brand-sep {{ color: var(--border-strong); font-weight: 400; }}
-.brand-sub {{ color: var(--muted); font-weight: 500; }}
-
-.loopback-chip {{
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface-sub);
-  color: var(--muted);
-  font-size: 0.75rem;
-  font-weight: 500;
-}}
-
-.topbar-controls {{
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}}
-
-.summary-counts {{
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface-sub);
-  font-size: 0.78rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink-2);
-}}
-
-.summary-counts .cnt {{ font-weight: 650; }}
+.topbar-inner {{ max-width: 1220px; margin: auto; padding: 12px 24px; justify-content: space-between; }}
+.brand {{ font-size: 1rem; font-weight: 650; gap: 8px; }}
+.brand-mark {{ display: flex; color: #80ebce; }}
+.brand-mark svg {{ width: 28px; height: 28px; }}
+.brand-sep,.brand-sub {{ color: #c2d5e0; font-weight: 500; font-size: .9rem; }}
+.loopback-chip {{ color: #a7f0d9; font-size: .8rem; gap: 4px; font-weight: 500; margin-left: 8px; }}
+.readiness {{ justify-content: space-between; border-block: 1px solid var(--border); padding-block: 10px; margin-bottom: 14px; gap: 6px; }}
+.summary-counts {{ font-size: .88rem; font-variant-numeric: tabular-nums; color: var(--ink-2); gap: 18px; }}
+.summary-counts .cnt {{ font-size: 1.12rem; font-weight: 650; }}
 .summary-counts .cnt-ready {{ color: var(--st-ready-fg); }}
 .summary-counts .cnt-attn {{ color: var(--st-needs-action-fg); }}
 .summary-counts .cnt-blocked {{ color: var(--st-blocked-fg); }}
@@ -834,37 +773,18 @@ a:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
   align-items: start;
 }}
 
-/* Left Rail */
-.rail {{
-  position: sticky;
-  top: 80px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}}
-
-.rail-panel {{
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 14px;
-  box-shadow: var(--shadow-card);
-}}
-
-.rail-heading {{
-  font-size: 0.78rem;
-  font-weight: 650;
-  color: var(--muted);
-  margin: 0 0 10px;
-}}
-
-.rail-nav {{ display: flex; flex-direction: column; gap: 3px; }}
+/* Task navigation */
+aside {{ position: sticky; top: 84px; max-height: calc(100dvh - 96px); overflow: auto; }}
+.rail summary {{ cursor: pointer; font-weight: 650; font-size: 1rem; padding: 6px; }}
+.rail-panel {{ margin: 18px 6px 0; border-top: 1px solid var(--border); padding-top: 16px; }}
+.rail-heading {{ margin: 0 0 10px; font-size: .94rem; }}
+.rail-nav {{ margin-top: 10px; display: flex; flex-direction: column; gap: 3px; }}
 
 .rail-item {{
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 7px 9px;
+  padding: 10px 9px;
   border-radius: 8px;
   color: var(--ink-2);
   font-size: 0.835rem;
@@ -872,8 +792,8 @@ a:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
   transition: background 150ms ease, color 150ms ease;
 }}
 
-.rail-item:hover {{
-  background: var(--surface-sub);
+.rail-item:hover,.rail-item:focus-visible {{
+  background: var(--accent-soft);
   color: var(--ink);
   text-decoration: none;
 }}
@@ -896,9 +816,7 @@ a:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
 .rail-name {{
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }}
 
 .rail-dot {{
@@ -950,7 +868,7 @@ a:hover {{ text-decoration: underline; text-underline-offset: 3px; }}
 
 h1 {{
   margin: 0 0 6px;
-  font-size: 1.55rem;
+  font-size: 1.95rem;
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.2;
@@ -975,10 +893,10 @@ h1 {{
 .filters {{ display: flex; flex-wrap: wrap; gap: 6px; }}
 
 .filter-pill {{
-  padding: 5px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 8px 12px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--ink-2);
   font: inherit;
   font-size: 0.8rem;
@@ -989,9 +907,8 @@ h1 {{
 
 .filter-pill:hover {{ border-color: var(--border-strong); color: var(--ink); }}
 .filter-pill[aria-pressed="true"] {{
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
 }}
 
 .live-banner {{
@@ -1048,7 +965,7 @@ h1 {{
 
 .task-title-text h2 {{
   margin: 0;
-  font-size: 1.02rem;
+  font-size: 1.15rem;
   font-weight: 650;
   letter-spacing: -0.015em;
   line-height: 1.3;
@@ -1130,7 +1047,7 @@ h1 {{
 
 .meta-strip {{
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
   gap: 8px;
   padding: 10px 12px;
   border-radius: 9px;
@@ -1217,7 +1134,7 @@ h1 {{
 
 .compare-grid {{
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 8px;
   margin: 8px 0;
 }}
@@ -1236,7 +1153,7 @@ h1 {{
 
 .split-notes {{
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
   gap: 10px;
 }}
 
@@ -1450,10 +1367,7 @@ h1 {{
 .cli-chip code {{
   color: var(--muted);
   font-size: 0.75rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 280px;
+  overflow-wrap: anywhere;
 }}
 
 /* Protocol legend */
@@ -1467,7 +1381,7 @@ h1 {{
 .legend-grid {{
   padding: 14px 16px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: 10px;
   border-top: 1px solid var(--border);
 }}
@@ -1476,8 +1390,42 @@ h1 {{
 .legend-desc {{ font-size: 0.77rem; color: var(--muted); }}
 
 @media (max-width: 960px) {{
-  .shell {{ grid-template-columns: 1fr; padding: 20px 16px 44px; }}
-  .rail {{ position: static; }}
+  .shell {{ grid-template-columns: minmax(0,1fr); padding: 12px 4% 44px; gap: 12px; }}
+  .topbar,aside {{ position: static; max-height: none; overflow: visible; }}
+  .topbar-inner {{ padding-inline: 4%; gap: 8px; }}
+  .rail {{ border-bottom: 1px solid var(--border); padding-bottom: 8px; }}
+  .rail summary {{ color: var(--accent); padding-inline: 0; }}
+  .task-card {{ scroll-margin-top: 12px; }}
+}}
+@media (max-width: 740px) {{
+  h1 {{ font-size: 1.45rem; }}
+  .shell {{ gap: 8px; padding-top: 6px; }}
+  .lead {{ margin-bottom: 8px; font-size: .87rem; }}
+  .readiness {{ padding-block: 6px; gap: 2px; margin-bottom: 8px; }}
+  .main-head {{ margin-bottom: 10px; }}
+  .task-head {{ margin-bottom: 7px; }}
+  .task-why {{ font-size: .84rem; margin-bottom: 8px; }}
+  .task-foot {{ margin-top: 8px; padding-top: 8px; }}
+  .topbar-inner {{ padding-block: 8px; }}
+  .meta-strip {{ gap: 4px; padding-block: 7px; }}
+  .task-card {{ padding: 14px; }}
+  .task-head,.code-line-boxed,.split-head {{ flex-wrap: wrap; gap: 6px; }}
+  .task-head-right,.topbar-controls {{ width: 100%; justify-content: space-between; }}
+  .task-title-group {{ gap: 8px; }}
+  .filters {{ gap: 3px; }}
+  .filter-pill {{ padding: 8px; font-size: .78rem; }}
+  .theme-btn,.btn-ghost,.btn-inline {{ min-height: 32px; }}
+  .task-head-right {{ flex-wrap: wrap; }}
+  .meta-strip {{ grid-template-columns: 1fr; }}
+  .meta-cell {{ flex-direction: row; gap: 12px; justify-content: space-between; }}
+  .meta-val {{ text-align: right; }}
+  .task-details,.task-why,.task-title-text,.btn {{ overflow-wrap: anywhere; min-width: 0; }}
+  .task-actions,.cli-chip {{ max-width: 100%; }}
+  .cli-chip {{ justify-content: space-between; width: 100%; }}
+  .loopback-chip {{ margin: 0; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  * {{ transition: none !important; }}
 }}
 </style>
 </head>
@@ -1492,11 +1440,6 @@ h1 {{
       <span class="loopback-chip">{_SHIELD_SVG} Loopback · Value-free</span>
     </div>
     <div class="topbar-controls">
-      <div class="summary-counts" id="summary-counts" aria-label="Task readiness counts">
-        <span><span class="cnt cnt-ready" id="cnt-ready">{ready_count}</span> ready</span>
-        <span><span class="cnt cnt-attn" id="cnt-attn">{attention_count}</span> attention</span>
-        <span><span class="cnt cnt-blocked" id="cnt-blocked">{blocked_count}</span> blocked</span>
-      </div>
       <button type="button" class="btn btn-secondary" id="recheck-all-btn" data-action="recheck">
         {_REFRESH_SVG} <span>Recheck</span>
       </button>
@@ -1510,35 +1453,43 @@ h1 {{
 </header>
 
 <div class="shell">
-  <aside class="rail">
-    <section class="rail-panel">
-      <h2 class="rail-heading">Task-First Checklist</h2>
+  <aside>
+    <details class="rail" open>
+      <summary>Task-First Checklist</summary>
       <nav class="rail-nav" id="rail-nav" aria-label="Setup tasks">{rail_items}</nav>
-    </section>
 
-    <section class="rail-panel">
-      <h2 class="rail-heading">Scope Guarantees</h2>
-      <ul class="scope-list">
-        <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No default Full Disk Access</strong> — Messages defaults to zero-FDA AX.</span></li>
-        <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No Apple Mail</strong> — Gmail OAuth, IMAP, and Thunderbird only.</span></li>
-        <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No macOS Contacts</strong> — manual entry or reviewed Chrome import.</span></li>
-        <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No default Touch ID</strong> — unsigned CLI; optional step-up in native phase.</span></li>
-      </ul>
-    </section>
+      <section class="rail-panel">
+        <h2 class="rail-heading">Scope Guarantees</h2>
+        <ul class="scope-list">
+          <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No default Full Disk Access</strong> — Messages defaults to zero-FDA AX.</span></li>
+          <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No Apple Mail</strong> — Gmail OAuth, IMAP, and Thunderbird only.</span></li>
+          <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No macOS Contacts</strong> — manual entry or reviewed Chrome import.</span></li>
+          <li><span class="scope-icon">{_SLASH_SVG}</span><span><strong>No default Touch ID</strong> — unsigned CLI; optional step-up in native phase.</span></li>
+        </ul>
+      </section>
 
-    <section class="rail-panel">
-      <h2 class="rail-heading">Active Runtime</h2>
-      <div class="runtime-meta">
-        <span>Process: <span class="runtime-tag">{escape(active_runtime)}</span></span>
-        <code class="mono" title="{escape(active_exe)}">{escape(active_exe or "unresolved")}</code>
-      </div>
-    </section>
+      <section class="rail-panel">
+        <h2 class="rail-heading">Active Runtime</h2>
+        <div class="runtime-meta">
+          <span>Process: <span class="runtime-tag">{escape(active_runtime)}</span></span>
+          <code class="mono" title="{escape(active_exe)}">{escape(active_exe or "unresolved")}</code>
+        </div>
+      </section>
+    </details>
   </aside>
 
   <main>
     <div class="main-head">
       <h1>Configure only what your first task needs</h1>
       <p class="lead">Status checks never trigger macOS dialogs automatically. Trigger one action when ready, or skip any optional task without blocking your workflow.</p>
+      <div class="readiness">
+        <div class="summary-counts" id="summary-counts" aria-label="Task readiness counts">
+          <span><span class="cnt cnt-ready" id="cnt-ready">{ready_count}</span> ready</span>
+          <span><span class="cnt cnt-attn" id="cnt-attn">{attention_count}</span> attention</span>
+          <span><span class="cnt cnt-blocked" id="cnt-blocked">{blocked_count}</span> blocked</span>
+        </div>
+        <div class="live-banner" id="live-status" aria-live="polite">Non-interactive check ready · 0 prompts triggered</div>
+      </div>
       <div class="toolbar-row">
         <div class="filters" role="group" aria-label="Filter setup tasks">
           <button type="button" class="filter-pill" data-filter="all" aria-pressed="true">All tasks</button>
@@ -1547,7 +1498,6 @@ h1 {{
           <button type="button" class="filter-pill" data-filter="messaging" aria-pressed="false">Messages &amp; Mail</button>
           <button type="button" class="filter-pill" data-filter="mcp" aria-pressed="false">MCP &amp; Bridge</button>
         </div>
-        <div class="live-banner" id="live-status" aria-live="polite">Non-interactive check ready · 0 prompts triggered</div>
       </div>
     </div>
 
@@ -1571,6 +1521,16 @@ h1 {{
   let pollTimer = null;
   let pollIndex = 0;
   let pollDeadline = 0;
+
+  const rail = document.querySelector(".rail");
+  rail.open = !window.matchMedia("(max-width: 960px)").matches;
+  document.querySelectorAll("[data-rail-task]").forEach((link) => {{
+    link.addEventListener("click", () => {{
+      if (document.getElementById("task-" + link.dataset.railTask).classList.contains("is-hidden")) {{
+        document.querySelector('[data-filter="all"]').click();
+      }}
+    }});
+  }});
 
   const liveEl = document.getElementById("live-status");
   const recheckBtn = document.getElementById("recheck-all-btn");

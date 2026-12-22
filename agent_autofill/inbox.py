@@ -143,7 +143,7 @@ def build_html(broker: Broker) -> str:
             for row in rows
         )
         return (
-            f"<section>{heading}<div class=scroll><table><thead><tr>{headers}"
+            f'<section>{heading}<div class="scroll" role="region" aria-label="{escape(title)}" tabindex="0"><table><thead><tr>{headers}'
             f"</tr></thead><tbody>{body}</tbody></table></div></section>"
         )
 
@@ -154,10 +154,8 @@ def build_html(broker: Broker) -> str:
 
     def overview_card(
         title: str,
-        icon: str,
         count: int,
         detail: str,
-        tone: str = "blue",
         items: list[str] | None = None,
     ) -> str:
         """Render a compact, value-free card for the first dashboard view."""
@@ -168,9 +166,8 @@ def build_html(broker: Broker) -> str:
                 f"<li>{escape(item)}</li>" for item in items[:3]
             ) + "</ul>"
         return (
-            f'<section class="overview-card tone-{escape(tone)}" aria-label="{escape(title)}">'
-            f'<div class="card-heading"><span class="card-icon" aria-hidden="true">{escape(icon)}</span>'
-            f'<h3>{escape(title)}</h3></div>{content}</section>'
+            f'<section class="overview-card" aria-label="{escape(title)}">'
+            f'<h3>{escape(title)}</h3>{content}</section>'
         )
 
     source_lines = [f"{item['label']} — {item['status']}" for item in source_overview]
@@ -197,71 +194,144 @@ def build_html(broker: Broker) -> str:
     raw = escape(json.dumps(summary, indent=2, default=str))
     cards = "".join(
         (
-            overview_card("Sources", "◉", len(sources), "Local sources", "mint", source_lines),
+            overview_card("Sources", len(sources), "Local sources", source_lines),
             overview_card(
-                "Profile groups", "✦", len(profile_groups), "Saved identity and address groups", "violet", profile_lines
+                "Profile groups", len(profile_groups), "Saved identity and address groups", profile_lines
             ),
-            overview_card("Profile fields", "⌁", record_counts["Profile fields"], "Saved profile metadata", "blue", field_lines),
-            overview_card("Credentials", "▣", record_counts["Credentials"], "Website credential metadata", "amber", credential_lines),
+            overview_card("Profile fields", record_counts["Profile fields"], "Saved profile metadata", field_lines),
+            overview_card("Credentials", record_counts["Credentials"], "Website credential metadata", credential_lines),
             overview_card(
-                "Financial metadata", "◇", record_counts["Financial records"], "Payment and financial record metadata", "rose", financial_lines
+                "Financial metadata", record_counts["Financial records"], "Payment and financial record metadata", financial_lines
             ),
-            overview_card("Agents", "◎", len(agents), "Configured local consumers", "blue", agent_lines),
+            overview_card("Agents", len(agents), "Configured local consumers", agent_lines),
             overview_card(
                 "Expiring grants",
-                "↗",
                 grant_counts["expiring_24h"],
                 f"{grant_counts['active']} active · {grant_counts['revoked']} revoked · {grant_counts['expired']} expired",
-                "amber",
             ),
-            overview_card("Recent activity", "✧", len(recent_audit), "Recent redacted audit events", "mint"),
+            overview_card("Recent activity", len(recent_audit), "Recent redacted audit events"),
         )
     )
     return (
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content=width=device-width,initial-scale=1>"
         "<title>Agent Inbox · Local vault</title>"
-        "<style>"
-        ":root{color-scheme:light;--ink:#172033;--muted:#68758a;--line:#e6eaf2;--panel:#fff;--canvas:#f5f7fb;"
-        "--blue:#5367e8;--blue-soft:#eef0ff;--mint:#0a9674;--mint-soft:#e6f8f2;--violet:#8a5bd4;"
-        "--violet-soft:#f4edff;--amber:#b96d00;--amber-soft:#fff4df;--rose:#d34d70;--rose-soft:#fff0f4}"
-        "*{box-sizing:border-box}body{font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;"
-        "max-width:1240px;margin:0 auto;padding:2.5rem 1.25rem 4rem;background:radial-gradient(circle at 92% 0,#e7ebff 0,transparent 27rem),"
-        "var(--canvas);color:var(--ink)}h1,h2,h3,p{margin-top:0}h1{font-size:clamp(2rem,4vw,3rem);letter-spacing:-.055em;line-height:1.05;margin-bottom:.55rem}"
-        "h2{font-size:1.15rem;letter-spacing:-.02em;margin:0 0 .75rem}h3{font-size:.94rem;margin:0}"
-        ".page-header{display:flex;align-items:flex-start;justify-content:space-between;gap:1.5rem;margin-bottom:1.5rem}"
-        ".eyebrow{color:var(--blue);font-size:.73rem;font-weight:800;letter-spacing:.13em;text-transform:uppercase;margin-bottom:.7rem}"
-        ".subtitle,.muted,.empty{color:var(--muted)}.subtitle{font-size:1rem;max-width:42rem;margin-bottom:0}"
-        ".trust-pill{display:inline-flex;align-items:center;gap:.45rem;border:1px solid #b7c0ff;background:#fff;padding:.55rem .75rem;"
-        "border-radius:999px;color:#3e51c6;font-size:.78rem;font-weight:750;white-space:nowrap;box-shadow:0 5px 18px #dfe4ff}"
-        ".spark{font-size:1rem}.hero{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(230px,1fr);gap:1rem;margin:1.6rem 0 2rem}"
-        ".hero-panel,.hero-stat,.section-panel,.overview-card,details{background:rgba(255,255,255,.9);border:1px solid rgba(215,221,235,.85);border-radius:18px;"
-        "box-shadow:0 12px 35px rgba(54,67,105,.08)}.hero-panel{padding:1.35rem 1.45rem;position:relative;overflow:hidden}"
-        ".hero-panel:after{content:\"✦\";position:absolute;right:1.5rem;top:-.8rem;color:#dbe0ff;font-size:7rem;line-height:1}"
-        ".hero-panel h2{font-size:1.5rem;margin-bottom:.35rem}.hero-panel p{max-width:38rem;color:var(--muted);margin-bottom:1rem}"
-        ".hero-tags{display:flex;flex-wrap:wrap;gap:.5rem}.tag{display:inline-flex;align-items:center;gap:.35rem;border-radius:999px;padding:.35rem .6rem;font-size:.73rem;font-weight:750;"
-        "background:#f2f4f9;color:#4f5b70}.tag.green{background:var(--mint-soft);color:#08755c}.tag.purple{background:var(--violet-soft);color:#7041bb}"
-        ".hero-stat{padding:1.35rem;background:linear-gradient(145deg,#1d2750,#4c5cdd);color:#fff;border:0;position:relative;overflow:hidden}"
-        ".hero-stat:before{content:\"\";position:absolute;width:12rem;height:12rem;border-radius:50%;right:-4rem;top:-4rem;background:rgba(255,255,255,.14)}"
-        ".hero-stat .stat-label{color:#d8dcff;font-size:.75rem;font-weight:750;letter-spacing:.08em;text-transform:uppercase}.hero-stat strong{display:block;font-size:2.7rem;letter-spacing:-.06em;line-height:1;margin:.7rem 0 .25rem}.hero-stat p{color:#e9ebff;margin:0;font-size:.82rem}"
-        ".section-kicker{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin:0 0 .75rem}.section-kicker p{color:var(--muted);font-size:.8rem;margin:0}"
-        ".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:.8rem;margin-bottom:1.6rem}.overview-card{padding:1rem;min-height:145px;transition:transform .16s ease,box-shadow .16s ease}"
-        ".overview-card:hover{transform:translateY(-2px);box-shadow:0 16px 35px rgba(54,67,105,.13)}.card-heading{display:flex;align-items:center;gap:.55rem;margin-bottom:.75rem}"
-        ".card-icon{display:grid;place-items:center;width:2rem;height:2rem;border-radius:10px;font-size:1.1rem;font-weight:800}.card-count{display:block;font-size:2rem;letter-spacing:-.06em;line-height:1}.overview-card p{margin:.3rem 0 0;color:var(--muted);font-size:.8rem}.overview-card ul{margin:.7rem 0 0;padding-left:1rem}.compact{font-size:.76rem;color:#4f5b70}.compact li{margin:.15rem 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tone-blue .card-icon{background:var(--blue-soft);color:var(--blue)}.tone-mint .card-icon{background:var(--mint-soft);color:var(--mint)}.tone-violet .card-icon{background:var(--violet-soft);color:var(--violet)}.tone-amber .card-icon{background:var(--amber-soft);color:var(--amber)}.tone-rose .card-icon{background:var(--rose-soft);color:var(--rose)}"
-        ".section-panel{padding:1.15rem 1.25rem;margin-top:1rem}.attention{border-left:4px solid #d38a16;background:linear-gradient(105deg,#fffaf0,#fff)}.attention ul{margin:.25rem 0 0;padding-left:1.25rem}.attention li{margin:.35rem 0;color:#5f4a22}.attention .empty{margin:0}.boundary{border-left:4px solid var(--blue);background:linear-gradient(105deg,#f7f8ff,#fff)}"
-        ".delivery-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.8rem}.delivery-option{border:1px solid var(--line);border-radius:14px;padding:1rem;background:#fbfcff;position:relative}.delivery-option:before{content:\"\";display:block;width:2.2rem;height:3px;border-radius:3px;background:var(--blue);margin-bottom:.75rem}.delivery-option.extension:before{background:var(--mint)}.delivery-option strong{font-size:.95rem}.delivery-option p{margin:.35rem 0 0;color:var(--muted);font-size:.82rem}.delivery-option .tag{margin-top:.75rem}"
-        ".matching-flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:.75rem}.matching-step{border:1px solid var(--line);border-radius:14px;padding:.9rem;background:#fbfcff}.matching-step strong{display:block;font-size:.86rem}.matching-step p{margin:.3rem 0 0;color:var(--muted);font-size:.78rem}.matching-step .tag{margin-top:.65rem}"
-        ".steps{display:grid;grid-template-columns:repeat(3,1fr);gap:.75rem;margin-top:1rem}.step{display:flex;gap:.7rem;align-items:flex-start}.step-number{flex:none;display:grid;place-items:center;width:1.55rem;height:1.55rem;border-radius:50%;background:var(--blue-soft);color:var(--blue);font-size:.75rem;font-weight:800}.step strong{display:block;font-size:.82rem}.step span{display:block;color:var(--muted);font-size:.76rem;margin-top:.15rem}.advanced-title{margin-top:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:1rem}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:.82rem}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:.5rem}th{color:var(--muted);font-weight:700;white-space:nowrap}td{max-width:280px;word-break:break-word}details{margin-top:1rem;padding:1rem 1.15rem}summary{cursor:pointer;font-weight:750;list-style:none}summary::-webkit-details-marker{display:none}summary:before{content:\"＋\";display:inline-block;margin-right:.45rem;color:var(--blue)}details[open] summary:before{content:\"−\"}pre{white-space:pre-wrap;overflow:auto;max-height:26rem;margin:.8rem 0 0;padding:.85rem;background:#f6f8fc;border-radius:10px;color:#4d5870;font-size:.75rem}"
-        "nav{display:flex;flex-wrap:wrap;gap:.65rem;margin:1.25rem 0}a{color:#3e51c6;text-underline-offset:3px}a:focus-visible,summary:focus-visible{outline:3px solid #5367e8;outline-offset:4px}code{overflow-wrap:anywhere}.section-panel{margin-bottom:1rem}.delivery-options{grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}"
-        "@media(max-width:700px){.hero-panel:after{display:none}body{padding:1.5rem .85rem 3rem}.page-header{display:block}.trust-pill{margin-top:1rem}.hero{grid-template-columns:1fr}.steps{grid-template-columns:1fr}.grid{grid-template-columns:1fr}}"
-        "</style></head><body>"
-        '<header class="page-header"><div><div class="eyebrow">✦ Private local workspace</div><h1>Agent Inbox</h1><p class="subtitle">A read-only dashboard for what is stored and what needs attention. Agent workflows stay in the CLI.</p></div><div class="trust-pill"><span class="spark">✧</span> Values stay hidden in this view</div></header>'
-        '<div class="hero"><section class="hero-panel"><div class="eyebrow">A calmer way to review autofill</div><h2>Everything important, at a glance.</h2><p>Metadata is organized into small, reviewable cards. Passwords, tokens, card numbers, and one-time codes are intentionally never rendered here. Use the CLI when an agent needs information.</p><div class="hero-tags"><span class="tag green">● Loopback only</span><span class="tag">▣ Encrypted vault</span><span class="tag purple">✦ CLI is the agent surface</span></div></section>'
-        f'<section class="hero-stat"><span class="stat-label">Saved records</span><strong>{sum(record_counts.values())}</strong><p>records across your local vault</p></section></div>'
-        f'<section class="section-panel attention"><h2>Needs attention</h2>{list_items(attention)}</section>'
-        '<nav aria-label="Dashboard sections"><a href="#inventory">Stored data</a> · <a href="#next-task">Next task</a> · <a href="#access">Agent access</a> · <a href="/">Refresh dashboard</a></nav>'
-        '<div id="inventory"></div>'
+        """<style>
+        :root {
+          color-scheme: light;
+          --ink: #132d3e;
+          --muted: #506574;
+          --line: #d1dddf;
+          --accent: #006859;
+          --gutter: max(4%, (100% - 1120px) / 2);
+          scroll-padding-top: 16px;
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; background: #f3f7f7; color: var(--ink); font: 15px/1.5 system-ui,sans-serif; overflow-wrap: anywhere; }
+        ::selection { background: #b2eddd; color: var(--ink); }
+        :focus-visible { outline: 3px solid #1672cb; outline-offset: 3px; }
+        header,nav,.section-kicker,.inventory-title,.total,.brand,.hero-tags,.steps,.step { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+        header,nav,.section-kicker,.inventory-title { justify-content: space-between; }
+        header { background: var(--ink); color: white; padding: 14px var(--gutter); font-weight: 600; }
+        .brand { gap: 8px; }
+        .mark,.trust { color: #9eefd9; }
+        .trust { font-weight: 500; font-size: .875rem; }
+        main { margin: 24px var(--gutter) 64px; }
+        h1,h2,h3,p,ul { margin: 0; }
+        h1 { font-size: 2rem; line-height: 1.15; letter-spacing: -.035em; }
+        h2 { font-size: 1.2rem; letter-spacing: -.02em; }
+        h3 { font-size: .95rem; }
+        a,summary { color: var(--accent); font-weight: 600; text-underline-offset: 4px; }
+        a:hover,summary:hover { text-decoration: underline; text-decoration-thickness: 2px; }
+        .subtitle,.muted,.empty,.compact,.section-kicker p,.steps span { color: var(--muted); }
+        .subtitle { margin-top: 8px; }
+        .overview { display: grid; grid-template-columns: 1.3fr 1fr; gap: 24px; margin-block: 22px; }
+        .overview section { min-width: 0; }
+        .attention { padding: 16px 20px; border-radius: 9px; background: #fff1d8; color: #6d4009; }
+        .attention:has(.empty) { background: #def3ec; color: var(--accent); }
+        .attention ul { padding-left: 20px; }
+        .attention li,.attention .empty { margin-top: 6px; }
+        .privacy { font-size: .875rem; color: var(--muted); align-self: center; }
+        .privacy h2 { color: var(--ink); }
+        .privacy p { margin-block: 6px; }
+        .hero-tags { gap: 6px 14px; }
+        .tag { font-size: .8rem; color: var(--accent); font-weight: 600; }
+        nav { margin-bottom: 24px; padding-block: 10px; border-block: 1px solid var(--line); gap: 12px 24px; }
+        nav a { text-decoration: none; font-size: .9rem; padding-block: 5px; }
+        nav a:last-child { margin-left: auto; }
+        .inventory-title { margin: 0 0 12px; gap: 6px; }
+        .section-kicker { gap: 4px 14px; }
+        .section-kicker p { font-size: .86rem; }
+        .total { gap: 6px; font-size: .8rem; color: var(--muted); }
+        .total strong { font-variant-numeric: tabular-nums; font-size: 1.2rem; color: var(--accent); }
+        .cards { background: white; border-radius: 10px; border: 1px solid var(--line); }
+        .overview-card {
+          display: grid;
+          grid-template-columns: 1.1fr 54px 1.6fr 2.5fr;
+          padding: 12px 18px;
+          gap: 16px;
+          align-items: baseline;
+        }
+        .overview-card + .overview-card { border-top: 1px solid var(--line); }
+        .card-count { font: 600 1rem ui-monospace,monospace; text-align: right; color: var(--accent); }
+        .overview-card p,.compact { font-size: .85rem; color: var(--muted); }
+        .compact { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+        .compact li { overflow-wrap: anywhere; }
+        .section-panel,.advanced-title { margin: 26px 0 0; padding-top: 18px; border-top: 1px solid var(--line); }
+        .section-panel p { max-width: 78ch; margin-top: 8px; }
+        .delivery-options,.matching-flow,.grid { display: grid; gap: 18px; margin-top: 16px; }
+        .delivery-options { grid-template-columns: 1fr 1fr; }
+        .matching-flow { grid-template-columns: repeat(3,1fr); }
+        .delivery-option,.matching-step,.step { font-size: .9rem; }
+        .delivery-option p,.matching-step p { margin-bottom: 6px; }
+        .steps { margin-top: 22px; align-items: start; }
+        .step { flex: 1; align-items: start; flex-wrap: nowrap; }
+        .step span { display: block; }
+        .step .step-number { color: var(--accent); font-weight: 700; }
+        details { margin-top: 12px; background: white; border: 1px solid var(--line); border-radius: 8px; padding: 0 16px; }
+        summary { cursor: pointer; padding: 13px 0; }
+        details .section-panel { margin: 0 0 16px; }
+        .scroll,pre { overflow: auto; scrollbar-color: #8ca1ac #eef3f4; }
+        pre { max-height: 26rem; padding: 16px; white-space: pre-wrap; background: #eef3f4; }
+        code,pre { font-size: .85rem; }
+        code { color: var(--accent); }
+        .grid { grid-template-columns: minmax(0,1fr); margin: 4px 0 20px; }
+        table { border-collapse: collapse; font-size: .83rem; width: 100%; }
+        th,td { padding: 8px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+        th { background: #edf3f5; white-space: nowrap; }
+        td { min-width: 9em; max-width: 32ch; }
+        @media (max-width: 850px) {
+          .overview,.delivery-options,.matching-flow { grid-template-columns: 1fr; gap: 16px; }
+          .overview-card { grid-template-columns: 1fr auto; gap: 2px 8px; padding: 12px 14px; }
+          .overview-card p,.compact { grid-column: 1/-1; }
+          .steps { flex-direction: column; }
+          header { gap: 2px 16px; }
+          .trust { font-size: .78rem; }
+          .attention { padding: 12px 14px; }
+          .overview { margin-block: 14px; }
+          main { margin-top: 16px; }
+          h1 { font-size: 1.65rem; }
+          nav { gap: 6px 14px; margin-bottom: 16px; }
+          nav a:last-child { margin-left: 0; }
+        }
+        </style></head><body>"""
+        '<header><div class="brand"><svg class="mark" width="28" height="28" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="16" height="16" rx="4"/><path d="M7.5 11.2l2.3 2.3 4.8-5.1"/></svg>'
+        'Private local workspace</div><span class="trust">Values stay hidden in this view</span></header>'
+        '<main><h1>Agent Inbox</h1>'
+        '<p class="subtitle">A read-only dashboard for what is stored and what needs attention. Agent workflows stay in the CLI.</p>'
+        '<div class="overview">'
+        f'<section class="attention"><h2>Needs attention</h2>{list_items(attention)}</section>'
+        '<section class="privacy"><h2>Everything important, at a glance.</h2>'
+        '<p>A calmer way to review autofill. Metadata is organized into small, reviewable cards. '
+        'Passwords, tokens, card numbers, and one-time codes are intentionally never rendered here. '
+        'Use the CLI when an agent needs information.</p>'
+        '<div class="hero-tags"><span class="tag">Loopback only</span><span class="tag">Encrypted vault</span>'
+        '<span class="tag">CLI is the agent surface</span></div></section></div>'
+        '<nav aria-label="Dashboard sections"><a href="#inventory">Stored data</a><a href="#next-task">Next task</a>'
+        '<a href="#access">Agent access</a><a href="/">Refresh dashboard</a></nav>'
+        '<div id="inventory" class="inventory-title">'
         '<div class="section-kicker"><h2>What is stored</h2><p>Counts and labels only · no secret values</p></div>'
+        f'<div class="total">Saved records across your local vault <strong>{sum(record_counts.values())}</strong></div></div>'
         f'<div class="cards">{cards}</div>'
         '<details><summary>How record matching works</summary><section class="section-panel"><div class="section-kicker"><h2>LLM-guided record matching</h2><p>Rank · clarify · remember</p></div><p class="muted">The CLI gives the acting agent a value-free candidate table. It tries the best record, asks one focused question only when meaning is unclear, and remembers choices you explicitly approve for the next form.</p><div class="matching-flow"><div class="matching-step"><strong>1 · Rank</strong><p>Metadata and learned mappings put the strongest record first.</p><span class="tag purple">Value-free table</span></div><div class="matching-step"><strong>2 · Clarify</strong><p>The agent uses page context, then asks the returned question if needed.</p><span class="tag">Human when unclear</span></div><div class="matching-step"><strong>3 · Remember</strong><p>Confirmed choices store only IDs, scope, and outcome.</p><span class="tag green">Improves next time</span></div></div></section></details>'
         '<section class="section-panel" id="context-memory"><h2>Information with context</h2>'
@@ -329,7 +399,7 @@ def build_html(broker: Broker) -> str:
         "<details><summary>Machine-readable metadata</summary><pre>"
         + raw
         + "</pre></details>"
-        "</body></html>"
+        "</main></body></html>"
     )
 
 

@@ -9,431 +9,188 @@
   <style>
     :root {
       color-scheme: light;
-      --ink: #0c1720;
-      --muted: #344b5c;
-      --bar-neutral: #7c93a6;
-      --line: #c4d1dc;
-      --line-strong: #9fb2c2;
-      --paper: #eaf0f4;
-      --surface: #f7fafc;
-      --white: #ffffff;
-      --code-bg: #101c26;
-      --code-sub: #0c1720;
-      --code-ink: #e6f0f7;
-      --code-control: #203444;
-      --code-control-hover: #2b4559;
-      --code-border: #38556b;
-      --blue: #1d4ed8;
-      --blue-dark: #1e3a8a;
-      --blue-soft: #eff6ff;
-      --green: #095c49;
-      --green-soft: #d7efe8;
-      --amber: #92400e;
-      --signal: #b53f15;
-      --tok-fn: #7cc4fa;
-      --tok-num: #f7c873;
-      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-      --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, ui-monospace, monospace;
+      --ink: #132d3e;
+      --muted: #506574;
+      --line: #d1dddf;
+      --paper: #f3f7f7;
+      --green: #006859;
+      --mint: #80ebce;
+      --amber: #8a4700;
+      --signal: #a33521;
+      --mono: "SF Mono", Menlo, Consolas, monospace;
+      --gutter: max(4%, (100% - 1180px) / 2);
+      scrollbar-color: #869da3 var(--paper);
     }
-
     * { box-sizing: border-box; }
-    ::selection { background: var(--blue); color: var(--white); }
-
-    body {
-      margin: 0;
-      color: var(--ink);
-      background-color: var(--paper);
-      font-family: var(--font-sans);
-      font-size: 15.5px;
-      line-height: 1.6;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    button { font: inherit; }
-    a { color: var(--blue); text-underline-offset: 0.2em; }
-    a:focus-visible, button:focus-visible { outline: 2.5px solid var(--signal); outline-offset: 3px; border-radius: 6px; }
-    code { font-family: var(--font-mono); font-size: 12.5px; }
-
-    .shell { max-width: 1080px; margin: 0 auto; padding: 24px 20px 60px; }
-
-    .topbar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 16px;
-      flex-wrap: wrap;
-      padding-bottom: 18px;
-      border-bottom: 1px solid var(--line);
-      margin-bottom: 32px;
-    }
-
-    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; color: var(--ink); text-decoration: none; }
-    .mark { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: #ffffff; background-color: var(--blue); font-size: 13px; font-weight: 700; }
-    .toplinks { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 14px; font-weight: 600; }
-    .toplinks a { color: var(--muted); text-decoration: none; }
-    .toplinks a:hover { color: var(--ink); text-decoration: underline; }
-    .platform { display: inline-flex; align-items: center; gap: 6px; color: var(--green); background-color: var(--green-soft); border-radius: 6px; padding: 4px 10px; font-family: var(--font-mono); font-size: 12px; font-weight: 600; }
-
-    .intro {
-      display: grid;
-      grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-      gap: 24px;
-      align-items: end;
-      margin-bottom: 28px;
-    }
-
-    h1 { margin: 0 0 10px; font-size: clamp(28px, 3.8vw, 38px); line-height: 1.12; letter-spacing: -0.03em; font-weight: 800; }
-    .lede { margin: 0; color: var(--muted); font-size: 16px; max-width: 58ch; }
-
-    /* Install Command Bar */
-    .install-bar {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 10px 14px;
-      background: var(--code-bg);
-      color: var(--code-ink);
-      border: 1px solid var(--code-border);
-      border-radius: 10px;
-      font-family: var(--font-mono);
-      font-size: 12.5px;
-    }
-
-    .prompt-char { color: #6bc2ad; font-weight: 700; user-select: none; }
-    .install-bar code { flex: 1; min-width: 0; color: var(--code-ink); overflow-wrap: anywhere; }
-
-    .copy-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-      background: var(--code-control);
-      color: var(--code-ink);
-      border: 1px solid var(--code-border);
-      border-radius: 6px;
-      padding: 4px 10px;
-      font-family: var(--font-sans);
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background-color 140ms ease, border-color 140ms ease;
-    }
-
-    .copy-btn:hover { background: var(--code-control-hover); }
-    .copy-btn .icon-check { display: none; }
-    .copy-btn.is-copied { border-color: #26997f; color: #b0e2d5; }
-    .copy-btn.is-copied .icon-clip { display: none; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.5 system-ui,sans-serif; }
+    ::selection { background: #b2eddd; color: var(--ink); }
+    a { text-underline-offset: 4px; color: var(--green); }
+    a:hover { text-decoration-thickness: 2px; }
+    button { background: transparent; color: inherit; border: 0; padding: 0; font: inherit; font-weight: 600; cursor: pointer; }
+    :focus-visible { outline: 3px solid #1672cb; outline-offset: 3px; }
+    h1,h2,h3,p,pre { margin: 0; }
+    h1,h2,h3 { line-height: 1.15; text-wrap: balance; }
+    h1 { font-size: 2.2rem; letter-spacing: -.036em; }
+    h2 { font-size: 1.6rem; letter-spacing: -.025em; }
+    h3 { font-size: 1.05rem; }
+    code,pre { font-family: var(--mono); font-size: .81rem; }
+    .shell { display: grid; grid-template-columns: minmax(0,1fr); }
+    .shell > :not(.topbar) { margin-inline: var(--gutter); }
+    .topbar,.brand,.toplinks,.install-bar,.copy-btn,.stage-actions,.stage-actions > div,.stage-meta-right,
+    .code-toolbar,.route,.endpoint,.footer,.stage-guide { display: flex; align-items: center; gap: 12px; }
+    .topbar,.stage-actions,.code-toolbar,.route,.stage-meta-right,.footer,.stage-guide { justify-content: space-between; }
+    .topbar { background: var(--ink); padding: 14px var(--gutter); color: white; }
+    .topbar a { color: inherit; text-decoration: none; }
+    .topbar a:hover { text-decoration: underline; }
+    .topbar :focus-visible,.stage-code-col :focus-visible { outline-color: var(--mint); }
+    .brand { gap: 8px; font-weight: 650; font-size: 1.05rem; }
+    .mark { color: var(--mint); }
+    .toplinks { font-size: .86rem; gap: 22px; }
+    .platform { color: var(--mint); border-left: 1px solid #627482; padding-left: 20px; }
+    .intro { display: grid; grid-template-columns: minmax(0,1.45fr) minmax(0,1fr); align-items: center; gap: 36px; padding-block: 32px; }
+    .lede { color: var(--muted); margin-top: 10px; max-width: 70ch; }
+    .install-bar { background: #e5edef; border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; }
+    .prompt-char { color: var(--green); font-weight: bold; }
+    .copy-btn { border: 1px solid #8c9eaa; padding: 6px 10px; gap: 6px; border-radius: 6px; font-size: .8rem; flex: none; }
+    .copy-btn:hover { background: #96c3be33; }
+    .copy-btn .icon-check,.is-copied .icon-clip { display: none; }
     .copy-btn.is-copied .icon-check { display: block; }
-
-    /* Recessed Segmented Pill Controls */
-    .tab-group {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      flex-wrap: wrap;
-      background: var(--paper);
-      padding: 3.5px;
-      border-radius: 8px;
-      border: 1px solid var(--line);
+    .steps { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); }
+    .stage-guide { margin-bottom: 6px; grid-column: 1/-1; font-size: .85rem; color: var(--muted); }
+    .steps-heading { font-weight: 650; color: var(--ink); }
+    .step { position: relative; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 4px; font-size: .845rem; }
+    .step-number {
+      display: grid;
+      place-items: center;
+      flex: none;
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      font: 600 .8rem var(--mono);
+      background: white;
+      border: 1px solid #8da3aa;
     }
-
-    .mode-tab {
-      background: transparent;
-      color: var(--muted);
-      border: none;
-      border-radius: 6px;
-      padding: 5px 11px;
-      font-family: var(--font-sans);
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background-color 140ms ease, color 140ms ease;
-    }
-
+    .step[aria-disabled="true"] { cursor: not-allowed; color: #5d6c77; font-weight: 450; }
+    .step[aria-disabled="false"]:hover,.step.active { color: var(--green); background: #e1f2eb; }
+    .step.active .step-number { background: var(--green); color: white; border-color: var(--green); }
+    .step.done .step-number { border-color: var(--green); color: var(--green); font-size: 0; display: flex; justify-content: center; }
+    .step.done .step-number::after { content: ""; width: 5px; height: 10px; transform: rotate(45deg); border: solid; border-width: 0 2px 2px 0; }
+    .progress { grid-column: 1/-1; height: 3px; background: #cbd9da; }
+    .progress-bar { height: 100%; background: var(--green); }
+    .stage { background: white; border-radius: 0 0 12px 12px; box-shadow: 0 7px 22px #132d3e0c; }
+    .stage-meta-right { padding: 14px 24px; border-inline: 1px solid var(--line); }
+    .stage-badge { color: var(--green); font-weight: 650; font-variant-numeric: tabular-nums; }
+    .tab-group { display: flex; padding: 3px; background: #e7eef0; border-radius: 8px; }
+    .mode-tab { font-size: .85rem; color: var(--muted); padding: 7px 13px; border-radius: 6px; }
     .mode-tab:hover { color: var(--ink); }
-    .mode-tab[aria-selected="true"] { background: var(--blue); color: var(--white); }
-    .copy-btn:active, .mode-tab:active, .choice:active, .primary:active, .quiet:active { transform: translateY(1px); }
-
-    .demo {
-      scroll-margin-top: 18px;
-      display: grid;
-      grid-template-columns: 230px minmax(0, 1fr);
-      gap: 18px;
-      align-items: start;
-    }
-
-    .steps {
-      position: sticky;
-      top: 18px;
-      padding: 18px;
-      border: 1px solid var(--line-strong);
-      border-radius: 14px;
-      background-color: var(--white);
-    }
-
-    .steps-heading { margin: 0 0 12px; font-size: 14px; font-weight: 700; color: var(--ink); }
-    .step { width: 100%; display: grid; grid-template-columns: 28px 1fr; gap: 10px; padding: 7px 0; border: 0; color: var(--muted); background: transparent; text-align: left; cursor: pointer; }
-    .step[aria-disabled="true"] { opacity: 0.52; cursor: not-allowed; }
-    .step-number { display: grid; place-items: center; width: 25px; height: 25px; border: 1px solid var(--line-strong); border-radius: 6px; font-family: var(--font-mono); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
-    .step-label { padding-top: 2px; font-size: 13.5px; font-weight: 600; }
-    .step.active { color: var(--blue-dark); }
-    .step.active .step-number { color: #ffffff; background-color: var(--blue); border-color: var(--blue); }
-    .step.done .step-number { color: var(--green); border-color: #26997f; background-color: var(--green-soft); font-size: 0; }
-    .step.done .step-number::before { content: "✓"; font-size: 12px; }
-    .progress { height: 5px; margin: 14px 0 12px; overflow: hidden; border-radius: 6px; background-color: var(--paper); }
-    .progress-bar { height: 100%; width: 20%; border-radius: inherit; background-color: var(--blue); transition: width .2s ease; }
-    .steps-note { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
-
-    /* Unified Stage Ledger (Zero Nested Card-in-Card Boxes) */
-    .stage {
-      min-width: 0;
-      border: 1px solid var(--line-strong);
-      border-radius: 14px;
-      background-color: var(--white);
-      overflow: hidden;
-    }
-
-    .stage-head {
-      display: flex;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      align-items: start;
-      padding: 18px 22px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--line);
-    }
-
-    .stage-head h2 { margin: 0; font-size: clamp(20px, 2.4vw, 24px); line-height: 1.2; letter-spacing: -0.02em; }
-    .stage-head p { max-width: 54ch; margin: 4px 0 0; color: var(--muted); font-size: 14.5px; }
-    .stage-meta-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .stage-badge { flex: none; padding: 5px 10px; color: var(--green); background-color: var(--green-soft); border-radius: 6px; font-family: var(--font-mono); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
-
-    .stage-split {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      border-bottom: 1px solid var(--line);
-    }
-
-    .stage-body {
-      min-width: 0;
-      padding: 18px 22px;
-    }
-
-    .stage-code-col {
-      min-width: 0;
-      background: var(--code-bg);
-      color: var(--code-ink);
-      border-left: 1px solid var(--line);
-      display: flex;
-      flex-direction: column;
-    }
-
-    .code-toolbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 9px 14px;
-      background: var(--code-sub);
-      border-bottom: 1px solid var(--code-border);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--code-ink);
-    }
-
-    .trace-code {
-      margin: 0;
-      padding: 10px 0;
-      background: var(--code-bg);
-      color: var(--code-ink);
-      font-family: var(--font-mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 12px;
-      line-height: 1.55;
-      overflow-x: auto;
-      white-space: normal;
-      display: flex;
-      flex-direction: column;
-      flex: 1;
-    }
-
-    .code-line {
-      display: block;
-      white-space: pre-wrap;
-      overflow-wrap: break-word;
-      padding: 1px 14px 1px 36px;
-      position: relative;
-    }
-
-    .code-line::before {
-      content: attr(data-line);
-      position: absolute;
-      left: 8px;
-      width: 20px;
-      text-align: right;
-      color: var(--bar-neutral);
-      font-size: 11.5px;
-      user-select: none;
-    }
-
-    .tok-comment { color: var(--line-strong); font-style: italic; }
-    .tok-kw { color: #f0a68b; font-weight: 600; }
-    .tok-fn { color: var(--tok-fn); }
-    .tok-str { color: #6bc2ad; }
-    .tok-num { color: var(--tok-num); font-weight: 600; }
-
-    /* Flat Ledger Rows inside stage-body (No Nested Boxes) */
-    .ledger-list {
-      display: grid;
-      margin: 0;
-      padding: 0;
-    }
-
-    .ledger-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: baseline;
-      gap: 12px;
-      padding: 9px 0;
-      border-bottom: 1px solid var(--line);
-      font-size: 13.5px;
-    }
-
-    .ledger-row:first-child { padding-top: 0; }
+    .mode-tab[aria-selected="true"] { color: white; background: var(--ink); }
+    .stage-split { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .stage-content { display: flex; flex-direction: column; padding: 24px 26px; border: 1px solid var(--line); border-right: 0; border-radius: 0 0 0 12px; }
+    #stageDescription { color: var(--muted); margin-top: 8px; }
+    #stageTitle:focus-visible { outline: 2px solid var(--green); outline-offset: 4px; }
+    .stage-body { margin: 18px 0 24px; }
+    .ledger-row { display: flex; gap: 24px; justify-content: space-between; padding: 11px 0; border-bottom: 1px solid var(--line); font-size: .9rem; }
     .ledger-row span { color: var(--muted); }
-    .ledger-row strong { color: var(--ink); text-align: right; font-family: var(--font-mono); font-size: 12.5px; }
-
-    .choice-strip {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 14px;
+    .ledger-row strong { text-align: right; font-weight: 600; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .status-row { margin-top: 16px; font-size: .85rem; color: var(--green); font-weight: 600; }
+    .status-row::before,.grant::before { content: ""; display: inline-block; background: currentColor; width: 7px; height: 7px; margin-right: 8px; border-radius: 50%; }
+    .choice-strip { margin-top: 15px; display: flex; gap: 7px; flex-wrap: wrap; }
+    .choice,.quiet,.primary { border-radius: 7px; padding: 10px 14px; font-size: .88rem; }
+    .choice,.quiet { border: 1px solid #93a6ad; }
+    .choice { flex: 1 auto; font-size: .83rem; }
+    .choice.selected,.choice:hover,.quiet:hover { border-color: var(--green); color: var(--green); background: #e0f4ed; }
+    .primary { background: var(--green); color: white; }
+    .primary:hover { background: #004d44; }
+    .primary:disabled { background: #e7eef0; color: var(--muted); cursor: default; }
+    .stage-actions { margin-top: auto; flex-wrap: wrap; }
+    .hint { font-size: .85rem; color: var(--muted); flex: 1 1 150px; }
+    .stage-code-col { background: #0e2333; color: #f0f8fb; border-radius: 0 0 12px 0; }
+    .route { padding: 22px 24px; background: #19394b; }
+    .endpoint { font-weight: 600; gap: 7px; font-size: .93rem; }
+    .endpoint svg { flex: none; color: var(--mint); }
+    .grant { flex: 1; color: #bfd5df; text-align: center; font-size: .8rem; }
+    .grant::after { display: block; content: ""; border-top: 1px dashed currentColor; margin: 6px 0 10px; }
+    .grant.active { color: var(--mint); }
+    .grant.active::after { border-top-style: solid; }
+    .grant.revoked { color: #ffb29e; }
+    .code-toolbar { padding: 12px 24px; color: #d1e1e9; border-bottom: 1px solid #334d5a; }
+    #stageCodeLabel { font: .82rem var(--mono); overflow-wrap: anywhere; }
+    .trace-code { line-height: 1.85; padding: 16px 20px 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .code-line { display: inline-block; width: 100%; padding-left: 2.2em; position: relative; vertical-align: top; }
+    .code-line::before { content: attr(data-line); width: 1.2em; text-align: right; color: #91abb9; position: absolute; left: 0; user-select: none; }
+    .tok-comment { color: #adbfcb; }
+    .tok-kw { color: #ffa790; }
+    .tok-fn { color: #86caff; }
+    .tok-str { color: var(--mint); }
+    .tok-num { color: #f9ce76; }
+    .pillars-section { margin-top: 46px; }
+    .arch-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 28px; margin-top: 22px; }
+    .arch-schematic { width: 100%; display: block; margin-bottom: 16px; }
+    .arch-col p,.footer { color: var(--muted); margin-top: 8px; font-size: .9rem; }
+    .footer { border-top: 1px solid var(--line); padding: 18px 0 42px; margin-top: 38px; flex-wrap: wrap; }
+    @media (prefers-reduced-motion: no-preference) {
+      :root { scroll-behavior: smooth; }
+      .progress-bar { transition: width .28s cubic-bezier(.2,.8,.2,1); }
     }
-
-    .choice {
-      padding: 7px 12px;
-      border: 1px solid var(--line-strong);
-      border-radius: 7px;
-      background-color: var(--surface);
-      color: var(--ink);
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
+    @media (max-width: 1040px) {
+      .step { flex-direction: column; font-size: .8rem; }
+      .stage-content { padding: 18px; }
+      .route { padding: 18px 12px; gap: 8px; }
+      .endpoint { flex-direction: column; font-size: .8rem; }
+      .trace-code { padding-inline: 12px; }
     }
-
-    .choice.selected {
-      border-color: var(--blue);
-      background-color: var(--blue-soft);
-      color: var(--blue-dark);
+    @media (max-width: 800px) {
+      .intro,.stage-split,.arch-grid { grid-template-columns: minmax(0,1fr); }
+      .intro { display: contents; }
+      .intro > div { margin: 20px var(--gutter); }
+      .install-bar { order: 1; }
+      .pillars-section,.footer { order: 2; }
+      .pillars-section { margin-top: 12px; }
+      .arch-schematic { max-width: 400px; }
+      .stage-content { border: 1px solid var(--line); border-radius: 0; }
+      .stage-code-col { border-radius: 0 0 12px 12px; }
+      .stage-meta-right { padding: 12px; }
+      .stage-badge { font-size: .82rem; }
+      .mode-tab { font-size: .8rem; padding: 9px 10px; }
+      .stage-guide { flex-wrap: wrap; gap: 4px; }
+      .step { padding: 9px 0; }
+      h1 { font-size: 1.7rem; }
+      h2 { font-size: 1.35rem; }
+      .topbar { flex-wrap: wrap; gap: 8px; }
+      .toplinks { flex-wrap: wrap; gap: 12px; font-size: .8rem; }
+      .platform { padding-left: 10px; }
     }
-
-    .status-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin-top: 14px;
-      color: var(--green);
-      font-size: 13px;
-      font-weight: 700;
-    }
-
-    .status-row::before {
-      content: "";
-      display: block;
-      width: 8px;
-      height: 8px;
-      border-radius: 4px;
-      background: currentColor;
-    }
-
-    .stage-actions {
-      display: flex;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-      align-items: center;
-      padding: 14px 22px;
-      background: var(--surface);
-    }
-
-    .stage-actions .hint { color: var(--muted); font-size: 13px; }
-    .primary, .quiet { cursor: pointer; border-radius: 8px; padding: 8px 14px; font-size: 13.5px; font-weight: 600; }
-    .primary { color: #ffffff; background-color: var(--blue); border: 1px solid var(--blue); }
-    .primary:hover { background-color: var(--blue-dark); }
-    .quiet { color: var(--ink); background-color: var(--white); border: 1px solid var(--line-strong); }
-    .quiet:hover { background-color: var(--paper); }
-
-    /* 3 Architecture / Consent Boundary Pillars with Inline SVG Schematics */
-    .pillars-section {
-      margin-top: 36px;
-      padding-top: 28px;
-      border-top: 1px solid var(--line);
-    }
-
-    .pillars-section h2 {
-      margin: 0 0 14px;
-      font-size: 20px;
-      letter-spacing: -0.02em;
-    }
-
-    .arch-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      background-color: var(--white);
-      border: 1px solid var(--line-strong);
-      border-radius: 14px;
-      overflow: hidden;
-    }
-
-    .arch-col { padding: 18px 20px; min-width: 0; }
-    .arch-col + .arch-col { border-left: 1px solid var(--line); }
-
-    .arch-schematic {
-      display: block;
-      width: 100%;
-      height: auto;
-      margin-bottom: 12px;
-      padding-bottom: 10px;
-      border-bottom: 1px solid var(--line);
-    }
-
-    .arch-col h3 { margin: 0 0 6px; font-size: 15.5px; }
-    .arch-col p { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
-
-    .footer {
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      gap: 16px;
-      margin-top: 32px;
-      padding-top: 18px;
-      border-top: 1px solid var(--line);
-      color: var(--muted);
-      font-size: 13px;
-    }
-
-    @media (max-width: 860px) {
-      .intro,
-      .demo,
-      .stage-split,
-      .arch-grid {
-        grid-template-columns: 1fr;
-      }
-
-      .steps { position: static; }
-      .step { display: inline-grid; width: auto; margin-right: 12px; }
-      .steps-heading, .steps-note { display: none; }
-      .steps .progress { margin-top: 4px; }
-      .stage-code-col { border-left: none; border-top: 1px solid var(--line); }
-      .arch-col + .arch-col { border-left: none; border-top: 1px solid var(--line); }
+    @media (max-width: 640px) {
+      .stage-guide,.step-label { margin: 0; position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+      .step.active .step-label { position: static; clip-path: none; width: auto; height: auto; }
+      .steps { display: flex; flex-wrap: wrap; }
+      .step { flex: 1; flex-direction: row; gap: 4px; }
+      .step.active { flex: 0 0 36%; font-size: .76rem; line-height: 1.2; padding-inline: 5px; }
+      .progress { width: 100%; }
+      .lede { font-size: .86rem; margin-top: 6px; }
+      .intro > div { margin-block: 14px; }
+      .topbar { padding-block: 10px; }
+      .toplinks { gap: 8px; }
+      .platform { border: 0; padding: 0; }
+      .mode-tab { padding: 8px; }
+      .stage-meta-right { flex-wrap: wrap; gap: 5px; }
+      .stage-content { padding: 14px; }
+      #stageDescription,.ledger-row { font-size: .85rem; }
+      .ledger-row { padding: 9px 0; gap: 12px; }
+      .ledger-row span { flex-shrink: 0; max-width: 37%; }
+      .stage-actions > div { width: 100%; }
+      .primary { flex: 1; }
+      .stage-body { margin: 8px 0 16px; }
+      .endpoint { max-width: 30%; text-align: center; }
+      .trace-code { font-size: .76rem; }
+      .code-toolbar { padding: 10px 12px; }
     }
   </style>
 </head>
 <body>
   <main class="shell">
     <header class="topbar">
-      <a class="brand" href="../"><span class="mark" aria-hidden="true">A</span> Agent Autofill</a>
+      <a class="brand" href="../"><svg class="mark" width="28" height="28" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="16" height="16" rx="4"/><path d="M7.5 11.2l2.3 2.3 4.8-5.1"/></svg> Agent Autofill</a>
       <nav class="toplinks" aria-label="Walkthrough navigation">
         <a href="../">← Product overview</a>
         <a href="../getting-started.md">Docs</a>
@@ -461,7 +218,10 @@
 
     <section class="demo" id="demo" aria-labelledby="demo-title">
       <nav class="steps" aria-label="Demo steps">
-        <p class="steps-heading" id="demo-title">Approval stages</p>
+        <div class="stage-guide">
+          <p class="steps-heading" id="demo-title">Approval stages</p>
+          <p class="steps-note">Synthetic values only. Nothing reads your files or leaves this page.</p>
+        </div>
         <button class="step active" data-step="0"><span class="step-number">1</span><span class="step-label">Open local vault</span></button>
         <button class="step" data-step="1"><span class="step-number">2</span><span class="step-label">Preview request</span></button>
         <button class="step" data-step="2"><span class="step-number">3</span><span class="step-label">Approve exact grant</span></button>
@@ -469,27 +229,45 @@
         <button class="step" data-step="4"><span class="step-number">5</span><span class="step-label">Deliver selected data</span></button>
         <button class="step" data-step="5"><span class="step-number">6</span><span class="step-label">Revoke access</span></button>
         <div class="progress" aria-hidden="true"><div class="progress-bar" id="progressBar"></div></div>
-        <p class="steps-note">Synthetic values only. Nothing reads your files or leaves this page.</p>
       </nav>
 
       <article class="stage" aria-live="polite">
-        <div class="stage-head">
-          <div>
-            <h2 id="stageTitle">Start with a value-free inventory</h2>
-            <p id="stageDescription">See what is ready before an agent asks for anything.</p>
-          </div>
-          <div class="stage-meta-right">
-            <div class="tab-group" role="tablist" aria-label="Delivery mode">
-              <button type="button" class="mode-tab" id="tab-mode-extension" role="tab" aria-selected="true" aria-controls="stageSplit" tabindex="0" data-mode="extension">Extension Handoff</button>
-              <button type="button" class="mode-tab" id="tab-mode-direct" role="tab" aria-selected="false" aria-controls="stageSplit" tabindex="-1" data-mode="direct">Direct Fields</button>
-            </div>
-            <div class="stage-badge" id="stageStepBadge">Step 1 of 6</div>
+        <div class="stage-meta-right">
+          <div class="stage-badge" id="stageStepBadge">Step 1 of 6</div>
+          <div class="tab-group" role="tablist" aria-label="Delivery mode">
+            <button type="button" class="mode-tab" id="tab-mode-extension" role="tab" aria-selected="true" aria-controls="stageSplit" tabindex="0" data-mode="extension">Extension Handoff</button>
+            <button type="button" class="mode-tab" id="tab-mode-direct" role="tab" aria-selected="false" aria-controls="stageSplit" tabindex="-1" data-mode="direct">Direct Fields</button>
           </div>
         </div>
-
-        <div class="stage-split" id="stageSplit">
-          <div class="stage-body" id="stageBody"></div>
+        <div class="stage-split" id="stageSplit" role="tabpanel" aria-labelledby="tab-mode-extension">
+          <div class="stage-content">
+            <h2 id="stageTitle" tabindex="-1">Start with a value-free inventory</h2>
+            <p id="stageDescription">See what is ready before an agent asks for anything.</p>
+            <div class="stage-body" id="stageBody"></div>
+            <div class="stage-actions">
+              <span class="hint" id="stageHint">No account data is opened.</span>
+              <div>
+                <button class="quiet" id="resetDemo">Reset</button>
+                <button class="primary" id="nextStep">Preview request</button>
+              </div>
+            </div>
+          </div>
           <div class="stage-code-col">
+            <div class="route">
+              <span class="endpoint">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="11" cy="12" r="4"/><path d="M11 8v4l3 2m4-5v6"/>
+                </svg>
+                Local vault
+              </span>
+              <span class="grant" id="grantState"></span>
+              <span class="endpoint">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="3"/><path d="M2 9h20m-17-2.5h2m2 0h2"/>
+                </svg>
+                <span id="recipient"></span>
+              </span>
+            </div>
             <div class="code-toolbar">
               <span id="stageCodeLabel">MCP Broker Trace</span>
               <button type="button" class="copy-btn" data-copy-target="stageCode" aria-live="polite">
@@ -501,14 +279,6 @@
               </button>
             </div>
             <pre class="trace-code" id="stageCode"></pre>
-          </div>
-        </div>
-
-        <div class="stage-actions">
-          <span class="hint" id="stageHint">No account data is opened.</span>
-          <div>
-            <button class="quiet" id="resetDemo">Reset</button>
-            <button class="primary" id="nextStep">Preview request</button>
           </div>
         </div>
       </article>
@@ -799,6 +569,12 @@ await mcp.callTool("grant.revoke", {
       ];
 
       function syncModeTabs() {
+        $("#stageSplit").setAttribute("aria-labelledby", "tab-mode-" + state.delivery);
+        $("#recipient").textContent = state.delivery === "direct" ? "Agent" : "Extension";
+        const grant = $("#grantState");
+        grant.textContent = state.revoked ? "Grant revoked" : state.approved ? "Grant active" : "No grant";
+        grant.classList.toggle("active", Boolean(activeGrantCount()));
+        grant.classList.toggle("revoked", state.revoked);
         for (const tab of modeTabs) {
           const active = tab.dataset.mode === state.delivery;
           tab.setAttribute("aria-selected", active ? "true" : "false");
@@ -814,6 +590,7 @@ await mcp.callTool("grant.revoke", {
         description.textContent = screen.description();
         hint.textContent = screen.hint();
         next.textContent = screen.button();
+        next.disabled = state.step === 3 && !isMissingReady();
         codeLabel.textContent = screen.codeLabel;
         body.innerHTML = screen.render();
         renderCode(screen.code());
@@ -821,6 +598,7 @@ await mcp.callTool("grant.revoke", {
         progress.style.width = `${((state.step + 1) / screens.length) * 100}%`;
         steps.forEach((button, index) => {
           button.classList.toggle("active", index === state.step);
+          button.setAttribute("aria-current", index === state.step ? "step" : "false");
           const done =
             (index === 0 && state.maxVisited > 0) ||
             (index === 1 && state.maxVisited > 1) ||
@@ -831,10 +609,12 @@ await mcp.callTool("grant.revoke", {
           button.classList.toggle("done", done && index !== state.step);
           button.setAttribute("aria-disabled", canReachStep(index) ? "false" : "true");
         });
+        document.querySelectorAll(".choice").forEach((button) => button.setAttribute("aria-pressed", String(button.classList.contains("selected"))));
         document.querySelectorAll("[data-delivery]").forEach((button) =>
           button.addEventListener("click", () => {
             state.delivery = button.dataset.delivery;
             render();
+            document.querySelector(".choice.selected").focus({preventScroll:true});
           })
         );
         document.querySelectorAll("[data-missing]").forEach((button) =>
@@ -845,6 +625,8 @@ await mcp.callTool("grant.revoke", {
               state.step = 4;
             }
             render();
+            if (state.step === 4) showStage();
+            else document.querySelector(".choice.selected").focus({preventScroll:true});
           })
         );
       }
@@ -893,9 +675,14 @@ await mcp.callTool("grant.revoke", {
         state.revoked = false;
       }
 
+      function showStage() {
+        title.focus({preventScroll:true});
+        $("#demo").scrollIntoView({block:"start"});
+      }
+
       next.addEventListener("click", () => {
         advance();
-        $("#demo").scrollIntoView({ behavior: "smooth", block: "start" });
+        showStage();
       });
       $("#resetDemo").addEventListener("click", () => { reset(); render(); });
       steps.forEach((button) =>

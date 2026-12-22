@@ -93,7 +93,7 @@ function startReview() {
     article.id = `card-${group.id}`;
     article.setAttribute("aria-label", `Group ${group.letter}`);
     const top = el("div", "card-top");
-    top.append(el("span","group-letter",group.letter),el("span","card-status",drafted?"DRAFT · NOT SAVED":group.reviewed?"REVIEWED":"NEEDS YOUR CONTEXT"));
+    top.append(el("span","group-letter",group.letter),el("span","card-status",drafted?"Draft · not saved":group.reviewed?"Reviewed":"Needs your context"));
     const content = el("div", "card-values");
     content.append(el("h3","",summary.name));
     if (summary.address) content.append(el("p","",summary.address));
@@ -103,7 +103,7 @@ function startReview() {
     group.fields.forEach(f => dl.append(el("dt","",f.label),el("dd","",String(f.value))));
     details.append(dl);
     const meaning = el("div","meaning");
-    meaning.append(el("div","meaning-label","WHAT SHOULD YOUR AGENT KNOW?"));
+    meaning.append(el("div","meaning-label","What should your agent know?"));
     if (group.blocked) meaning.append(el("p","blocked",group.blocked));
     else {
       const presets = el("div","presets");
@@ -118,6 +118,8 @@ function startReview() {
       options.push(["Someone else",{who:"other",role:"unknown",currentness:"unknown"}]);
       for (const [label, patch] of options) {
         const button = el("button","chip",label);
+        const selected = Object.entries(patch).every(([key,value]) => current[key] === value);
+        button.setAttribute("aria-pressed", String(selected));
         button.addEventListener("click",() => {stage(group,patch); document.getElementById(`select-${group.id}-who`)?.focus();});
         presets.append(button);
       }
@@ -138,11 +140,16 @@ function startReview() {
     const bottom = el("div","card-bottom"), skip = el("button","skip-button","Leave for later");
     skip.addEventListener("click",() => {skipped.add(group.id); drafts.delete(group.id); render();});
     bottom.append(el("span","draft-description",drafted?"Ready to review below":group.reviewed?describe(current):"You can leave any answer unknown"),skip);
-    meaning.append(bottom); article.append(top,content,details,meaning);
+    const record = el("div", "record");
+    record.append(top, content, details);
+    meaning.append(bottom);
+    article.append(record, meaning);
     return article;
   }
   function render() {
     if (!state) return;
+    $("reviewed").max = state.groups.length || 1;
+    $("reviewed").value = state.reviewed_count;
     $("stats").textContent = `${state.groups.length} saved groups · ${state.field_count} fields · ${state.reviewed_count} reviewed in this trial`;
     $("source-label").textContent = state.source === "synthetic sample" ? "Synthetic sample · no real data" : "Your profile snapshot · encrypted trial";
     const matching = state.groups.filter(g => (task === "all" || (task === "delivery" ? g.has_address : g.has_contact)));
@@ -168,7 +175,7 @@ function startReview() {
       const active=button.dataset.task===task; button.classList.toggle("active",active); button.setAttribute("aria-pressed",String(active));
     });
   }
-  document.querySelectorAll("[data-task]").forEach(button => button.addEventListener("click",() => {task=button.dataset.task;limit=4;setTaskButtons();render();$("review-title").scrollIntoView({behavior:"smooth",block:"start"});}));
+  document.querySelectorAll("[data-task]").forEach(button => button.addEventListener("click",() => {task=button.dataset.task;limit=4;setTaskButtons();render();$("review-title").scrollIntoView({block:"start"});}));
   $("show-reviewed").addEventListener("click",() => {showReviewed=!showReviewed;render();});
   $("show-more").addEventListener("click",() => {limit+=4;render();});
   $("clear-drafts").addEventListener("click",() => {drafts.clear();render();});
@@ -185,7 +192,7 @@ function startReview() {
     $("confirmation-list").replaceChildren(); $("save-error").textContent="";
     for (const [id,change] of drafts) {
       const group=state.groups.find(g=>g.id===id), summary=values(group), item=el("section","confirm-item");
-      item.append(el("h3","",`${group.letter} · ${summary.name}`),el("p","values",[summary.address,summary.contact].filter(Boolean).join("\n")),el("p","change",`${describe(group)} → ${describe(change)}`),el("p","values",`Applies to the ${group.fields.length} saved fields in this group. No values are edited.`));
+      item.append(el("h3","",`${group.letter} · ${summary.name}`),el("p","values",[summary.address,summary.contact].filter(Boolean).join("\n")),el("p","previous","Before · " + describe(group)),el("p","change","After · " + describe(change)),el("p","values",`Applies to the ${group.fields.length} saved fields in this group. No values are edited.`));
       $("confirmation-list").append(item);
     }
     $("confirm-save").textContent=`Save ${drafts.size} ${drafts.size===1?"meaning":"meanings"} to trial`;
