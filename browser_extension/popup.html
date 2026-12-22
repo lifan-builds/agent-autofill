@@ -26,6 +26,10 @@
   details label { margin-block: 10px 4px; }
   input,button,select { width: 100%; padding: 7px 9px; background: white; color: var(--ink); border: 1px solid #81969e; border-radius: 6px; font: inherit; }
   input,select { font-size: 16px; caret-color: var(--accent); }
+  #requests, #requests::picker(select) { appearance: base-select; }
+  #requests::picker(select) { max-width: anchor-size(width); border: 1px solid #81969e; border-radius: 6px; }
+  #requests option { padding: 7px 9px; white-space: normal; overflow-wrap: anywhere; }
+  #requests option:focus-visible { outline-offset: -3px; }
   button,summary { cursor: pointer; font-weight: 600; }
   button:hover:enabled { background: #e5f3ef; }
   button:disabled { cursor: default; }
