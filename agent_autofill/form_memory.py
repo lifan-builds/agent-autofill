@@ -9,6 +9,7 @@ form metadata into safe matching guidance; it never reads or returns values.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -28,6 +29,7 @@ from .form_classify import (
     normalize_locator_uid,
     safe_country_code,
     safe_state_code,
+    widget_descriptor,
 )
 from .form_dictionaries import (
     _ADDRESS_COMPONENT_SEMANTICS,
@@ -35,6 +37,8 @@ from .form_dictionaries import (
     _CHROME_FIELD_SEMANTICS,
     _COMPOSITE_SEMANTICS,
     _MAX_CANDIDATE_ROWS,
+    _DATE_PARTS,
+    _PERSON_SECTIONS,
 )
 
 __all__ = [
@@ -58,6 +62,8 @@ __all__ = [
 def profile_group_id(field: dict[str, Any]) -> str:
     """Return the stable metadata-only group id used by the broker."""
 
+    if field.get("source_group_id"):
+        return str(field["source_group_id"])
     provenance = field.get("provenance")
     if not isinstance(provenance, dict):
         provenance = {}
@@ -65,6 +71,10 @@ def profile_group_id(field: dict[str, Any]) -> str:
     source_key = provenance.get("source_guid") or provenance.get("source_guid_hash")
     if isinstance(profile_id, str) and isinstance(source_key, str):
         grouping_key = f"{profile_id}\0{source_key}"
+        if field.get("persona"):
+            grouping_key += f"\0{field['persona']}"
+    elif field.get("persona"):
+        grouping_key = f"persona\0{field['persona']}"
     else:
         grouping_key = f"local\0{field.get('field_id', '')}"
     digest = hashlib.sha256(grouping_key.encode("utf-8")).hexdigest()[:24]
@@ -155,6 +165,8 @@ def _candidate_score(terms: _MatchTerms, normalized: str, semantic: str | None) 
     score = 0
     if semantic and semantic in terms.semantics:
         score += 100
+    elif semantic in _DATE_PARTS.values() and "date_of_birth" in terms.semantics:
+        score += 30
     if normalized and normalized == display:
         score += 80
     if normalized and normalized == field_id:
@@ -312,6 +324,29 @@ class _Candidate:
         self.matches_self = isinstance(info, dict) and info.get("matches_self_profile") is True
 
 
+def _form_persona(
+    section: str | None, requested: str | None,
+    subjects: set[str], roles: dict[str, set[str]],
+) -> str | None:
+    """Bind a family section to one subject before scoring or applying feedback."""
+    if section == "ambiguous":
+        return ""
+    if not section or section not in _PERSON_SECTIONS.values():
+        if requested or len(subjects) < 2:
+            return requested
+        return ""  # A mixed family pool needs an explicit choice.
+    choices = roles.get(section, set())
+    if not choices and section in subjects:
+        choices = {section}
+    if not choices and section in {"patient", "dependent"}:
+        choices = {s for s in subjects if s == "dependent" or s.startswith("dependent_")}
+        if section == "patient" and requested and not roles.get(section):
+            choices = {requested}
+    if requested:
+        return requested if requested in choices else ""
+    return next(iter(choices)) if len(choices) == 1 else ""
+
+
 def match_form_fields(
     fields: list[dict[str, Any]],
     profile_fields: list[dict[str, Any]],
@@ -320,10 +355,20 @@ def match_form_fields(
     target_origin: str | None = None,
     purpose: str | None = None,
     group_metadata: dict[str, dict[str, Any]] | None = None,
+    persona: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return value-free mapping guidance for visible form fields."""
 
-    classified = [classify_form_field(raw) for raw in fields]
+    if persona is not None:
+        if not isinstance(persona, str) or not persona.strip():
+            raise ValueError("persona must be nonempty text")
+        persona = persona.strip().lower()
+    classified = [classify_form_field(raw, target_origin=target_origin) for raw in fields]
+    parts = {item.normalized_label for item in classified if not item.routed_status}
+    if _DATE_PARTS.keys() <= parts:
+        classified = [replace(item, semantic=_DATE_PARTS[item.normalized_label])
+                      if not item.routed_status and not item.semantic and item.normalized_label in _DATE_PARTS
+                      else item for item in classified]
     scorable = [
         item.routed_status is None and not _is_address_line2_field(raw, item.label)
         for raw, item in zip(fields, classified, strict=True)
@@ -332,7 +377,16 @@ def match_form_fields(
     group_is_structured: set[str] = set()
     eligible_fields: list[_Candidate] = []
     excluded_fields: list[dict[str, Any]] = []
+    subjects: set[str] = set()
+    roles: dict[str, set[str]] = {}
     for field in (profile_fields if any(scorable) else ()):
+        group = (group_metadata or {}).get(profile_group_id(field), {})
+        if group.get("persona") and not field.get("persona"):
+            field = {**field, "persona": group["persona"], "source_group_id": profile_group_id(field)}
+        if field.get("persona"):
+            subjects.add(field["persona"])
+            for role in field.get("persona_roles", ()):
+                roles.setdefault(role, set()).add(field["persona"])
         ok, bonus, unverified = _scope_eligibility(field, target_origin, purpose)
         if not ok:
             excluded_fields.append(field)
@@ -386,6 +440,7 @@ def match_form_fields(
                 "detected": True, "action": "Use Touch ID or the system passkey prompt",
                 **({"trigger_uid": uid} if uid else {}),
             }
+        base.update(widget_descriptor(raw, item))
         locator_hints = _locator_hints(raw)
         if locator_hints:
             base["locator_hints"] = locator_hints
@@ -415,6 +470,12 @@ def match_form_fields(
         if section:
             base["section"] = section
 
+        selected = _form_persona(section, persona, subjects, roles)
+        if (semantic in {"emergency_contact_name", "emergency_contact_phone"}
+                and "emergency_contact" not in subjects and "emergency_contact" not in roles):
+            selected = _form_persona(None, persona, subjects, roles)
+        if selected:
+            base["persona"] = selected
         split_phone = _is_split_phone_field(raw, label, semantic)
         composite_semantics = _COMPOSITE_SEMANTICS.get(normalized)
         preference = (
@@ -428,9 +489,7 @@ def match_form_fields(
             if semantic in _ADDRESS_COMPONENT_SEMANTICS
             else None
         )
-        has_learned_preference = bool(preference) or bool(
-            preferred_group_id and semantic in _ADDRESS_COMPONENT_SEMANTICS
-        )
+        has_learned_preference = False
 
         use_coverage = (
             multi_component_address_form
@@ -440,6 +499,8 @@ def match_form_fields(
         )
         scored_entries: list[tuple[int, _Candidate]] = []
         for candidate in (eligible_fields if can_score else ()):
+            if selected is not None and (not selected or candidate.field.get("persona") != selected):
+                continue
             terms = candidate.terms
             if use_coverage and semantic in terms.semantics:
                 score = 120 + group_address_coverage[candidate.gid] * 60
@@ -458,6 +519,7 @@ def match_form_fields(
                 isinstance(preferred_group_id, str) and candidate.gid == preferred_group_id
             ):
                 score += 1000
+                has_learned_preference = True
             scored_entries.append((score, candidate))
 
         scored_entries.sort(
@@ -471,13 +533,14 @@ def match_form_fields(
         )
 
         if not scored_entries:
-            excluded_matches = can_score and any(
+            excluded_matches = can_score and selected is None and any(
                 _candidate_score(terms, normalized, semantic) > 0
                 or (composite_semantics and not terms.semantics.isdisjoint(composite_semantics))
                 for terms in map(_MatchTerms, excluded_fields)
             )
             status = "missing"
             reason = (
+                "choose a persona for this section" if selected == "" else
                 "saved profile fields for this label are restricted to other origins or purposes"
                 if excluded_matches
                 else "no compatible saved profile field"

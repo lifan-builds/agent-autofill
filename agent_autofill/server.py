@@ -88,6 +88,8 @@ def _call(
         ctx = ctx_cls(broker)
         ctx_fn = ctx.write if name == "write_context" else ctx.retrieve
         return _invoke_bound(name, ctx_fn, (agent,), params)
+    if name == "match_form_fields":
+        params["agent_id"] = agent
     dispatch: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {
         "list_sources": (broker.list_sources, ()),
         "list_profile_fields": (broker.list_profile_fields, ()),

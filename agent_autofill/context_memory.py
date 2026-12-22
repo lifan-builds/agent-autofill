@@ -11,7 +11,8 @@ from __future__ import annotations
 import re
 from datetime import date
 
-from .form_memory import normalize_form_label
+from .form_memory import normalize_form_label, profile_group_id
+from .form_dictionaries import _PERSON_SECTIONS
 from .service import (
     _RECORD_ENTRY_KEYS,
     AuthorizationError,
@@ -73,6 +74,37 @@ class ContextMemory:
                                   trusted_local=not write and self.broker._is_trusted_local(agent))
             snapshots.append(("profile", fid, item))
         return snapshots
+
+    def persona_fields(self, fields, agent_id, origin, purpose):
+        """Join confirmed subjects and semantic keys to the exact reviewed field revisions."""
+        by_id = {field["field_id"]: field for field in fields}
+        conflicts = set()
+        for row in self._rows():
+            if (row["kind"] != "bundle" or row["authority"] != "confirmed"
+                    or row["data"]["currentness"] != "current" or not scope_matches(row, origin, purpose)):
+                continue
+            try:
+                if agent_id is not None:
+                    self._authorized_fields(agent_id, row["field_ids"], origin, purpose)
+            except (AuthorizationError, BrokerError):
+                continue
+            if not self._fresh(row):
+                continue
+            data = row["data"]
+            subject = data["subject"].lower()
+            for semantic, fid in data["fields"].items():
+                field = by_id.get(fid)
+                if field is None or field.get("updated_at") != row["field_versions"][fid]:
+                    continue
+                if field.get("persona", subject) != subject:
+                    conflicts.add(fid)
+                    continue
+                field.setdefault("source_group_id", profile_group_id(field))
+                field["persona"] = subject
+                role = normalize_form_label(data["role"])
+                field.setdefault("persona_roles", []).append(_PERSON_SECTIONS.get(role, role))
+                field.setdefault("bundle_semantics", []).append(semantic)
+        return [f for f in fields if f["field_id"] not in conflicts]
 
     def write(self, agent_id, **kwargs):
         puts, expected, audit, result = self._prepare_write(agent_id, **kwargs)

@@ -94,7 +94,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "match_credentials",
-        "description": "Find credential metadata for an exact site host or same registrable domain (eTLD+1 SSO/Auth subdomains ranked right below exact-host) without returning secrets.",
+        "description": "Return value-free sign-in guidance ranked by exact host, explicit linked origin, then same registrable domain. Pass the observed auth_state and carry the selected credential_id across redirects and OTP steps. An authenticated page skips lookup. For a proxy chooser pass proxy_select and the intended proxy_profile. Provider-only pages return matching Google or Apple sign-in methods. Links help discovery and never grant secret access.",
         "inputSchema": {
             "type": "object",
             "anyOf": [{"required": ["target_origin"]}, {"required": ["origin"]}],
@@ -103,6 +103,9 @@ TOOLS: list[dict[str, Any]] = [
                 "webauthn": {"type": "boolean"},
                 "agent_id": {"type": "string"},
                 "target_origin": {"type": "string"},
+                "auth_state": {"enum": ["authenticated", "logged_out", "login_username", "login_password", "login_sso_only", "google_sso", "apple_sso", "otp_challenge", "proxy_select"]},
+                "credential_id": {"type": "string"},
+                "proxy_profile": {"type": "string"},
                 "username_hint": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -111,7 +114,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "request_profile_fields",
-        "description": "Read selected profile values; when group_id is specified, constrains the read to that profile group and resolves semantic field_type names (such as phone, street, city, state, postcode) to that group's concrete field_ids.",
+        "description": "Read selected profile values. Pass persona to select that subject by field ID or unique semantic name from tagged fields and current confirmed bundles for this origin and purpose. When group_id is specified, constrains the read to that profile group and resolves semantic field_type names (such as phone, street, city, state, postcode) to that group's concrete field_ids.",
         "inputSchema": {
             "type": "object",
             "required": ["field_ids"],
@@ -120,6 +123,7 @@ TOOLS: list[dict[str, Any]] = [
                 "field_ids": {"type": "array", "items": {"type": "string"}},
                 "target_origin": {"type": "string"},
                 "purpose": {"type": "string"},
+                "persona": {"type": "string"},
                 "group_id": {"type": "string"},
                 "bundle_id": {"type": "string", "description": "Constrain the read to one fresh authorized contextual bundle in this origin and purpose."},
             },
@@ -127,12 +131,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "match_form_fields",
-        "description": "Build a value-free ranked record table for an acting LLM: it can use the top saved record, ask one focused question when the table is unclear, and record a confirmed choice for the next match. Shipping/task hints, consent hints, and page defaults stay separate from saved data.",
+        "description": "Build a value-free ranked record table for an acting LLM: it can use the top saved record, ask one focused question when the table is unclear, and record a confirmed choice for the next match. Shipping/task hints, consent hints, and page defaults stay separate from saved data. Pass persona to scope all fields to one subject. Use group_legend for mixed patient, guardian, subscriber or dependent forms. Pass tag, role and aria_autocomplete for dropdowns, and tag and src without query parameters for hosted payment frames. Descriptors include fill_strategy and never submit a form.",
         "inputSchema": {
             "type": "object",
             "required": ["fields"],
             "properties": {
                 "agent_id": {"type": "string"},
+                "persona": {"type": "string"},
                 "fields": {
                     "type": "array",
                     "items": {
@@ -147,6 +152,11 @@ TOOLS: list[dict[str, Any]] = [
                             "autocomplete": {"type": "string"},
                             "webauthn": {"type": "boolean"},
                             "type": {"type": "string"},
+                            "tag": {"type": "string"},
+                            "title": {"type": "string"},
+                            "src": {"type": "string"},
+                            "aria_haspopup": {"type": "string"},
+                            "aria_autocomplete": {"type": "string"},
                             "role": {"type": "string"},
                             "aria_label": {"type": "string"},
                             "placeholder": {"type": "string"},
@@ -234,7 +244,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "write_records",
-        "description": "Persist explicitly confirmed profile, credential, or financial records.",
+        "description": "Persist explicitly confirmed profile, credential, or financial records. Profile entries can specify persona (self, spouse, dependent_1, business). Credential entries can include linked_origins (exact HTTP or HTTPS origins), auth_method (password, google_sso, apple_sso, passkey, magic_link), sso_account_hint, proxy_profiles (persona IDs), post_login_notes and date_last_used (ISO timestamp). Use only nonsecret hints. Passwordless methods can omit password.",
         "inputSchema": {
             "type": "object",
             "required": ["target_origin", "purpose", "confirmed", "entries"],
@@ -685,7 +695,7 @@ _CORE = {
     "get_task_context": "Find authorized context for requested fields.",
     "write_records": "Save confirmed records.",
     "list_sources": "List configured sources.",
-    "match_credentials": "Match login metadata.",
+    "match_credentials": "Match login metadata and carry credential_id across sign-in steps.",
     "request_profile_fields": "Read selected profile fields.",
     "match_form_fields": "Rank value-free form matches.",
     "request_credential": "Use delivery=fmu with target_origin and purpose for a handle.",

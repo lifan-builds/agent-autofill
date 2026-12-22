@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from .form_classify import _field_semantics
 from .form_memory import (
     _CHROME_FIELD_SEMANTICS,
     build_group_summary,
@@ -281,10 +282,12 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
         allowed_origins: list[str] | None = None,
         allowed_purposes: list[str] | None = None,
         provenance: dict[str, Any] | None = None,
+        persona: str | None = None,
     ) -> None:
         record = self._prepare_profile_record(
             {
                 "record_type": "profile",
+                "persona": persona,
                 "record_id": field_id,
                 "category": category,
                 "display_name": display_name,
@@ -495,6 +498,7 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
                 group_id,
                 {
                     "group_id": group_id,
+                    **({"persona": item["persona"]} if item.get("persona") else {}),
                     "source": source,
                     "source_profile_id": profile_id,
                     "field_ids": [],
@@ -690,6 +694,9 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
         limit: int = 100,
         target_origin: str | None = None,
         purpose: str | None = None,
+        persona: str | None = None,
+        *,
+        agent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return value-free mapping and missing-field guidance."""
 
@@ -724,14 +731,23 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
         group_metadata = {
             group["group_id"]: group for group in self.list_profile_groups()
         }
+        profile = list(self._iter_profile_fields())
+        if persona is not None:
+            persona = _normal_identifier(persona, "persona")
+        from .context_memory import ContextMemory
+
+        profile = ContextMemory(self).persona_fields(
+            profile, agent_id, target or "local://agent-autofill", normalized_purpose or "local-read"
+        )
         try:
             return _match_form_fields(
                 fields[:bounded],
-                list(self._iter_profile_fields()),
+                profile,
                 preferences,
                 target_origin=target,
                 purpose=normalized_purpose,
                 group_metadata=group_metadata,
+                persona=persona,
             )
         except (TypeError, ValueError) as exc:
             raise BrokerError(str(exc)) from exc
@@ -785,7 +801,7 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
             raise BrokerError("selected_field_ids must contain 1 to 100 items")
         if len(selected_field_ids) > _MAX_SCOPE_ITEMS:
             raise BrokerError("selected_field_ids must contain 1 to 100 items")
-        field_ids = [_normal_field_id(item, "selected field id") for item in selected_field_ids]
+        field_ids = [_normal_identifier(item, "selected field id") for item in selected_field_ids]
         if len(set(field_ids)) != len(field_ids):
             raise BrokerError("selected_field_ids contain duplicates")
         if outcome not in _FORM_MAPPING_OUTCOMES:
@@ -896,6 +912,7 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
         purpose: str | None = None,
         group_id: str | None = None,
         bundle_id: str | None = None,
+        persona: str | None = None,
     ):
         target, purpose = self._read_context(agent_id, target_origin, purpose)
         requested = self._requested_fields(
@@ -903,6 +920,25 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
         )
         if group_id is not None:
             requested = self._resolve_profile_group_fields(group_id, requested)
+        versions = {}
+        if persona is not None:
+            from .context_memory import ContextMemory
+
+            subject = _normal_identifier(persona, "persona")
+            profile = ContextMemory(self).persona_fields(
+                list(self._iter_profile_fields()), agent_id, target, purpose
+            )
+            scoped = {field["field_id"]: field for field in profile if field.get("persona") == subject}
+            resolved = []
+            for key in requested:
+                matches = [key] if key in scoped else [
+                    fid for fid, field in scoped.items() if key in _field_semantics(field)
+                ]
+                if len(matches) != 1 or matches[0] in resolved:
+                    raise BrokerError("field unavailable or ambiguous for persona")
+                resolved.append(matches[0])
+                versions[matches[0]] = scoped[matches[0]]["updated_at"]
+            requested = resolved
         bundle = None
         if bundle_id is not None:
             from .context_memory import ContextMemory, scope_matches
@@ -920,6 +956,8 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
             item = self.store.get("profile", fid)
             if item is None:
                 raise BrokerError(f"unknown profile field: {fid}")
+            if versions and item.get("updated_at") != versions[fid]:
+                raise BrokerError("persona evidence changed during read")
             if bundle is not None and item.get("updated_at") != bundle["field_versions"].get(fid):
                 raise BrokerError("bundle evidence changed during read; review the bundle")
             item = self._profile_defaults(fid, item)

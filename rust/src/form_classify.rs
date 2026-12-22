@@ -5,7 +5,7 @@
 //! matching Python `form_dictionaries.py` + `form_classify.py`.
 
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
@@ -35,105 +35,32 @@ pub fn normalize_form_label(label: &str) -> String {
     RE_SPACE.replace_all(&no_punct, " ").trim().to_string()
 }
 
+#[derive(serde::Deserialize)]
+struct Rules {
+    aliases: HashMap<String, Vec<String>>,
+    autocomplete: HashMap<String, String>,
+    sections: HashMap<String, String>,
+    dates: HashMap<String, String>,
+    providers: HashMap<String, Vec<String>>,
+    sites: HashMap<String, HashMap<String, String>>,
+}
+
+static RULES: LazyLock<Rules> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../agent_autofill/form_site_overrides.json")).unwrap()
+});
+
 pub static ALIAS_TO_SEMANTIC: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
-    let entries: &[(&str, &[&str])] = &[
-        (
-            "email",
-            &[
-                "email",
-                "email address",
-                "work email",
-                "business email",
-                "company email",
-            ],
-        ),
-        ("first_name", &["first name", "given name", "forename"]),
-        ("last_name", &["last name", "family name", "surname"]),
-        ("full_name", &["full name", "name", "your name"]),
-        (
-            "phone",
-            &[
-                "phone",
-                "phone number",
-                "mobile",
-                "mobile number",
-                "telephone",
-                "backup phone",
-                "phone ext",
-            ],
-        ),
-        (
-            "company",
-            &["company", "company name", "organization", "organisation"],
-        ),
-        (
-            "street",
-            &[
-                "street",
-                "street address",
-                "address line 1",
-                "address 1",
-                "street address line 1",
-                "address",
-            ],
-        ),
-        ("city", &["city", "town", "locality", "city town"]),
-        (
-            "state",
-            &[
-                "state",
-                "province",
-                "region",
-                "state province",
-                "state or province",
-                "state province region",
-            ],
-        ),
-        (
-            "postcode",
-            &[
-                "postal code",
-                "zip",
-                "zip code",
-                "postcode",
-                "zip postal code",
-                "zip or postal code",
-            ],
-        ),
-        (
-            "country",
-            &[
-                "country",
-                "country or region",
-                "country territory",
-                "country region",
-            ],
-        ),
-    ];
     let mut map = HashMap::new();
-    for &(semantic, aliases) in entries {
-        for &alias in aliases {
-            map.insert(normalize_form_label(alias), semantic);
+    for (semantic, aliases) in &RULES.aliases {
+        for alias in aliases {
+            map.insert(normalize_form_label(alias), semantic.as_str());
         }
     }
     map
 });
 
 pub fn autocomplete_to_semantic(token: &str) -> Option<&'static str> {
-    match token {
-        "email" => Some("email"),
-        "given-name" => Some("first_name"),
-        "family-name" => Some("last_name"),
-        "name" => Some("full_name"),
-        "tel" | "tel-national" => Some("phone"),
-        "organization" => Some("company"),
-        "street-address" | "address-line1" => Some("street"),
-        "address-level2" => Some("city"),
-        "address-level1" => Some("state"),
-        "postal-code" => Some("postcode"),
-        "country" | "country-name" => Some("country"),
-        _ => None,
-    }
+    RULES.autocomplete.get(token).map(String::as_str)
 }
 
 pub fn chrome_field_semantic(field_type: &str) -> Option<&'static str> {
@@ -333,7 +260,7 @@ fn section_prefix(word: &str) -> Option<&'static str> {
     match word {
         "shipping" | "delivery" => Some("shipping"),
         "billing" => Some("billing"),
-        _ => None,
+        _ => RULES.sections.get(word).map(String::as_str),
     }
 }
 
@@ -421,7 +348,25 @@ pub fn semantic_label(label: &str) -> Option<&'static str> {
     None
 }
 
+pub fn canonical_role(role: &str) -> String {
+    let normalized = normalize_form_label(role);
+    RULES.sections.get(&normalized).cloned().unwrap_or(normalized)
+}
+
+pub fn is_person_section(section: &str) -> bool {
+    RULES.sections.values().any(|v| v == section)
+}
+
 fn infer_section(raw: &Map<String, Value>, label: &str) -> Option<String> {
+    let text = |key| raw.get(key).and_then(Value::as_str).unwrap_or_default();
+    for value in [text("section"), text("group_legend"), label, text("name")] {
+        let norm = format!(" {} ", normalize_form_label(value));
+        let roles: HashSet<_> = RULES.sections.iter()
+            .filter(|(term, _)| norm.contains(&format!(" {term} ")))
+            .map(|(_, role)| role.as_str()).collect();
+        if roles.len() > 1 { return Some("ambiguous".into()); }
+        if let Some(role) = roles.into_iter().next() { return Some(role.into()); }
+    }
     if let Some(explicit) = raw.get("section").and_then(Value::as_str) {
         let low = explicit.trim().to_ascii_lowercase();
         if low == "shipping" || low == "billing" {
@@ -516,9 +461,76 @@ pub fn is_split_phone_field(
     false
 }
 
-fn resolve_semantic(raw: &Map<String, Value>, label: &str) -> Option<&'static str> {
+fn fuzzy_semantic(label: &str) -> Option<&'static str> {
+    let norm = normalize_form_label(label);
+    let tokens: HashSet<_> = norm.split_whitespace().collect();
+    if tokens.len() < 2 { return None; }
+    let mut scores = HashMap::new();
+    for (alias, &semantic) in ALIAS_TO_SEMANTIC.iter() {
+        let words: HashSet<_> = alias.split_whitespace().collect();
+        let overlap = words.intersection(&tokens).count();
+        if overlap < 2 || semantic == "ssn_last4" { continue; }
+        let mut score = 100 * overlap / (words.len() + tokens.len() - overlap);
+        if words.is_subset(&tokens) && format!(" {norm} ").contains(&format!(" {alias} ")) {
+            score += 15;
+        }
+        if score >= 65 {
+            let entry = scores.entry(semantic).or_insert(0);
+            *entry = score.max(*entry);
+        }
+    }
+    let best = *scores.values().max()?;
+    let mut winners = scores.into_iter().filter(|(_, score)| *score == best);
+    let winner = winners.next()?.0;
+    winners.next().is_none().then_some(winner)
+}
+
+fn payment_provider(raw: &Map<String, Value>) -> Option<&'static str> {
+    if !raw.get("tag")?.as_str()?.eq_ignore_ascii_case("iframe") { return None; }
+    let parsed = url::Url::parse(raw.get("src")?.as_str()?).ok()?;
+    if parsed.scheme() != "https" { return None; }
+    let host = parsed.host_str()?.trim_end_matches('.');
+    RULES.providers.iter().find_map(|(provider, domains)| {
+        domains.iter().any(|d| host == d || host.ends_with(&format!(".{d}")))
+            .then_some(provider.as_str())
+    })
+}
+
+pub fn date_part(label: &str) -> Option<&'static str> {
+    RULES.dates.get(label).map(String::as_str)
+}
+
+pub fn widget_descriptor(raw: &Map<String, Value>, item: &FormFieldClassification, base: &mut Map<String, Value>) {
+    let text = |key| raw.get(key).and_then(Value::as_str).unwrap_or_default();
+    if item.routed_status == Some("financial") && text("tag").eq_ignore_ascii_case("iframe") {
+        base.insert("fill_strategy".into(), json!("iframe"));
+        base.insert("provider".into(), json!(payment_provider(raw)));
+        base.insert("requires_confirmation".into(), json!(true));
+    }
+    if item.routed_status.is_some() { return; }
+    if let Some(part) = item.semantic.and_then(|sem| sem.strip_prefix("dob_")) {
+        let format = match part { "month" => "MM", "day" => "DD", _ => "YYYY" };
+        base.insert("fill_strategy".into(), json!("date_part"));
+        base.insert("format".into(), json!(format));
+        base.insert("date_part".into(), json!(part));
+    }
+    if matches!(text("role").to_ascii_lowercase().as_str(), "combobox" | "listbox")
+        || text("aria-haspopup") == "listbox" || text("aria_haspopup") == "listbox" {
+        let searchable = text("tag") == "input"
+            || ["aria-autocomplete", "aria_autocomplete"].iter().any(|k| matches!(text(*k), "list" | "both"));
+        base.insert("fill_strategy".into(), json!("combobox"));
+        base.insert("select".into(), json!("exact_option"));
+        base.insert("searchable".into(), json!(searchable));
+    }
+}
+
+fn resolve_semantic(raw: &Map<String, Value>, label: &str, target_origin: Option<&str>) -> Option<&'static str> {
     if is_address_line2_field(raw, label) {
         return None;
+    }
+    let normalized = normalize_form_label(label);
+    if let Some(sem) = target_origin.and_then(|o| RULES.sites.get(o)).and_then(|site| site.get(&normalized)) {
+        return Some(sem);
     }
     if let Some(sem) = semantic_label(label) {
         return Some(sem);
@@ -532,7 +544,7 @@ fn resolve_semantic(raw: &Map<String, Value>, label: &str) -> Option<&'static st
     {
         return Some(sem);
     }
-    for key in ["aria_label", "placeholder", "name"] {
+    for key in ["aria_label", "aria-label", "placeholder", "name"] {
         if let Some(cand) = raw.get(key).and_then(Value::as_str)
             && !cand.trim().is_empty()
             && let Some(sem) = semantic_label(cand)
@@ -548,7 +560,15 @@ fn resolve_semantic(raw: &Map<String, Value>, label: &str) -> Option<&'static st
     {
         Some("email") => Some("email"),
         Some("tel") => Some("phone"),
-        _ => None,
+        _ if raw.get("group_legend").and_then(Value::as_str).and_then(semantic_label) == Some("date_of_birth") => {
+            match normalized.as_str() {
+                "month" => Some("dob_month"),
+                "day" => Some("dob_day"),
+                "year" => Some("dob_year"),
+                _ => date_part(&normalized).or_else(|| fuzzy_semantic(label)),
+            }
+        }
+        _ => fuzzy_semantic(label),
     }
 }
 
@@ -560,12 +580,12 @@ pub fn field_semantics(field: &Map<String, Value>) -> HashSet<&'static str> {
     {
         sems.insert(sem);
     }
-    for key in ["field_id", "display_name"] {
-        if let Some(text) = field.get(key).and_then(Value::as_str)
-            && let Some(sem) = semantic_label(text)
-        {
-            sems.insert(sem);
-        }
+    let fid = field.get("field_id").and_then(Value::as_str).and_then(|s| s.rsplit('.').next());
+    let display = field.get("display_name").and_then(Value::as_str);
+    let bundle_semantics = field.get("bundle_semantics").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str);
+    for text in [fid, display].into_iter().flatten().chain(bundle_semantics) {
+        if let Some(sem) = semantic_label(text) { sems.insert(sem); }
     }
     sems
 }
@@ -600,6 +620,8 @@ pub fn effective_form_field_label(raw: &Map<String, Value>) -> String {
         "label",
         "display_name",
         "aria_label",
+        "aria-label",
+        "title",
         "placeholder",
         "name",
         "autocomplete",
@@ -642,8 +664,9 @@ pub struct FormFieldClassification {
     pub section: Option<String>,
 }
 
-pub fn classify_form_field(raw: &Map<String, Value>) -> Result<FormFieldClassification, BrokerError> {
-    let label = effective_form_field_label(raw);
+pub fn classify_form_field(raw: &Map<String, Value>, target_origin: Option<&str>) -> Result<FormFieldClassification, BrokerError> {
+    let mut label = effective_form_field_label(raw);
+    if label.is_empty() && payment_provider(raw).is_some() { label = "Payment frame".into(); }
     if label.is_empty() {
         return Err(BrokerError::Invalid("each form field needs a label".into()));
     }
@@ -696,7 +719,7 @@ pub fn classify_form_field(raw: &Map<String, Value>) -> Result<FormFieldClassifi
             section: None,
         });
     }
-    if is_financial_field(raw, &label) {
+    if is_financial_field(raw, &label) || payment_provider(raw).is_some() {
         return Ok(FormFieldClassification {
             label,
             normalized_label: normalized,
@@ -773,7 +796,7 @@ pub fn classify_form_field(raw: &Map<String, Value>) -> Result<FormFieldClassifi
         });
     }
 
-    let semantic = resolve_semantic(raw, &label);
+    let semantic = resolve_semantic(raw, &label, target_origin);
     let section = infer_section(raw, &label);
     Ok(FormFieldClassification {
         label,

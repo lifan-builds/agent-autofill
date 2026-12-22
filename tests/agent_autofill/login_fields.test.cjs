@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const source = readFileSync(join(__dirname, '../../browser_extension/login_fields.js'), 'utf8');
 
-function fixture({users = 1, passwords = 1, hidden = false, newPassword = false} = {}) {
+function fixture({users = 1, passwords = 1, controls = [], hidden = false, newPassword = false} = {}) {
   class Input {
     constructor() {
       this.form = 'login'; this.events = []; this.currentValue = ''; this.isConnected = true;
@@ -24,7 +24,9 @@ function fixture({users = 1, passwords = 1, hidden = false, newPassword = false}
   const sandbox = {location: {origin: 'https://example.test'}, HTMLInputElement: Input,
     Event: class { constructor(type) { this.type = type; } },
     getComputedStyle: () => ({visibility: 'visible'}),
-    document: {querySelectorAll: selector => selector === 'input[type="password"]' ? pass : user}};
+    document: {querySelectorAll: selector => selector === 'input[type="password"]' ? pass
+      : selector.includes("button") ? controls.map(textContent => ({textContent}))
+      : selector.includes("username") ? user : []}};
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
   return {sandbox, user, pass, run: (...args) => sandbox.loginPage(...args)};
@@ -304,4 +306,14 @@ test('chrome_save mode stores credential via PasswordCredential without requirin
   assert.equal(stored[0].id, 'lefthand-lab');
   assert.equal(stored[0].password, 'Synthetic!SaveOnly99');
   assert.equal(stored[0].name, 'GitHub Alt');
+});
+
+test('login preflight distinguishes visible sign-out, provider choices and ordinary pages', () => {
+  const state = controls => fixture({users: 0, passwords: 0, controls}).run('check', 'https://example.test').state;
+  assert.equal(state(['Account', 'Sign out']), 'authenticated');
+  assert.equal(state(['Account']), 'missing');
+  assert.equal(state(['Sign in with Apple']), 'apple_sso');
+  assert.equal(state(['Continue with Google']), 'google_sso');
+  assert.equal(state(['Continue with Google', 'Sign in with Apple']), 'login_sso_only');
+  assert.equal(fixture({controls: ['Sign out']}).run('check', 'https://example.test').state, 'password');
 });

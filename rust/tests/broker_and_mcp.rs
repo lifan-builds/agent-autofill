@@ -56,7 +56,7 @@ fn ambiguity_uses_all_groups_and_equal_sort_keys_stay_in_input_order() {
         })
         .collect();
     let rows = match_form_fields(
-        &[input], &saved, &Default::default(), None, None, &Default::default(),
+        &[input], &saved, &Default::default(), None, None, &Default::default(), None,
     ).unwrap();
     let row = &rows[0];
     assert_eq!(row["status"], "ambiguous");

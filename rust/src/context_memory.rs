@@ -125,6 +125,48 @@ pub fn authorized_context_fields(
     Ok(snapshots)
 }
 
+/// Join only confirmed subjects whose reviewed facts are still fresh and authorized.
+pub fn persona_fields(
+    broker: &Broker, agent: &str, origin: &str, purpose: &str,
+    fields: &mut Vec<Map<String, Value>>,
+) -> Result<(), BrokerError> {
+    let indices: HashMap<String, usize> = fields.iter().enumerate()
+        .filter_map(|(i, f)| Some((f.get("field_id")?.as_str()?.to_owned(), i))).collect();
+    let mut conflicts = HashSet::new();
+    for (_, row) in broker.store().list_entries(CONTEXT_NAMESPACE)? {
+        let Some(record) = row.as_object() else { continue };
+        if row["kind"] != "bundle" || row["authority"] != "confirmed"
+            || row["data"]["currentness"] != "current" || !scope_matches(record, origin, purpose) {
+            continue;
+        }
+        let ids = value_string_vec(record.get("field_ids"));
+        if authorized_context_fields(broker, agent, &ids, origin, purpose, false).is_err()
+            || !is_context_fresh(broker, record)? { continue; }
+        let data = &row["data"];
+        let Some(mapping) = data["fields"].as_object() else { continue };
+        let subject = data["subject"].as_str().unwrap_or_default().to_lowercase();
+        let role = crate::form_classify::canonical_role(data["role"].as_str().unwrap_or_default());
+        for (semantic, value) in mapping {
+            let Some(fid) = value.as_str() else { continue };
+            let Some(&idx) = indices.get(fid) else { continue };
+            let field = &mut fields[idx];
+            if field.get("updated_at") != row["field_versions"].get(fid) { continue; }
+            if field.get("persona").is_some_and(|s| s != &subject) {
+                conflicts.insert(fid.to_owned());
+                continue;
+            }
+            let gid = crate::form_memory::profile_group_id(field);
+            field.insert("source_group_id".into(), json!(gid));
+            field.insert("persona".into(), json!(subject));
+            for (key, text) in [("persona_roles", &role), ("bundle_semantics", semantic)] {
+                field.entry(key).or_insert_with(|| json!([])).as_array_mut().unwrap().push(json!(text));
+            }
+        }
+    }
+    fields.retain(|f| !conflicts.contains(f["field_id"].as_str().unwrap_or_default()));
+    Ok(())
+}
+
 pub fn write_context(
     broker: &Broker,
     agent_id: &str,

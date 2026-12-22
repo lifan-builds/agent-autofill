@@ -787,12 +787,7 @@ impl Broker {
         }
         let mut options = json!({"target_origin":origin,"purpose":purpose});
         if channels.iter().any(|c| c == "totp") {
-            let matches = self.match_credentials(
-                Some(&options["target_origin"]),
-                None,
-                Some(&json!(100)),
-                None,
-            )?;
+            let matches = self.match_credentials(json!({"target_origin":origin,"limit":100}).as_object().unwrap())?;
             let mut ids = matches.iter().filter(|m| {
                 m["has_totp"] == true
                     && recipient.is_none_or(|v| {
@@ -1477,6 +1472,21 @@ impl Broker {
         ))
     }
 
+    fn portal_brand(&self, agent_id: &str, target: Option<&str>) -> Result<Option<String>, BrokerError> {
+        if !self.is_trusted_local(agent_id)? { return Ok(None); }
+        let query = json!({"target_origin":target, "limit":2});
+        let matches = self.match_credentials(query.as_object().unwrap())?;
+        if let [row] = matches.as_slice() && row["match"] == "linked-origin"
+            && let Some(host) = row["origin"].as_str().and_then(|o| origin_hostname(o).ok())
+            && let Some(domain) = registrable_domain(&host)
+            && let Some(brand) = domain.split('.').next()
+            && brand.len() >= 3 && !SMS_OTP_BRAND_STOPWORDS.contains(&brand)
+        {
+            return Ok(Some(brand.to_owned()));
+        }
+        Ok(None)
+    }
+
     pub fn request_messages_auth_code(
         &self,
         agent_id: &str,
@@ -1526,7 +1536,8 @@ impl Broker {
             ));
         }
 
-        let brands = self.learned(normalized_target.as_deref(), "brands")?;
+        let mut brands = self.learned(normalized_target.as_deref(), "brands")?;
+        let mut checked_federation = false;
         let source_id_opt = match params.get("source_id") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.as_str()),
@@ -1612,8 +1623,16 @@ impl Broker {
                     &brands,
                 )
             {
-                unmatched = unmatched || age <= max_age_seconds as f64;
-                continue;
+                let before = brands.len();
+                if !checked_federation && extract_webotp_bindings(&m.body).is_empty() {
+                    checked_federation = true;
+                    brands.extend(self.portal_brand(agent_id, normalized_target.as_deref())?);
+                }
+                if before == brands.len() || !sms_matches(&m.sender, &m.body,
+                    normalized_target.as_deref().unwrap_or(""), &brands[before..]) {
+                    unmatched = unmatched || age <= max_age_seconds as f64;
+                    continue;
+                }
             }
             if age > max_age_seconds as f64 {
                 stale = true;

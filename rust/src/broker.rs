@@ -17,14 +17,14 @@ use std::sync::{Arc, LazyLock};
 
 use crate::context_memory::{
     CONTEXT_NAMESPACE, authorized_context_fields, get_task_context, is_context_fresh,
-    scope_matches, write_context,
+    persona_fields, scope_matches, write_context,
 };
 use crate::email_adapter::EmailAdapter;
 use crate::email_mime::EmailMessage;
 use crate::error::BrokerError;
 use crate::messages_adapter::{MessageAdapter, TextMessage};
 use crate::form_classify::{
-    build_group_summary, chrome_field_semantic_ci, effective_form_field_label,
+    build_group_summary, chrome_field_semantic_ci, effective_form_field_label, field_semantics,
     is_ephemeral_locator_uid, masked_recipient_initials, normalize_form_label, safe_country_code,
     safe_state_code,
 };
@@ -47,6 +47,7 @@ pub const PROFILE_ENTRY_KEYS: &[&str] = &[
     "record_type",
     "record_id",
     "field_id",
+    "persona",
     "category",
     "display_name",
     "value",
@@ -65,12 +66,90 @@ const CREDENTIAL_ENTRY_KEYS: &[&str] = &[
     "username",
     "password",
     "totp_uri",
+    "linked_origins",
+    "auth_method",
+    "sso_account_hint",
+    "proxy_profiles",
+    "post_login_notes",
+    "date_last_used",
     "note",
     "sensitivity",
     "allowed_origins",
     "allowed_purposes",
     "provenance",
 ];
+
+const LOGIN_METADATA: &[&str] = &[
+    "linked_origins", "auth_method", "sso_account_hint", "proxy_profiles",
+    "post_login_notes", "date_last_used",
+];
+
+fn login_metadata(entry: &Map<String, Value>, prior: Option<&Value>) -> Result<Map<String, Value>, BrokerError> {
+    let mut meta = Map::new();
+    for &key in LOGIN_METADATA {
+        let Some(v) = entry.get(key).filter(|v| !v.is_null()).or_else(|| prior?.get(key)) else {
+            continue;
+        };
+        let value = match key {
+            "linked_origins" => {
+                let links = scope_origins(Some(v), key)?;
+                if (links.is_empty() && v != &json!([])) || links.iter().any(|s| !s.contains("://") || s.contains('*')) {
+                    return Err(BrokerError::Invalid("linked_origins must be explicit HTTP or HTTPS origins".into()));
+                }
+                json!(links)
+            }
+            "proxy_profiles" => {
+                let values = v.as_array().filter(|a| a.len() <= MAX_SCOPE_ITEMS)
+                    .ok_or_else(|| BrokerError::Invalid("invalid proxy_profiles".into()))?;
+                let mut profiles = Vec::new();
+                for raw in values {
+                    let profile = normal_identifier(Some(raw), "proxy profile")?;
+                    if !profiles.contains(&profile) { profiles.push(profile); }
+                }
+                json!(profiles)
+            }
+            _ => {
+                let text = normal_text(Some(v), key, true, true)?;
+                if key == "auth_method" && !matches!(text.as_str(), "password" | "apple_sso" | "google_sso" | "passkey" | "magic_link") {
+                    return Err(BrokerError::Invalid("invalid auth_method".into()));
+                }
+                if key == "date_last_used" && parse_iso_datetime(&text).is_none() {
+                    return Err(BrokerError::Invalid("invalid date_last_used".into()));
+                }
+                if matches!(key, "post_login_notes" | "sso_account_hint") &&
+                    (contains_raw_financial_number(&text) || text.to_lowercase().contains("otpauth://")) {
+                    return Err(BrokerError::Invalid("login hints must not contain secrets".into()));
+                }
+                text.into()
+            }
+        };
+        meta.insert(key.into(), value);
+    }
+    Ok(meta)
+}
+
+fn login_rank(meta: &Value) -> (std::cmp::Reverse<i64>, &str) {
+    let stamp = meta.get("date_last_used").unwrap_or(&meta["updated_at"]);
+    let rank = stamp.as_str().and_then(parse_iso_datetime).map_or(0, |t| t.timestamp_micros());
+    (std::cmp::Reverse(rank), meta["credential_id"].as_str().unwrap_or_default())
+}
+
+fn login_step<'a>(meta: &'a Map<String, Value>, state: &str, proxy: Option<&str>) -> Option<&'a str> {
+    let method = meta.get("auth_method").and_then(Value::as_str).unwrap_or("password");
+    match state {
+        "proxy_select" => {
+            let profiles = value_string_vec(meta.get("proxy_profiles"));
+            (!profiles.is_empty() && proxy.is_none_or(|p| profiles.iter().any(|s| s == p))).then_some("select_proxy")
+        }
+        "otp_challenge" => Some("request_otp"),
+        "google_sso" | "apple_sso" | "login_sso_only" =>
+            (matches!(method, "google_sso" | "apple_sso") && (state == method || state == "login_sso_only")).then_some(method),
+        _ if method != "password" => Some(method),
+        "login_username" => Some("fill_username"),
+        "login_password" => Some("fill_password"),
+        _ => Some("login"),
+    }
+}
 
 const FINANCIAL_ENTRY_KEYS: &[&str] = &[
     "record_type",
@@ -833,7 +912,7 @@ impl Broker {
         let val = profile_scalar(raw_val, "profile value")?;
         let prov = safe_provenance(entry.get("provenance"), "local-profile")?;
 
-        Ok(json!({
+        let mut record = json!({
             "field_id": field_id,
             "category": category,
             "display_name": display_name,
@@ -843,7 +922,14 @@ impl Broker {
             "allowed_purposes": purposes,
             "provenance": Value::Object(prov),
             "updated_at": now_iso(),
-        }))
+        });
+        if let Some(v) = entry.get("persona").filter(|v| !v.is_null()) {
+            record["persona"] = normal_identifier(Some(v), "persona")?.into();
+        } else if let Some(current) = self.store.get("profile", &field_id)?
+            && let Some(persona) = current.get("persona") {
+            record["persona"] = persona.clone();
+        }
+        Ok(record)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1137,6 +1223,9 @@ impl Broker {
             groups.entry(gid.clone()).or_insert_with(|| {
                 let mut m = Map::new();
                 m.insert("group_id".into(), Value::String(gid.clone()));
+                if let Some(subject) = item.get("persona") {
+                    m.insert("persona".into(), subject.clone());
+                }
                 m.insert("source".into(), Value::String(source.to_string()));
                 m.insert(
                     "source_profile_id".into(),
@@ -1474,12 +1563,14 @@ impl Broker {
     }
 
     pub fn match_form_fields(
-        &self,
-        fields_val: Option<&Value>,
-        limit: Option<&Value>,
-        target_origin: Option<&Value>,
-        purpose: Option<&Value>,
+        &self, agent: &str, params: &Map<String, Value>,
     ) -> Result<Vec<Value>, BrokerError> {
+        let fields_val = params.get("fields");
+        let limit = params.get("limit");
+        let target_origin = params.get("target_origin");
+        let purpose = params.get("purpose");
+        let persona = params.get("persona").filter(|v| !v.is_null())
+            .map(|v| normal_identifier(Some(v), "persona")).transpose()?;
         let arr = fields_val
             .and_then(Value::as_array)
             .ok_or_else(|| BrokerError::Invalid("fields must contain 1 to 100 items".into()))?;
@@ -1536,8 +1627,9 @@ impl Broker {
                 Some((gid, g))
             })
             .collect();
-        let profile_fields = self.iter_profile_fields(None, None)?;
-
+        let mut profile_fields = self.iter_profile_fields(None, None)?;
+        persona_fields(self, agent, norm_target.as_deref().unwrap_or("local://agent-autofill"),
+            norm_purpose.as_deref().unwrap_or("local-read"), &mut profile_fields)?;
         match_form_fields_impl(
             &field_objs,
             &profile_fields,
@@ -1545,6 +1637,7 @@ impl Broker {
             norm_target.as_deref(),
             norm_purpose.as_deref(),
             &group_metadata,
+            persona.as_deref(),
         )
     }
 
@@ -1606,7 +1699,7 @@ impl Broker {
         let mut field_ids = Vec::with_capacity(sel_arr.len());
         let mut seen = HashSet::new();
         for item in sel_arr {
-            let fid = normal_field_id(Some(item), "selected field id")?;
+            let fid = normal_identifier(Some(item), "selected field id")?;
             if !seen.insert(fid.clone()) {
                 return Err(BrokerError::Invalid(
                     "selected_field_ids contain duplicates".into(),
@@ -1777,6 +1870,26 @@ impl Broker {
             requested = self.resolve_profile_group_fields(gid_str, &requested)?;
         }
 
+        let mut versions = HashMap::new();
+        if let Some(v) = params.get("persona").filter(|v| !v.is_null()) {
+            let subject = normal_identifier(Some(v), "persona")?;
+            let mut fields = self.iter_profile_fields(None, None)?;
+            persona_fields(self, agent_id, &target, &purpose, &mut fields)?;
+            fields.retain(|f| f.get("persona").is_some_and(|s| s == &subject));
+            let mut resolved = Vec::new();
+            for key in &requested {
+                let exact = fields.iter().any(|field| field["field_id"] == *key);
+                let mut matches = fields.iter().filter(|f| {
+                    if exact { f["field_id"] == *key } else { field_semantics(f).contains(key.as_str()) }
+                });
+                let field = matches.next().filter(|f| matches.next().is_none() && !versions.contains_key(f["field_id"].as_str().unwrap()))
+                    .ok_or_else(|| BrokerError::Invalid("field unavailable or ambiguous for persona".into()))?;
+                let id = field["field_id"].as_str().unwrap().to_owned();
+                versions.insert(id.clone(), field["updated_at"].clone());
+                resolved.push(id);
+            }
+            requested = resolved;
+        }
         let mut bundle: Option<Map<String, Value>> = None;
         if let Some(bid_val) = params.get("bundle_id").filter(|v| !v.is_null()) {
             let bid = normal_identifier(Some(bid_val), "bundle_id")?;
@@ -1813,6 +1926,9 @@ impl Broker {
                 .store
                 .get("profile", fid)?
                 .ok_or_else(|| BrokerError::Invalid(format!("unknown profile field: {fid}")))?;
+            if !versions.is_empty() && versions.get(fid) != raw_item.get("updated_at") {
+                return Err(BrokerError::Invalid("persona evidence changed during read".into()));
+            }
             if let Some(ref b) = bundle
                 && raw_item.get("updated_at")
                     != b.get("field_versions")
@@ -1956,6 +2072,11 @@ impl Broker {
         meta.insert("name".into(), item["name"].clone());
         meta.insert("origin".into(), item["origin"].clone());
         meta.insert("username".into(), item["username"].clone());
+        for &key in LOGIN_METADATA {
+            if let Some(value) = item.get(key) {
+                meta.insert(key.into(), value.clone());
+            }
+        }
         meta.insert("has_totp".into(), json!(item.get("totp_uri").and_then(Value::as_str).is_some_and(|u| !u.is_empty())));
         meta.insert("field_ids".into(), json!(CREDENTIAL_FIELDS));
         meta.insert("allowed_origins".into(), item["allowed_origins"].clone());
@@ -1990,10 +2111,13 @@ impl Broker {
             false,
             false,
         )?;
+        let current = self.store.get("credential", &cid)?
+            .filter(|v| v["origin"] == stored_origin && v["username"] == username);
+        let hints = login_metadata(entry, current.as_ref())?;
         let password = SecretString::new(normal_text(
-            entry.get("password"),
+            entry.get("password").or(Some(&empty)),
             "credential password",
-            true,
+            hints.get("auth_method").is_none_or(|v| v == "password"),
             false,
         )?);
         let note = normal_text(
@@ -2035,7 +2159,6 @@ impl Broker {
                 }
             });
         let created_at = now_iso();
-        let updated_at = now_iso();
         let mut record = json!({
             "credential_id": cid,
             "name": name,
@@ -2049,14 +2172,13 @@ impl Broker {
             "chrome_sync_status": chrome_sync_status,
             "provenance": Value::Object(prov),
             "created_at": created_at,
-            "updated_at": updated_at,
+            "updated_at": created_at,
         });
+        record.as_object_mut().unwrap().extend(hints);
         if let Some(value) = entry.get("totp_uri").filter(|v| !v.is_null()) {
             crate::totp::validate(value.as_str().ok_or_else(|| BrokerError::Invalid("invalid TOTP configuration".into()))?)?;
             record["totp_uri"] = value.clone();
-        } else if let Some(current) = self.store.get("credential", &cid)?
-            && current["username"] == record["username"] && current["origin"] == record["origin"]
-            && current["totp_uri"].is_string()
+        } else if let Some(current) = current && current["totp_uri"].is_string()
         {
             record["totp_uri"] = current["totp_uri"].clone();
         }
@@ -2067,13 +2189,8 @@ impl Broker {
         &self,
         params: &Map<String, Value>,
     ) -> Result<Vec<Value>, BrokerError> {
-        if let Some(to) = params.get("target_origin").filter(|v| !v.is_null()) {
-            return self.match_credentials(
-                Some(to),
-                params.get("username_hint"),
-                params.get("limit"),
-                params.get("offset"),
-            );
+        if params.get("target_origin").is_some_and(|v| !v.is_null()) {
+            return self.match_credentials(params);
         }
         let norm_query = match params.get("query").filter(|v| !v.is_null()) {
             Some(v) => Some(normal_text(Some(v), "query", true, true)?.to_lowercase()),
@@ -2126,14 +2243,20 @@ impl Broker {
         Ok(metadata_page(out, lim, off))
     }
 
-    pub fn match_credentials(
-        &self,
-        target_origin: Option<&Value>,
-        username_hint: Option<&Value>,
-        limit: Option<&Value>,
-        offset: Option<&Value>,
-    ) -> Result<Vec<Value>, BrokerError> {
-        let target = normalize_origin(target_origin, "target_origin")?;
+    pub fn match_credentials(&self, params: &Map<String, Value>) -> Result<Vec<Value>, BrokerError> {
+        let target = normalize_origin(params.get("target_origin"), "target_origin")?;
+        let username_hint = params.get("username_hint");
+        let state = params.get("auth_state").filter(|v| !v.is_null()).map(|v| v.as_str().unwrap_or(""));
+        match state {
+            Some("authenticated") => return Ok(Vec::new()),
+            None | Some("logged_out" | "login_username" | "login_password" | "login_sso_only" |
+                "google_sso" | "apple_sso" | "otp_challenge" | "proxy_select") => (),
+            _ => return Err(BrokerError::Invalid("invalid auth_state".into())),
+        }
+        let id = |key| params.get(key).filter(|v| !v.is_null())
+            .map(|v| normal_identifier(Some(v), key)).transpose();
+        let pinned = id("credential_id")?;
+        let proxy = id("proxy_profile")?;
         let target_host = origin_hostname(&target)?;
         let target_reg = registrable_domain(&target_host);
         let hint = match username_hint.filter(|v| !v.is_null()) {
@@ -2141,8 +2264,11 @@ impl Broker {
             None => String::new(),
         };
 
-        let mut ranked: Vec<((u8, u8, String, String), Value)> = Vec::new();
+        let mut ranked: HashMap<_, ((u8, u8, String, String), Value)> = HashMap::new();
         for (key, raw_item) in self.store.list_entries("credential")? {
+            if pinned.as_ref().is_some_and(|id| *id != key) {
+                continue;
+            }
             let item = self.credential_defaults(&key, &raw_item)?;
             let origin_str = item.get("origin").and_then(Value::as_str).unwrap_or("");
             let Ok(norm_origin) = normalize_origin_str(origin_str, "credential origin") else {
@@ -2152,20 +2278,12 @@ impl Broker {
                 continue;
             };
             let allowed_origins = value_string_vec(item.get("allowed_origins"));
-            let (match_kind, tier, subtier) = if host == target_host
-                || allowed_origins
-                    .iter()
-                    .any(|a| origin_matches(Some(a.as_str()), Some(&target)))
-            {
-                (
-                    if host == target_host {
-                        "exact-host"
-                    } else {
-                        "registrable-domain"
-                    },
-                    if host == target_host { 0u8 } else { 1u8 },
-                    if norm_origin == target { 0u8 } else { 1u8 },
-                )
+            let (match_kind, tier, subtier) = if host == target_host {
+                ("exact-host", 0, u8::from(norm_origin != target))
+            } else if value_string_vec(item.get("linked_origins")).contains(&target) {
+                ("linked-origin", 1, 0)
+            } else if allowed_origins.iter().any(|a| origin_matches(Some(a), Some(&target))) {
+                ("registrable-domain", 1, 1)
             } else if let Some(ref treg) = target_reg
                 && registrable_domain(&host).as_deref() == Some(treg.as_str())
             {
@@ -2180,7 +2298,7 @@ impl Broker {
                 {
                     continue;
                 }
-                ("registrable-domain", 1u8, sso_subdomain_rank(&host, treg))
+                ("registrable-domain", 2u8, sso_subdomain_rank(&host, treg))
             } else {
                 continue;
             };
@@ -2190,19 +2308,44 @@ impl Broker {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            if !hint.is_empty() && !username.to_lowercase().contains(&hint) {
+            if !hint.is_empty() && !username.to_lowercase().contains(&hint)
+                && !item.get("sso_account_hint").and_then(Value::as_str)
+                    .is_some_and(|s| s.to_lowercase().contains(&hint)) {
                 continue;
             }
             let mut meta = Self::credential_metadata(&item)?;
             meta.insert("match".into(), Value::String(match_kind.into()));
             let cid = meta["credential_id"].as_str().unwrap_or("").to_string();
-            ranked.push(((tier, subtier, username.to_lowercase(), cid), Value::Object(meta)));
+            if let Some(state) = state {
+                let Some(action) = login_step(&meta, state, proxy.as_deref()).map(str::to_owned) else { continue };
+                if action == "select_proxy" && let Some(ref profile) = proxy {
+                    meta.insert("proxy_profile".into(), json!(profile));
+                }
+                meta.insert("next_action".into(), json!(action));
+            }
+            let method = meta.get("auth_method").and_then(Value::as_str).unwrap_or("password");
+            let hint = meta.get("sso_account_hint").and_then(Value::as_str).unwrap_or("");
+            let identity = (norm_origin, username.clone(), method.to_owned(), hint.to_owned());
+            let row = Value::Object(meta);
+            if let Some((_, prior)) = ranked.get(&identity) {
+                let mut newer = login_rank(&row) < login_rank(prior);
+                // Ignore import order only for identical unmodified copies.
+                if [&row, prior].iter().all(|m| m.get("date_last_used").is_none() && m["created_at"] == m["updated_at"])
+                    && let Some(previous_id) = prior["credential_id"].as_str()
+                    && let Some(saved) = self.store.get("credential", previous_id)?
+                    && ["password", "totp_uri"].iter().chain(LOGIN_METADATA).all(|&k| item.get(k) == saved.get(k))
+                {
+                    newer = cid.as_str() < previous_id;
+                }
+                if !newer { continue; }
+            }
+            ranked.insert(identity, ((tier, subtier, username.to_lowercase(), cid), row));
         }
-
-        ranked.sort_by(|a, b| a.0.cmp(&b.0));
-        let matches: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
-        let lim = bounded_limit(limit, 20)?;
-        let off = parse_offset(offset)?;
+        let mut sorted: Vec<_> = ranked.into_values().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        let matches: Vec<Value> = sorted.into_iter().map(|(_, v)| v).collect();
+        let lim = bounded_limit(params.get("limit"), 20)?;
+        let off = parse_offset(params.get("offset"))?;
         Ok(metadata_page(matches, lim, off))
     }
 

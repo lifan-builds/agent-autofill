@@ -8,6 +8,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from .form_dictionaries import (
     _ADDRESS_GROUP_LABELS,
@@ -21,6 +22,10 @@ from .form_dictionaries import (
     _CREDENTIAL_TERMS,
     _FINANCIAL_AUTOCOMPLETE,
     _FINANCIAL_TERMS,
+    _DATE_PARTS,
+    _PERSON_SECTIONS,
+    _PAYMENT_PROVIDERS,
+    _SITE_OVERRIDES,
     _SECTION_PREFIXES,
     _SPLIT_PHONE_AUTOCOMPLETE,
     _SPLIT_PHONE_TERMS,
@@ -124,7 +129,22 @@ def _semantic_label(label: str) -> str | None:
     return None
 
 
+def _person_section(raw: dict[str, Any], label: str) -> str | None:
+    for value in (raw.get("section"), raw.get("group_legend"), label, raw.get("name")):
+        text = normalize_form_label(value)
+        roles = {role for term, role in _PERSON_SECTIONS.items()
+                 if f" {term} " in f" {text} "}
+        if len(roles) > 1:
+            return "ambiguous"
+        if roles:
+            return roles.pop()
+    return None
+
+
 def _infer_section(raw: dict[str, Any], label: str) -> str | None:
+    person = _person_section(raw, label)
+    if person:
+        return person
     explicit = raw.get("section")
     if isinstance(explicit, str) and explicit.strip().lower() in {"shipping", "billing"}:
         return explicit.strip().lower()
@@ -186,9 +206,68 @@ def _is_split_phone_field(raw: dict[str, Any], label: str, semantic: str | None)
     return False
 
 
-def _resolve_semantic(raw: dict[str, Any], label: str) -> str | None:
+def _fuzzy_semantic(label: str) -> str | None:
+    normalized = normalize_form_label(label)
+    tokens = set(normalized.split())
+    if len(tokens) < 2:
+        return None
+    scores: dict[str, int] = {}
+    for alias, semantic in _NORMALIZED_ALIAS_TO_SEMANTIC.items():
+        words = set(alias.split())
+        overlap = len(words & tokens)
+        if overlap < 2 or semantic == "ssn_last4":
+            continue
+        score = 100 * overlap // len(words | tokens)
+        if words <= tokens and f" {alias} " in f" {normalized} ":
+            score += 15
+        if score >= 65:
+            scores[semantic] = max(scores.get(semantic, 0), score)
+    best = max(scores.values(), default=0)
+    winners = [key for key, score in scores.items() if score == best]
+    return winners[0] if len(winners) == 1 else None
+
+
+def _payment_provider(raw: dict[str, Any]) -> str | None:
+    if str(raw.get("tag", "")).lower() != "iframe":
+        return None
+    try:
+        parsed = urlparse(str(raw.get("src", "")))
+        host = (parsed.hostname or "").rstrip(".")
+    except ValueError:
+        return None
+    if parsed.scheme != "https":
+        return None
+    for provider, domains in _PAYMENT_PROVIDERS.items():
+        if any(host == domain or host.endswith("." + domain) for domain in domains):
+            return provider
+    return None
+
+
+def widget_descriptor(raw: dict[str, Any], item: FormFieldClassification) -> dict[str, Any]:
+    if item.routed_status == "financial" and str(raw.get("tag", "")).lower() == "iframe":
+        return {"fill_strategy": "iframe", "provider": _payment_provider(raw),
+                "requires_confirmation": True}
+    if item.routed_status:
+        return {}
+    result: dict[str, Any] = {}
+    if item.semantic and item.semantic in _DATE_PARTS.values():
+        result = {"fill_strategy": "date_part", "date_part": item.semantic[4:],
+                  "format": {"dob_month": "MM", "dob_day": "DD", "dob_year": "YYYY"}[item.semantic]}
+    if (str(raw.get("role", "")).lower() in {"combobox", "listbox"}
+            or raw.get("aria-haspopup", raw.get("aria_haspopup")) == "listbox"):
+        result.update(fill_strategy="combobox", select="exact_option",
+                      searchable=raw.get("aria-autocomplete", raw.get("aria_autocomplete")) in ("list", "both")
+                      or raw.get("tag") == "input")
+    return result
+
+
+def _resolve_semantic(raw: dict[str, Any], label: str, target_origin: str | None) -> str | None:
     if _is_address_line2_field(raw, label):
         return None
+    normalized = normalize_form_label(label)
+    override = _SITE_OVERRIDES.get(target_origin or "", {}).get(normalized)
+    if override:
+        return override
     semantic = _semantic_label(label)
     if semantic:
         return semantic
@@ -197,7 +276,7 @@ def _resolve_semantic(raw: dict[str, Any], label: str) -> str | None:
     _, ac_token = _parse_autocomplete(raw)
     if ac_token in _AUTOCOMPLETE_TO_SEMANTIC:
         return _AUTOCOMPLETE_TO_SEMANTIC[ac_token]
-    for key in ("aria_label", "placeholder", "name"):
+    for key in ("aria_label", "aria-label", "placeholder", "name"):
         candidate = raw.get(key)
         if isinstance(candidate, str) and candidate.strip():
             fallback_sem = _semantic_label(candidate)
@@ -208,7 +287,11 @@ def _resolve_semantic(raw: dict[str, Any], label: str) -> str | None:
         return "email"
     if input_type == "tel":
         return "phone"
-    return None
+    if _semantic_label(raw.get("group_legend") or "") == "date_of_birth":
+        part = _DATE_PARTS.get(normalized) or {"month": "dob_month", "day": "dob_day", "year": "dob_year"}.get(normalized)
+        if part:
+            return part
+    return _fuzzy_semantic(label)
 
 
 def _field_semantics(field: dict[str, Any]) -> set[str]:
@@ -222,8 +305,9 @@ def _field_semantics(field: dict[str, Any]) -> set[str]:
             semantic = _CHROME_FIELD_SEMANTICS.get(field_type)
             if semantic:
                 semantics.add(semantic)
-    for key in ("field_id", "display_name"):
-        semantic = _semantic_label(field.get(key, ""))
+    for text in (field.get("field_id", "").rsplit(".", 1)[-1], field.get("display_name", ""),
+                 *field.get("bundle_semantics", [])):
+        semantic = _semantic_label(text)
         if semantic:
             semantics.add(semantic)
     return semantics
@@ -264,6 +348,8 @@ def effective_form_field_label(raw: dict[str, Any]) -> str:
         "label",
         "display_name",
         "aria_label",
+        "aria-label",
+        "title",
         "placeholder",
         "name",
         "autocomplete",
@@ -303,10 +389,12 @@ class FormFieldClassification:
     section: str | None = None
 
 
-def classify_form_field(raw: dict[str, Any]) -> FormFieldClassification:
+def classify_form_field(raw: dict[str, Any], *, target_origin: str | None = None) -> FormFieldClassification:
     """Classify one visible form field descriptor consistently across matching passes."""
 
     label = effective_form_field_label(raw)
+    if not label and _payment_provider(raw):
+        label = "Payment frame"
     if not label:
         raise ValueError("each form field needs a label")
     normalized = normalize_form_label(label)
@@ -340,7 +428,7 @@ def classify_form_field(raw: dict[str, Any]) -> FormFieldClassification:
             reason="consent and legal controls are decisions, not profile memory",
             classification_basis="explicit_hint",
         )
-    if _is_financial_field(raw, label):
+    if _is_financial_field(raw, label) or _payment_provider(raw):
         return FormFieldClassification(
             label=label,
             normalized_label=normalized,
@@ -393,7 +481,7 @@ def classify_form_field(raw: dict[str, Any]) -> FormFieldClassification:
     return FormFieldClassification(
         label=label,
         normalized_label=normalized,
-        semantic=_resolve_semantic(raw, label),
+        semantic=_resolve_semantic(raw, label, target_origin),
         section=_infer_section(raw, label),
     )
 

@@ -513,8 +513,11 @@ class _OtpMixin:
             self, agent_id, operation, resource, origin=None, purpose=None
         ) -> Grant: ...
 
+        def _is_trusted_local(self, agent_id: str) -> bool: ...
         def match_credentials(self, target_origin: str | None = None, username_hint: str | None = None,
-                              limit: int = 20, offset: int = 0, *, origin: str | None = None, webauthn: bool = False) -> list[dict]: ...
+                              limit: int = 20, offset: int = 0, *, origin: str | None = None, webauthn: bool = False,
+                              auth_state: str | None = None, credential_id: str | None = None,
+                              proxy_profile: str | None = None) -> list[dict]: ...
         def request_totp_code(self, agent_id: str, credential_id: str, target_origin: str,
                               purpose: str, delivery: str = "direct") -> dict[str, Any]: ...
 
@@ -1074,6 +1077,17 @@ class _OtpMixin:
             },
         }
 
+    def _portal_brands(self, agent_id: str, target: str | None) -> tuple[str, ...]:
+        """Use only a unique, explicitly linked portal for a branded SMS after redirect."""
+        if not target or not self._is_trusted_local(agent_id):
+            return ()
+        matches = self.match_credentials(target, limit=2)
+        if len(matches) != 1 or matches[0]["match"] != "linked-origin":
+            return ()
+        domain = _registrable_domain(_origin_hostname(matches[0]["origin"]))
+        brand = domain.split(".", 1)[0] if domain else ""
+        return (brand,) if len(brand) >= 3 and brand not in _SMS_OTP_BRAND_STOPWORDS else ()
+
     def request_messages_auth_code(
         self,
         agent_id: str,
@@ -1119,6 +1133,7 @@ class _OtpMixin:
         resolved_source_id, adapter = self._resolve_messages_source(source_id)
         self.store.purge_legacy_otp_markers()
         brands = self._learned(normalized_target, "brands")
+        checked_federation = False
         for elapsed in _poll(wait_seconds):
             if elapsed and self._resolve_messages_source(resolved_source_id)[1] is not adapter:
                 raise BrokerError("Messages source changed during authentication")
@@ -1186,8 +1201,14 @@ class _OtpMixin:
                 if policy == "target-origin" and not _messages_otp_matches_target(
                     m.sender, m.body, normalized_target or "", brands
                 ):
-                    unmatched = unmatched or age <= max_age_seconds
-                    continue
+                    extra: tuple[str, ...] = ()
+                    if not checked_federation and not _extract_webotp_bindings(m.body):
+                        checked_federation = True
+                        extra = self._portal_brands(agent_id, normalized_target)
+                        brands += extra
+                    if not extra or not _messages_otp_matches_target(m.sender, m.body, normalized_target or "", extra):
+                        unmatched = unmatched or age <= max_age_seconds
+                        continue
                 if age > max_age_seconds:
                     stale = True
                     continue

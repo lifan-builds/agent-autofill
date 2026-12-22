@@ -14,6 +14,7 @@ from .handles import Handles, validate_delivery
 from .models import Grant, now_iso
 from .service_scope import (
     _MAX_RECORD_ID_LENGTH,
+    _MAX_SCOPE_ITEMS,
     AuthorizationError,
     BrokerError,
     CredentialUseError,
@@ -61,6 +62,65 @@ _CHROME_SYNC_STATUSES = {"pending", "synced", "skipped"}
 _SYSTEM_RANDOM = secrets.SystemRandom()
 
 _CREDENTIAL_FIELDS = ("name", "origin", "username", "password", "note")
+_LOGIN_METADATA = (
+    "linked_origins", "auth_method", "sso_account_hint", "proxy_profiles",
+    "post_login_notes", "date_last_used",
+)
+_AUTH_METHODS = {"password", "google_sso", "apple_sso", "passkey", "magic_link"}
+_LOGIN_STATES = {
+    "authenticated", "logged_out", "login_username", "login_password", "login_sso_only",
+    "google_sso", "apple_sso", "otp_challenge", "proxy_select",
+}
+
+
+def _login_metadata(entry: dict[str, Any]) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    for key in _LOGIN_METADATA:
+        value = entry.get(key)
+        if value is None:
+            continue
+        if key == "linked_origins":
+            links = _scope_origins(value, key)
+            if (value and not links) or any("://" not in link or "*" in link for link in links):
+                raise BrokerError("linked_origins must be explicit HTTP or HTTPS origins")
+            metadata[key] = links
+        elif key == "proxy_profiles":
+            if not isinstance(value, list) or len(value) > _MAX_SCOPE_ITEMS:
+                raise BrokerError("invalid proxy_profiles")
+            metadata[key] = list(dict.fromkeys(_normal_identifier(v, "proxy profile") for v in value))
+        else:
+            text = _normal_text(value, key)
+            if key == "auth_method" and text not in _AUTH_METHODS:
+                raise BrokerError("invalid auth_method")
+            if key == "date_last_used" and _message_received_at(text) is None:
+                raise BrokerError("invalid date_last_used")
+            if key in {"post_login_notes", "sso_account_hint"} and (
+                _contains_raw_financial_number(text) or "otpauth://" in text.lower()
+            ):
+                raise BrokerError("login hints must not contain secrets")
+            metadata[key] = text
+    return metadata
+
+
+def _login_rank(meta: dict[str, Any]) -> tuple[float, str]:
+    instant = _message_received_at(meta.get("date_last_used") or meta["updated_at"])
+    return -(instant.timestamp() if instant else 0.0), meta["credential_id"]
+
+
+def _login_step(meta: dict[str, Any], state: str, proxy: str | None) -> str | None:
+    method = meta.get("auth_method", "password")
+    if state == "proxy_select":
+        if proxy and proxy not in meta.get("proxy_profiles", []):
+            return None
+        return "select_proxy" if meta.get("proxy_profiles") else None
+    if state == "otp_challenge":
+        return "request_otp"
+    if state in {"google_sso", "apple_sso", "login_sso_only"}:
+        return method if method in {"google_sso", "apple_sso"} and state in {method, "login_sso_only"} else None
+    if method != "password":
+        return method
+    return {"login_username": "fill_username", "login_password": "fill_password"}.get(state, "login")
+
 
 def generate_strong_password(
     *,
@@ -167,12 +227,19 @@ class _CredentialMixin:
         name: str,
         origin: str,
         username: str,
-        password: str,
+        password: str = "",
         note: str = "",
         allowed_origins: list[str] | None = None,
         allowed_purposes: list[str] | None = None,
         provenance: dict[str, Any] | None = None,
         totp_uri: str | None = None,
+        *,
+        linked_origins: list[str] | None = None,
+        auth_method: str | None = None,
+        sso_account_hint: str | None = None,
+        proxy_profiles: list[str] | None = None,
+        post_login_notes: str | None = None,
+        date_last_used: str | None = None,
     ) -> None:
         record = self._prepare_credential_record(
             {
@@ -183,6 +250,12 @@ class _CredentialMixin:
                 "username": username,
                 "password": password,
                 "totp_uri": totp_uri,
+                "linked_origins": linked_origins,
+                "auth_method": auth_method,
+                "sso_account_hint": sso_account_hint,
+                "proxy_profiles": proxy_profiles,
+                "post_login_notes": post_login_notes,
+                "date_last_used": date_last_used,
                 "note": note,
                 "allowed_origins": allowed_origins,
                 "allowed_purposes": allowed_purposes,
@@ -255,12 +328,23 @@ class _CredentialMixin:
         *,
         origin: str | None = None,
         webauthn: bool = False,
+        auth_state: str | None = None,
+        credential_id: str | None = None,
+        proxy_profile: str | None = None,
     ) -> list[dict]:
         """Find credential metadata for one site without exposing secrets."""
 
         if origin is not None and target_origin is not None and origin != target_origin:
             raise BrokerError("conflicting origins")
         target = _normalize_origin(target_origin if target_origin is not None else origin, "target_origin")
+        if auth_state is not None and (not isinstance(auth_state, str) or auth_state not in _LOGIN_STATES):
+            raise BrokerError("invalid auth_state")
+        if auth_state == "authenticated":
+            return []
+        if credential_id is not None:
+            credential_id = _normal_identifier(credential_id, "credential_id")
+        if proxy_profile is not None:
+            proxy_profile = _normal_identifier(proxy_profile, "proxy_profile")
         target_host = _origin_hostname(target)
         target_reg_domain = _registrable_domain(target_host)
         hint = (
@@ -268,10 +352,12 @@ class _CredentialMixin:
             if username_hint is not None
             else ""
         )
-        ranked: list[tuple[tuple[int, int, str, str], dict[str, Any]]] = []
+        ranked: dict[tuple[str, str, str, str], tuple[tuple[int, int, str, str], dict[str, Any]]] = {}
         for row in self.store.db.execute(
             "select key from kv where namespace='credential'"
         ):
+            if credential_id and row["key"] != credential_id:
+                continue
             item = self.store.get("credential", row["key"])
             if not item:
                 continue
@@ -282,12 +368,13 @@ class _CredentialMixin:
             except BrokerError:
                 continue
             allowed_origins = item.get("allowed_origins") or []
-            if host == target_host or any(
-                _origin_matches(allowed, target) for allowed in allowed_origins
-            ):
-                match_kind = "exact-host" if host == target_host else "registrable-domain"
-                tier = 0 if host == target_host else 1
+            if host == target_host:
+                match_kind, tier = "exact-host", 0
                 subtier = 0 if normalized_origin == target else 1
+            elif target in (item.get("linked_origins") or []):
+                match_kind, tier, subtier = "linked-origin", 1, 0
+            elif any(_origin_matches(allowed, target) for allowed in allowed_origins):
+                match_kind, tier, subtier = "registrable-domain", 1, 1
             elif (
                 target_reg_domain is not None
                 and _registrable_domain(host) == target_reg_domain
@@ -298,15 +385,23 @@ class _CredentialMixin:
                 ):
                     continue
                 match_kind = "registrable-domain"
-                tier = 1
+                tier = 2
                 subtier = _sso_subdomain_rank(host, target_reg_domain)
             else:
                 continue
             username = item.get("username", "")
-            if hint and hint not in username.casefold():
+            if (hint and hint not in username.casefold()
+                    and hint not in item.get("sso_account_hint", "").casefold()):
                 continue
             metadata = self._credential_metadata(item)
             metadata["match"] = match_kind
+            if auth_state:
+                action = _login_step(metadata, auth_state, proxy_profile)
+                if action is None:
+                    continue
+                metadata["next_action"] = action
+                if action == "select_proxy" and proxy_profile:
+                    metadata["proxy_profile"] = proxy_profile
             if webauthn is True:
                 metadata["passkey_handoff"] = {"detected": True, "action": "Use Touch ID or the system passkey prompt"}
             sort_key = (
@@ -315,14 +410,29 @@ class _CredentialMixin:
                 username.casefold(),
                 metadata.get("credential_id", ""),
             )
-            ranked.append((sort_key, metadata))
-        ranked.sort(key=lambda pair: pair[0])
-        matches = [metadata for _, metadata in ranked]
+            identity = (normalized_origin, username, item.get("auth_method", "password"),
+                        item.get("sso_account_hint", ""))
+            prior = ranked.get(identity)
+            if prior is not None:
+                previous = prior[1]
+                newer = _login_rank(metadata) < _login_rank(previous)
+                # Exact copies in the same import have no distinct revision or usage.
+                # Compare only for a collision and never put secret material in the index.
+                if all(not m.get("date_last_used") and m["created_at"] == m["updated_at"]
+                       for m in (metadata, previous)):
+                    saved = self.store.get("credential", previous["credential_id"])
+                    if saved and all(item.get(k) == saved.get(k) for k in ("password", "totp_uri", *_LOGIN_METADATA)):
+                        newer = metadata["credential_id"] < previous["credential_id"]
+                if not newer:
+                    continue
+            ranked[identity] = (sort_key, metadata)
+        matches = [metadata for _, metadata in sorted(ranked.values(), key=lambda pair: pair[0])]
         return _metadata_page(iter(matches), limit, offset)
 
     @staticmethod
     def _credential_metadata(item: dict[str, Any]) -> dict[str, Any]:
         return {
+            **{k: item[k] for k in _LOGIN_METADATA if k in item},
             "credential_id": item["credential_id"],
             "name": item["name"],
             "origin": item["origin"],
@@ -353,9 +463,15 @@ class _CredentialMixin:
             required=False,
             strip=False,
         )
+        current = self.store.get("credential", credential_id)
+        prior = current if current and current.get("origin") == stored_origin and current.get("username") == username else {}
+        metadata = _login_metadata({
+            k: entry[k] if entry.get(k) is not None else prior.get(k) for k in _LOGIN_METADATA
+        })
         password = _normal_text(
-            entry.get("password"),
+            entry.get("password", ""),
             "credential password",
+            required=metadata.get("auth_method", "password") == "password",
             strip=False,
         )
         note = _normal_text(
@@ -388,10 +504,10 @@ class _CredentialMixin:
                 raise BrokerError("invalid TOTP configuration")
             parse_totp(uri)
         else:
-            current = self.store.get("credential", credential_id)
-            if current and current.get("origin") == stored_origin and current.get("username") == username:
-                uri = current.get("totp_uri")
+            uri = prior.get("totp_uri")
+        timestamp = now_iso()
         return {
+            **metadata,
             **({"totp_uri": uri} if uri else {}),
             "credential_id": credential_id,
             "name": name,
@@ -404,8 +520,8 @@ class _CredentialMixin:
             "sensitivity": "credential",
             "chrome_sync_status": chrome_sync_status,
             "provenance": provenance,
-            "created_at": now_iso(),
-            "updated_at": now_iso(),
+            "created_at": timestamp,
+            "updated_at": timestamp,
         }
 
     def _credential_defaults(self, key: str, item: dict[str, Any]) -> dict[str, Any]:

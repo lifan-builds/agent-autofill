@@ -129,6 +129,7 @@ _FORBIDDEN_PROFILE_CATEGORIES = {
 }
 
 _PROFILE_METADATA_FIELDS = (
+    "persona",
     "field_id",
     "category",
     "display_name",
@@ -144,6 +145,7 @@ _RECORD_ENTRY_KEYS = {
         "record_type",
         "record_id",
         "field_id",
+        "persona",
         "category",
         "display_name",
         "value",
@@ -161,6 +163,12 @@ _RECORD_ENTRY_KEYS = {
         "username",
         "password",
         "totp_uri",
+        "linked_origins",
+        "auth_method",
+        "sso_account_hint",
+        "proxy_profiles",
+        "post_login_notes",
+        "date_last_used",
         "note",
         "sensitivity",
         "allowed_origins",
@@ -770,8 +778,12 @@ class _ScopeMixin:
         purposes = _scope_purposes(entry.get("allowed_purposes"), "allowed_purposes")
         if "value" not in entry:
             raise BrokerError("profile value is required")
+        persona = entry.get("persona")
+        if persona is None:
+            persona = (self.store.get("profile", field_id) or {}).get("persona")
         return {
             "field_id": field_id,
+            **({"persona": _normal_identifier(persona, "persona")} if persona is not None else {}),
             "category": category,
             "display_name": display_name,
             "value": _profile_scalar(entry.get("value"), "profile value"),

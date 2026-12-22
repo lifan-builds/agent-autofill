@@ -61,7 +61,23 @@ function loginPage(action, expectedOrigin, username, password, options) {
     if (passwords[0]?.autocomplete === "new-password") return {state: "new_password"};
   }
   const pass = targetPasswords[0];
-  if (!pass && !user) return {state: "missing"};
+  if (!pass && !user) {
+    if (action !== "check" || fillMode !== "login") return {state: "missing"};
+    const controls = [...document.querySelectorAll('button, a, [role="button"], [role="menuitem"]')]
+      .filter(el => !el.hidden && !el.disabled && el.getClientRects?.().length !== 0
+        && getComputedStyle(el).visibility !== "hidden")
+      .map(el => (el.getAttribute?.("aria-label") || el.textContent || "").trim().replace(/\s+/g, " "));
+    const has = pattern => controls.some(label => pattern.test(label));
+    if ([...document.querySelectorAll('input[autocomplete="one-time-code"]')].some(usable)) {
+      return {state: "otp_challenge"};
+    }
+    if (has(/^(sign out|log out|logout|signout)$/i)) return {state: "authenticated"};
+    const google = has(/^(continue|sign in|log in) with google$/i);
+    const apple = has(/^(continue|sign in|log in) with apple$/i);
+    if (google && apple) return {state: "login_sso_only"};
+    if (google || apple) return {state: google ? "google_sso" : "apple_sso"};
+    return {state: "missing"};
+  }
   if (pass && user && pass.form !== user.form) return {state: "ambiguous"};
   const state = pass ? (isNewPasswordMode ? "signup_password" : "password") : "username";
   // Ask the browser for a missing-input flag. No field value crosses back

@@ -22,6 +22,7 @@ pub const FORM_MAPPING_NAMESPACE: &str = "form-mapping";
 
 pub const RECORD_TYPES: &[&str] = &["profile", "credential", "financial"];
 pub const PROFILE_METADATA_FIELDS: &[&str] = &[
+    "persona",
     "field_id",
     "category",
     "display_name",

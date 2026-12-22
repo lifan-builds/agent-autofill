@@ -4,78 +4,19 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 _MAX_CANDIDATE_ROWS = 25
 
-_ALIASES: dict[str, tuple[str, ...]] = {
-    "email": (
-        "email",
-        "email address",
-        "work email",
-        "business email",
-        "company email",
-    ),
-    "first_name": ("first name", "given name", "forename"),
-    "last_name": ("last name", "family name", "surname"),
-    "full_name": ("full name", "name", "your name"),
-    "phone": (
-        "phone",
-        "phone number",
-        "mobile",
-        "mobile number",
-        "telephone",
-        "backup phone",
-        "phone ext",
-    ),
-    "company": ("company", "company name", "organization", "organisation"),
-    "street": (
-        "street",
-        "street address",
-        "address line 1",
-        "address 1",
-        "street address line 1",
-        "address",
-    ),
-    "city": ("city", "town", "locality", "city town"),
-    "state": (
-        "state",
-        "province",
-        "region",
-        "state province",
-        "state or province",
-        "state province region",
-    ),
-    "postcode": (
-        "postal code",
-        "zip",
-        "zip code",
-        "postcode",
-        "zip postal code",
-        "zip or postal code",
-    ),
-    "country": (
-        "country",
-        "country or region",
-        "country territory",
-        "country region",
-    ),
-}
+_FORM_RULES = json.loads(Path(__file__).with_name("form_site_overrides.json").read_text(encoding="utf8"))
+_ALIASES: dict[str, list[str]] = _FORM_RULES["aliases"]
+_AUTOCOMPLETE_TO_SEMANTIC: dict[str, str] = _FORM_RULES["autocomplete"]
+_PERSON_SECTIONS: dict[str, str] = _FORM_RULES["sections"]
+_DATE_PARTS: dict[str, str] = _FORM_RULES["dates"]
+_PAYMENT_PROVIDERS: dict[str, list[str]] = _FORM_RULES["providers"]
+_SITE_OVERRIDES: dict[str, dict[str, str]] = _FORM_RULES["sites"]
 
-_AUTOCOMPLETE_TO_SEMANTIC: dict[str, str] = {
-    "email": "email",
-    "given-name": "first_name",
-    "family-name": "last_name",
-    "name": "full_name",
-    "tel": "phone",
-    "tel-national": "phone",
-    "organization": "company",
-    "street-address": "street",
-    "address-line1": "street",
-    "address-level2": "city",
-    "address-level1": "state",
-    "postal-code": "postcode",
-    "country": "country",
-    "country-name": "country",
-}
 _SPLIT_PHONE_AUTOCOMPLETE = {
     "tel-country-code",
     "tel-area-code",
@@ -150,6 +91,7 @@ _CREDENTIAL_AUTOCOMPLETE = {"username", "current-password", "new-password"}
 _SECTION_PREFIXES: dict[str, str] = {
     "shipping": "shipping",
     "delivery": "shipping",
+    **_PERSON_SECTIONS,
     "billing": "billing",
 }
 _STRIPPABLE_LABEL_QUALIFIERS = ("optional", "required", "line 1")

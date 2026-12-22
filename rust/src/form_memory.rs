@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::BrokerError;
 use crate::form_classify::{
     MAX_CANDIDATE_ROWS, classify_form_field, composite_semantics, extract_locator_uid,
+    is_person_section, date_part, widget_descriptor,
     field_semantics, is_address_component_semantic, is_address_group_label, is_address_line2_field,
     is_ephemeral_locator_uid, is_split_phone_field, locator_hints, normalize_form_label,
 };
@@ -17,6 +18,9 @@ use crate::scope::origin_matches;
 
 /// Stable metadata-only group ID matching Python `form_memory.profile_group_id`.
 pub fn profile_group_id(field: &Map<String, Value>) -> String {
+    if let Some(gid) = field.get("source_group_id").and_then(Value::as_str) {
+        return gid.to_owned();
+    }
     let prov = field.get("provenance").and_then(Value::as_object);
     let profile_id = prov
         .and_then(|p| p.get("source_profile_id"))
@@ -25,7 +29,13 @@ pub fn profile_group_id(field: &Map<String, Value>) -> String {
         .and_then(|p| p.get("source_guid").or_else(|| p.get("source_guid_hash")))
         .and_then(Value::as_str);
     let grouping_key = match (profile_id, source_key) {
-        (Some(pid), Some(skey)) => format!("{pid}\0{skey}"),
+        (Some(pid), Some(skey)) => match field.get("persona").and_then(Value::as_str) {
+            Some(subject) if !subject.is_empty() => format!("{pid}\0{skey}\0{subject}"),
+            _ => format!("{pid}\0{skey}"),
+        },
+        _ if field.get("persona").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) => {
+            format!("persona\0{}", field["persona"].as_str().unwrap())
+        }
         _ => {
             let fid = field.get("field_id").and_then(Value::as_str).unwrap_or("");
             format!("local\0{fid}")
@@ -128,6 +138,7 @@ impl MatchTerms {
 
 struct Candidate<'a> {
     field: &'a Map<String, Value>,
+    subject: Option<&'a str>,
     gid: String,
     terms: MatchTerms,
     bonus: i64,
@@ -142,6 +153,8 @@ fn candidate_score(terms: &MatchTerms, normalized: &str, semantic: Option<&str>)
     if let Some(sem) = semantic {
         if semantics.contains(sem) {
             score += 100;
+        } else if sem.starts_with("dob_") && semantics.contains("date_of_birth") {
+            score += 30;
         }
         if sem == fid || sem == display || sem == category {
             score += 40;
@@ -337,6 +350,30 @@ fn enrich_candidate_row(
     Value::Object(row)
 }
 
+fn form_persona(
+    section: Option<&str>, requested: Option<&str>, subjects: &HashSet<&str>,
+    roles: &HashMap<&str, HashSet<&str>>,
+) -> Option<String> {
+    let section = section.unwrap_or_default();
+    if section == "ambiguous" { return Some(String::new()); }
+    if !is_person_section(section) {
+        if requested.is_some() || subjects.len() < 2 { return requested.map(str::to_owned); }
+        return Some(String::new());
+    }
+    let mut choices = roles.get(section).cloned().unwrap_or_default();
+    if choices.is_empty() && subjects.contains(section) { choices.insert(section); }
+    if choices.is_empty() && matches!(section, "patient" | "dependent") {
+        if section == "patient" && let Some(id) = requested { return Some(id.into()); }
+        choices.extend(subjects.iter().copied().filter(|s| *s == "dependent" || s.starts_with("dependent_")));
+    }
+    let selected = match requested {
+        Some(id) if choices.contains(id) => id,
+        None if choices.len() == 1 => choices.into_iter().next().unwrap(),
+        _ => "",
+    };
+    Some(selected.into())
+}
+
 pub fn match_form_fields(
     fields: &[Map<String, Value>],
     profile_fields: &[Map<String, Value>],
@@ -344,25 +381,48 @@ pub fn match_form_fields(
     target_origin: Option<&str>,
     purpose: Option<&str>,
     group_metadata: &HashMap<String, Map<String, Value>>,
+    persona: Option<&str>,
 ) -> Result<Vec<Value>, BrokerError> {
     let mut classified = Vec::with_capacity(fields.len());
     for raw in fields {
-        let item = classify_form_field(raw)?;
+        let item = classify_form_field(raw, target_origin)?;
         let line2 = item.routed_status.is_none() && is_address_line2_field(raw, &item.label);
         classified.push((item, line2));
+    }
+    if ["mm", "dd", "yyyy"].iter().all(|part| classified.iter().any(|(item, _)| {
+        item.routed_status.is_none() && item.normalized_label == *part
+    })) {
+        for (item, _) in &mut classified {
+            if item.routed_status.is_none() && item.semantic.is_none() {
+                item.semantic = date_part(&item.normalized_label);
+            }
+        }
     }
     let needs_candidates = classified.iter().any(|(item, line2)| item.routed_status.is_none() && !line2);
     let mut eligible_fields = Vec::new();
     let mut excluded_fields = Vec::new();
     let mut group_semantics: HashMap<String, HashSet<&'static str>> = HashMap::new();
     let mut group_is_structured = HashSet::new();
+    let mut subjects = HashSet::new();
+    let mut roles: HashMap<&str, HashSet<&str>> = HashMap::new();
     for field in if needs_candidates { profile_fields } else { &[] } {
+        let gid = profile_group_id(field);
+        let info = group_metadata.get(&gid);
+        let subject = field.get("persona").or_else(|| info?.get("persona"))
+            .and_then(Value::as_str).filter(|s| !s.is_empty());
+        if let Some(subject) = subject {
+            subjects.insert(subject);
+            if let Some(values) = field.get("persona_roles").and_then(Value::as_array) {
+                for role in values.iter().filter_map(Value::as_str) {
+                    roles.entry(role).or_default().insert(subject);
+                }
+            }
+        }
         let (ok, bonus, unverified) = scope_eligibility(field, target_origin, purpose);
         if !ok {
             excluded_fields.push(field);
             continue;
         }
-        let gid = profile_group_id(field);
         let terms = MatchTerms::new(field);
         let provenance = field.get("provenance");
         if provenance.and_then(|p| p.get("source")).and_then(Value::as_str)
@@ -371,12 +431,11 @@ pub fn match_form_fields(
             group_is_structured.insert(gid.clone());
         }
         group_semantics.entry(gid.clone()).or_default().extend(&terms.semantics);
-        let info = group_metadata.get(&gid);
         let primary = info.and_then(|m| m.get("is_primary")) == Some(&Value::Bool(true))
             || provenance.and_then(|p| p.get("is_primary")) == Some(&Value::Bool(true));
         let matches_self = info.and_then(|m| m.get("matches_self_profile")) == Some(&Value::Bool(true));
         eligible_fields.push(Candidate {
-            field, gid, terms, bonus, unverified, primary, matches_self,
+            field, subject, gid, terms, bonus, unverified, primary, matches_self,
         });
     }
 
@@ -443,6 +502,7 @@ pub fn match_form_fields(
             }
             base.insert("passkey_handoff".into(), hint);
         }
+        widget_descriptor(raw, &item, &mut base);
         let lhints = locator_hints(raw);
         if !lhints.is_empty() {
             base.insert("locator_hints".into(), json!(lhints));
@@ -475,6 +535,12 @@ pub fn match_form_fields(
             base.insert("section".into(), Value::String(sec.to_string()));
         }
 
+        let explicit_contact = matches!(semantic, Some("emergency_contact_name" | "emergency_contact_phone"))
+            && !subjects.contains("emergency_contact") && !roles.contains_key("emergency_contact");
+        let selected = form_persona(if explicit_contact { None } else { section }, persona, &subjects, &roles);
+        if let Some(ref who) = selected && !who.is_empty() {
+            base.insert("persona".into(), json!(who));
+        }
         let split_phone = is_split_phone_field(raw, label, semantic);
         let comp_sems = composite_semantics(normalized);
         let preference =
@@ -504,9 +570,7 @@ pub fn match_form_fields(
                     None
                 }
             });
-        let has_learned_preference = preference.is_some()
-            || (preferred_group_id.is_some()
-                && semantic.is_some_and(is_address_component_semantic));
+        let mut has_learned_preference = false;
 
         let use_coverage = multi_component_address_form
             && max_address_coverage >= 2
@@ -516,6 +580,9 @@ pub fn match_form_fields(
         for candidate in &eligible_fields {
             if addr_line2 {
                 break;
+            }
+            if selected.as_deref().is_some_and(|s| s.is_empty() || candidate.subject != Some(s)) {
+                continue;
             }
             let terms = &candidate.terms;
             let mut score = if use_coverage && semantic.is_some_and(|s| terms.semantics.contains(s)) {
@@ -542,6 +609,7 @@ pub fn match_form_fields(
                 || preferred_group_id.as_deref() == Some(candidate.gid.as_str())
             {
                 score += 1000;
+                has_learned_preference = true;
             }
             scored_entries.push((score, candidate));
         }
@@ -552,7 +620,7 @@ pub fn match_form_fields(
         });
 
         let (status, reason): (&str, Option<&str>) = if scored_entries.is_empty() {
-            let excluded_matches = !addr_line2
+            let excluded_matches = !addr_line2 && selected.is_none()
                 && excluded_fields.iter().any(|field| {
                     let terms = MatchTerms::new(field);
                     candidate_score(&terms, normalized, semantic) > 0
@@ -560,7 +628,9 @@ pub fn match_form_fields(
                 });
             (
                 "missing",
-                Some(if excluded_matches {
+                Some(if selected.as_deref() == Some("") {
+                    "choose a persona for this section"
+                } else if excluded_matches {
                     "saved profile fields for this label are restricted to other origins or purposes"
                 } else {
                     "no compatible saved profile field"

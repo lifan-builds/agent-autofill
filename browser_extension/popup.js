@@ -410,6 +410,18 @@ fillButton.addEventListener("click", async () => {
       await chrome.storage.session.set({[key]: "used", [warning]: true});
       return uncertain();
     }
+    if (preflight.state === "authenticated") {
+      setStatus("Already signed in. Check the active account.", "ok");
+      return;
+    }
+    if (["google_sso", "apple_sso", "login_sso_only"].includes(preflight.state)) {
+      setStatus("Continue with the sign-in provider on the page.", "ok");
+      return;
+    }
+    if (preflight.state === "otp_challenge") {
+      setStatus("Continue with the verification code on the page.", "ok");
+      return;
+    }
     const usernameOnly = preflight.state === "username";
     const expectedPasswordState = isChromeSaveMode
       ? "chrome_save"
