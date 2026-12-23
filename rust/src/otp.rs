@@ -1305,7 +1305,6 @@ impl Broker {
             Some(&target),
             Some(&purpose),
         )?;
-        self.store.purge_legacy_otp_markers()?;
         let adapter = self.ensure_email_source(&account_id)?;
         let messages: Vec<EmailMessage> = if let Some(ad) = adapter {
             ad.recent(max_age_seconds)?
@@ -1570,7 +1569,6 @@ impl Broker {
             }
         }
 
-        self.store.purge_legacy_otp_markers()?;
         let lookback = (max_age_seconds * 2).clamp(900, 3600);
         let messages: Vec<TextMessage> = if let Some(ad) = adapter {
             ad.recent(

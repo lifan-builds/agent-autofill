@@ -171,9 +171,8 @@ impl KeychainBackend for CountingKeychain {
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<String>>, CredentialStoreError> {
-        if account == VAULT_ACCOUNT {
-            self.1.fetch_add(1, Ordering::SeqCst);
-        }
+        assert_eq!(account, VAULT_ACCOUNT);
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.get_password(service, account)
     }
     fn set_password(
@@ -183,9 +182,6 @@ impl KeychainBackend for CountingKeychain {
         password: &str,
     ) -> Result<(), CredentialStoreError> {
         self.0.set_password(service, account, password)
-    }
-    fn delete_password(&self, service: &str, account: &str) -> Result<(), CredentialStoreError> {
-        self.0.delete_password(service, account)
     }
 }
 
@@ -287,7 +283,7 @@ fn shared_daemon_redeems_python_handles_and_reloads_in_place() {
         let mut line = String::new();
         BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 14);
     }
     let metrics = home.path().join(".local/state/agent-autofill/metrics.jsonl");
     assert_eq!(metrics.metadata().unwrap().mode() & 0o777, 0o600);

@@ -385,9 +385,9 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
     sources.add_argument("--query")
     sources.add_argument("--limit", type=int, default=100)
     keychain = sub.add_parser(
-        "keychain", help="check macOS Keychain readiness or migrate legacy entries"
+        "keychain", help="check macOS Keychain readiness"
     )
-    keychain.add_argument("action", choices=["migrate", "check"])
+    keychain.add_argument("action", choices=["check"])
     keychain.add_argument(
         "--json",
         action="store_true",

@@ -400,8 +400,6 @@ class MemKC:
         return self.v.get((s, a))
     def set_password(self, s, a, val):
         self.v[(s, a)] = val
-    def delete_password(self, s, a):
-        self.v.pop((s, a), None)
 
 kc = MemKC(sys.argv[1])
 prov = KeyringProvider(backend=kc)

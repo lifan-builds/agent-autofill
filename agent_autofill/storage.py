@@ -414,15 +414,7 @@ class KeyProvider:
 
 
 class KeyringProvider(KeyProvider):
-    """Use one OS credential-store vault for the database and connectors.
-
-    Older releases created one Keychain item per database path and connector
-    secret.  The current format keeps those values in one versioned Keychain
-    item and caches it for the lifetime of the process.  Legacy items are read
-    only when needed, copied into the vault, and removed after the copy is
-    durable.  Connector credentials therefore remain OS-store-backed while a
-    normal broker process needs only one Keychain access.
-    """
+    """Keep database keys and connector secrets in one versioned OS credential-store item."""
 
     _VAULT_ACCOUNT = "vault:v1"
     _VAULT_VERSION = 1
@@ -485,9 +477,7 @@ class KeyringProvider(KeyProvider):
             "secrets": dict(vault["secrets"]),
         }
 
-    def _load_vault(self, *, force: bool = False) -> dict:
-        if self._vault is not None and not force:
-            return self._vault
+    def _load_vault(self) -> dict:
         try:
             serialized = self._keyring().get_password(
                 self.service, self._VAULT_ACCOUNT
@@ -527,46 +517,16 @@ class KeyringProvider(KeyProvider):
             raise CredentialStoreError(exc) from None
         self._vault = vault
 
-    def _legacy_get(self, name: str) -> bytes | None:
-        if name == self._VAULT_ACCOUNT:
-            return None
-        try:
-            value = self._keyring().get_password(self.service, name)
-        except CredentialStoreError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
-            raise CredentialStoreError(exc) from None
-        return self._decode(value, "legacy secret") if value else None
-
-    def _legacy_delete(self, name: str) -> None:
-        if name == self._VAULT_ACCOUNT:
-            return
-        try:
-            self._keyring().delete_password(self.service, name)
-        except CredentialStoreError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - redact arbitrary keyring backend errors
-            message = str(exc).lower()
-            if (
-                isinstance(exc, (KeyError, LookupError))
-                or "not found" in message
-                or "no password" in message
-                or "does not exist" in message
-                or "no such" in message
-            ):
-                return
-            raise CredentialStoreError(exc) from None
-
     def load(self, name: str) -> bytes | None:
-        vault = self._load_vault(force=True)
+        vault = self._load_vault()
         encoded = vault["database_keys"].get(name)
-        raw = self._decode(encoded, "database key") if encoded else self._legacy_get(name)
+        raw = self._decode(encoded, "database key") if encoded else None
         if raw and len(raw) >= 16:
             return raw
         return None
 
     def load_existing(self, name: str) -> bytes:
-        """Read a database key without creating or migrating any credentials."""
+        """Read a database key without creating any credentials."""
         raw = self.load(name)
         if raw is None:
             raise RuntimeError("existing database key unavailable")
@@ -575,7 +535,7 @@ class KeyringProvider(KeyProvider):
     def load_or_create(self, name: str) -> bytes:
         try:
             with self._vault_lock():
-                vault = self._load_vault(force=True)
+                vault = self._load_vault()
                 encoded = vault["database_keys"].get(name)
                 if encoded:
                     raw = self._decode(encoded, "database key")
@@ -583,13 +543,10 @@ class KeyringProvider(KeyProvider):
                         raise RuntimeError("Keychain vault contains an invalid database key")
                     return raw
 
-                legacy = self._legacy_get(name)
-                raw = legacy or secrets.token_bytes(32)
+                raw = secrets.token_bytes(32)
                 updated = self._copy_vault(vault)
                 updated["database_keys"][name] = self._encode(raw)
                 self._persist_vault(updated)
-                if legacy is not None:
-                    self._legacy_delete(name)
                 return raw
         except (OSError, RuntimeError):
             raise
@@ -597,52 +554,29 @@ class KeyringProvider(KeyProvider):
             raise CredentialStoreError(exc) from None
 
     def get_secret(self, name: str) -> bytes | None:
-        vault = self._load_vault()
+        vault = self._vault
+        if vault is None or name not in vault["secrets"]:
+            # Another process may have added this connector.
+            vault = self._load_vault()
         encoded = vault["secrets"].get(name)
-        if encoded:
-            return self._decode(encoded, "connector secret")
-        with self._vault_lock():
-            vault = self._load_vault(force=True)
-            encoded = vault["secrets"].get(name)
-            if encoded:
-                return self._decode(encoded, "connector secret")
-            legacy = self._legacy_get(name)
-            if legacy is None:
-                return None
-            updated = self._copy_vault(vault)
-            updated["secrets"][name] = self._encode(legacy)
-            self._persist_vault(updated)
-            self._legacy_delete(name)
-            return legacy
+        return self._decode(encoded, "connector secret") if encoded is not None else None
 
     def set_secret(self, name: str, value: bytes) -> None:
         if not isinstance(value, bytes) or not value:
             raise RuntimeError("connector secret must be nonempty bytes")
         with self._vault_lock():
-            vault = self._load_vault(force=True)
+            vault = self._load_vault()
             updated = self._copy_vault(vault)
             updated["secrets"][name] = self._encode(value)
             self._persist_vault(updated)
-            self._legacy_delete(name)
 
     def delete_secret(self, name: str) -> None:
         with self._vault_lock():
-            vault = self._load_vault(force=True)
+            vault = self._load_vault()
             if name in vault["secrets"]:
                 updated = self._copy_vault(vault)
                 del updated["secrets"][name]
                 self._persist_vault(updated)
-            self._legacy_delete(name)
-
-    def migrate_legacy(self, names: Iterable[str]) -> int:
-        """Migrate known connector accounts without returning their values."""
-
-        migrated = 0
-        for name in names:
-            before = self._load_vault()["secrets"].get(name)
-            if self.get_secret(name) is not None and before is None:
-                migrated += 1
-        return migrated
 
 
 class Store:

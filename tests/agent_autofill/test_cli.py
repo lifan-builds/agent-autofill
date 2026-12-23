@@ -315,10 +315,10 @@ def test_record_and_financial_commands_are_available():
     assert parsed.record_id == "primary-card"
 
 
-def test_keychain_migration_command_is_available():
-    parsed = cli._parser().parse_args(["keychain", "migrate"])
+def test_keychain_check_command_is_available():
+    parsed = cli._parser().parse_args(["keychain", "check"])
     assert parsed.command == "keychain"
-    assert parsed.action == "migrate"
+    assert parsed.action == "check"
 
 
 def test_payment_card_add_command_never_accepts_secret_as_an_argument():

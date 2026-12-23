@@ -199,22 +199,18 @@ fn serve_session(
     }
     reader.get_ref().set_read_timeout(None)?;
     writeln!(reader.get_mut(), "{}", json!(runtime.build))?;
-    let result = (|| {
-        loop {
-            let mut line = Zeroizing::new(String::new());
-            if reader.read_line(&mut line)? == 0 {
-                return Ok(());
-            }
-            let _request = runtime.active.read().unwrap();
-            let out = reader.get_mut();
-            if let Some(response) = mcp::handle_jsonrpc_line(&line, &mut target) {
-                serde_json::to_writer(&mut *out, &response)?;
-            }
-            out.write_all(b"\n")?;
+    loop {
+        let mut line = Zeroizing::new(String::new());
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
         }
-    })();
-    target.end_sign_in().map_err(io::Error::other)?;
-    result
+        let _request = runtime.active.read().unwrap();
+        let out = reader.get_mut();
+        if let Some(response) = mcp::handle_jsonrpc_line(&line, &mut target) {
+            serde_json::to_writer(&mut *out, &response)?;
+        }
+        out.write_all(b"\n")?;
+    }
 }
 
 pub(crate) fn forward(origin: &str, fields: &serde_json::Map<String, Value>) -> io::Result<Value> {

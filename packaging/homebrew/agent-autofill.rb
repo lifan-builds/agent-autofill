@@ -40,7 +40,6 @@ class AgentAutofill < Formula
       Use the Python CLI from the same release. Upgrades reuse your signing certificate.
 
       MCP server (14 Core tools, 31 with --profile full).
-      Binding a service adds saved_sign_in_status (15 Core, 32 Full):
         agent-autofill-rs serve --service <antigravity|codex|devin>
 
       Loopback browser-extension fill bridge:

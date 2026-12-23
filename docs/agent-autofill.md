@@ -19,7 +19,7 @@
 ## Storage & Keychain (`vault:v1`)
 
 - Encrypted local SQLite vault (`~/.agent-autofill.sqlite3`) stores profiles, connector metadata, credentials, grants, contextual records, and audits.
-- One versioned `vault:v1` Keychain item (`keyring`, cached in-process) holds the DB key and connector secrets—never SQLite, files, logs, or env vars. Legacy items auto-migrate after durable write (`agent-autofill keychain migrate` retries manually).
+- One versioned `vault:v1` Keychain item (`keyring`, cached in-process) holds the DB key and connector secrets—never SQLite, files, logs, or env vars.
 - `Chrome Safe Storage` stays separate and is read only during explicit password sync.
 - On `OS credential store unavailable`, unlock login Keychain and rerun `agent-autofill doctor` from a normal host process—never bypass with plaintext/env vars.
 

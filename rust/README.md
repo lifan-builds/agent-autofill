@@ -16,8 +16,8 @@ Licensed under `AGPL-3.0-only` with Section 7 attribution terms in `../ATTRIBUTI
 ## Shared local service
 
 `serve --service NAME` starts or joins the user's native broker. Check it with
-`agent-autofill-rs daemon health`. Each stdio connection keeps its service identity and
-sign-in state. Clients share a WAL connection per database and reuse mail adapters.
+`agent-autofill-rs daemon health`. Each stdio connection keeps its service identity.
+Clients share a WAL connection per database and reuse mail adapters.
 
 The broker listens at `~/.local/state/agent-autofill/broker.sock` with mode `0600`.
 Both peers check the effective UID. A compatible local client sends
@@ -25,26 +25,6 @@ Both peers check the effective UID. A compatible local client sends
 Both origins must equal the issued origin. A successful response contains only the
 requested field values. Redemption consumes the handle, and pending handles expire
 after 60 seconds or on broker restart. Never send the response back to the model.
-
-## Saved sign-in verification status
-
-Rust `serve --service NAME` adds one observation to the shared catalog. Call
-`saved_sign_in_status` with `{}` on the same dedicated stdio connection as
-the saved login. Its single text item encodes an object such as
-`{"status":"unavailable"}`. Treat a missing tool as unavailable. A separate
-connection or a copied response cannot establish continuity.
-
-Only `filled` confirms a paired extension write. It says nothing about
-submission or site acceptance. Stop on `unavailable`, `refused`, `expired`,
-`owner_action_required` or `indeterminate`. Lost acknowledgement after release
-is indeterminate. Never retry or fall back to reading a code.
-
-The Rust fill-server requires independent authenticated saved-login approval
-and provider challenge evidence. No current connector produces these proofs.
-Real providers therefore remain unavailable. Python and earlier Rust builds
-lack the status channel. The offline Rust tests use isolated issuers and the
-popup with simulated Chrome APIs. The existing credential and mailbox tools
-have separate disclosure rules and cannot establish verification.
 
 ## Build and verify
 

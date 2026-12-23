@@ -200,7 +200,7 @@ pub(crate) struct Revision {
 
 #[derive(Clone)]
 pub struct Store {
-    // Sign-in checks read paired records within an atomic update on this same thread.
+    // Atomic updates call get() while holding the connection lock.
     conn: Arc<ReentrantMutex<Connection>>,
     cipher: Arc<FernetCipher>,
     db_path: Option<PathBuf>,

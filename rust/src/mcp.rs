@@ -670,7 +670,6 @@ pub fn tools_catalog() -> Value {
 }
 
 const ROUTER: &str = "autofill_tools";
-const SIGN_IN_STATUS: &str = "saved_sign_in_status";
 static TOOLS: LazyLock<Value> = LazyLock::new(tools_catalog);
 
 #[derive(Clone, Copy)]
@@ -966,8 +965,7 @@ struct Vault {
     messages: HashSet<String>,
 }
 
-/// Keep the encrypted connection and adapters warm. Session-specific sign-in
-/// state and service identity belong to exactly one stdio stream.
+/// Share the encrypted connection and adapters across streams, with a separate service identity per stream.
 #[derive(Default)]
 pub struct SharedVaults(Mutex<HashMap<PathBuf, Vault>>);
 
@@ -1050,27 +1048,6 @@ pub enum ServerTarget {
 }
 
 impl ServerTarget {
-    pub(crate) fn end_sign_in(&self) -> Result<(), BrokerError> {
-        let broker = match self {
-            Self::Lazy { opened_conn: Some(conn), .. } => &conn.broker,
-            Self::Lazy { opened_broker: Some(broker), .. } | Self::Direct { broker, .. } => broker,
-            _ => return Ok(()),
-        };
-        broker.sign_in.replace(broker, None)
-    }
-
-    // This observation belongs to the live, service-bound stdio connection.
-    // Never create an identity or sync mailbox connectors to look up a result.
-    fn sign_in_status(&self, args: &Map<String, Value>) -> Value {
-        if !args.is_empty() {
-            return json!({"status":"refused"});
-        }
-        let Self::Lazy { opened_conn: Some(conn), .. } = self else {
-            return json!({"status":"unavailable"});
-        };
-        json!({"status":conn.broker.sign_in.observe(&conn.broker, &conn.agent_id, conn.token.expose())})
-    }
-
     pub fn lazy(
         profile: Profile,
         db: Option<String>,
@@ -1293,10 +1270,6 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             return Ok(None);
         }
 
-        if method == "initialize" {
-            target.end_sign_in()?;
-        }
-
         let result = match method.as_str() {
             "initialize" => json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -1313,17 +1286,10 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
             }),
             "ping" => json!({}),
             "tools/list" => crate::telemetry::measure("tools/list", false, false, || {
-                let mut tools = match target {
+                let tools = match target {
                     ServerTarget::Lazy { profile: Profile::Full, .. } => TOOLS.clone(),
                     _ => Value::Array(core_tools()),
                 };
-                if matches!(target, ServerTarget::Lazy { service: Some(_), .. }) {
-                    tools.as_array_mut().unwrap().push(json!({
-                        "name": SIGN_IN_STATUS,
-                        "description": "Observe this Rust service session's saved login verification once. No provider proof means unavailable. Never retry or submit.",
-                        "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
-                    }));
-                }
                 Ok(Value::Object(Map::from_iter([("tools".into(), tools)])))
             })?,
             "resources/list" => json!({ "resources": [] }),
@@ -1338,14 +1304,7 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
                     Some(Value::Object(obj)) => obj,
                     _ => return Err(BrokerError::Invalid("tool arguments must be an object".into())),
                 };
-                let payload = if tool_name == SIGN_IN_STATUS {
-                    if req_id.is_null() {return Ok(None);}
-                    crate::telemetry::measure(SIGN_IN_STATUS, false, false, || {
-                        Ok(target.sign_in_status(&arguments))
-                    })?
-                } else {
-                    target.invoke(&tool_name, arguments)?
-                };
+                let payload = target.invoke(&tool_name, arguments)?;
                 let text = serde_json::to_string(&payload).map_err(|_| {
                     BrokerError::Storage("failed to serialize tool response".into())
                 })?;
@@ -1435,17 +1394,6 @@ pub fn handle_jsonrpc_line(line: &str, target: &mut ServerTarget) -> Option<Valu
 
 pub fn serve_io<R: Read, W: Write>(
     reader: R,
-    writer: W,
-    target: &mut ServerTarget,
-) -> std::io::Result<()> {
-    let result = serve_frames(reader, writer, target);
-    // EOF, I/O failure and binary replacement all end this stream's authority.
-    let ended = target.end_sign_in().map_err(|_| std::io::Error::other("could not retire sign-in"));
-    result.and(ended)
-}
-
-fn serve_frames<R: Read, W: Write>(
-    reader: R,
     mut writer: W,
     target: &mut ServerTarget,
 ) -> std::io::Result<()> {
@@ -1499,10 +1447,6 @@ mod tests {
 
         fn set_password(&self, _: &str, _: &str, _: &str) -> Result<(), CredentialStoreError> {
             panic!("unexpected Keychain write")
-        }
-
-        fn delete_password(&self, _: &str, _: &str) -> Result<(), CredentialStoreError> {
-            panic!("unexpected Keychain deletion")
         }
     }
 

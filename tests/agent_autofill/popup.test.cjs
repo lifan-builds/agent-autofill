@@ -298,16 +298,6 @@ test('a late script response cannot restore success after the popup timeout', as
   assert.equal(f.calls.filter(c => c.args?.[0] === 'fill').length, 1);
 });
 
-test('a reopened interrupted verification warns without invoking the continuation again', async () => {
-  const f = await fixture('password', {storage:{savedSignIn:{tab:7,started:true}}});
-  assertUncertain(f);
-  let claims = 0;
-  f.sandbox.continueSavedSignIn = async () => { claims++; return 'filled'; };
-  await f.node('refresh-requests').listeners.click();
-  assertUncertain(f);
-  assert.equal(claims, 0);
-});
-
 test('bridge requests reject redirects on every route', async () => {
   const f = await fixture();
   const fetch = f.sandbox.fetch;

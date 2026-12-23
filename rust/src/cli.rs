@@ -1158,10 +1158,6 @@ mod tests {
         fn set_password(&self, _: &str, _: &str, _: &str) -> Result<(), CredentialStoreError> {
             panic!("unexpected Keychain write")
         }
-
-        fn delete_password(&self, _: &str, _: &str) -> Result<(), CredentialStoreError> {
-            panic!("unexpected Keychain deletion")
-        }
     }
 
     #[test]

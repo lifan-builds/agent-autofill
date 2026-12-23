@@ -215,7 +215,6 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
         self.store = store or Store()
         self.handles = Handles()
         self._form_cache = FormCache()
-        self.store.purge_legacy_otp_markers()
         self.email: dict[str, list[EmailMessage]] = {}
         self.texts: list[TextMessage] = []
         self.email_adapters: dict[str, object] = {}

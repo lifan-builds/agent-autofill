@@ -16,7 +16,6 @@ class FakeKeychain:
         self.values = dict(values or {})
         self.get_calls = []
         self.set_calls = []
-        self.delete_calls = []
         self.fail_set = False
 
     def get_password(self, service, account):
@@ -29,11 +28,14 @@ class FakeKeychain:
             raise RuntimeError("synthetic Keychain write failure")
         self.values[(service, account)] = value
 
-    def delete_password(self, service, account):
-        self.delete_calls.append((service, account))
-        if (service, account) not in self.values:
-            raise KeyError("item not found")
-        del self.values[(service, account)]
+    @classmethod
+    def with_database_key(cls, name, key):
+        vault = {
+            "version": 1,
+            "database_keys": {name: base64.urlsafe_b64encode(key).decode()},
+            "secrets": {},
+        }
+        return cls({("agent-autofill", "vault:v1"): json.dumps(vault)})
 
 
 class UnavailableKeychain:
@@ -62,76 +64,50 @@ class MemoryKeys(KeyProvider):
         return self.values.setdefault(name, b"z" * 32)
 
 
-def test_existing_key_read_never_creates_or_migrates_keychain_entries():
+def test_existing_key_read_only_uses_the_vault():
     raw = b"r" * 32
-    backend = FakeKeychain({("agent-autofill", "database"): base64.urlsafe_b64encode(raw).decode()})
+    backend = FakeKeychain.with_database_key("database", raw)
     provider = KeyringProvider(backend=backend)
     assert provider.load_existing("database") == raw
     with pytest.raises(RuntimeError, match="unavailable"):
         provider.load_existing("missing")
-    assert backend.set_calls == backend.delete_calls == []
+    assert backend.get_calls == [("agent-autofill", "vault:v1")] * 2
+    assert backend.set_calls == []
 
 
 def test_keyring_uses_agent_autofill_service_name():
     assert KeyringProvider().service == "agent-autofill"
 
 
-def test_keyring_migrates_legacy_database_key_into_one_vault():
-    raw_key = b"legacy-database-key-32-bytes-long!!"
-    backend = FakeKeychain(
-        {
-            ("agent-autofill", "/tmp/agent-autofill.sqlite3"): base64.urlsafe_b64encode(
-                raw_key
-            ).decode()
-        }
-    )
+def test_keyring_creates_one_database_key_in_the_vault():
+    backend = FakeKeychain()
     provider = KeyringProvider(backend=backend)
-
-    assert provider.load_or_create("/tmp/agent-autofill.sqlite3") == raw_key
-
-    vault = backend.values[("agent-autofill", "vault:v1")]
-    assert json.loads(vault)["database_keys"]
-    assert ("agent-autofill", "/tmp/agent-autofill.sqlite3") not in backend.values
-    assert backend.delete_calls == [
-        ("agent-autofill", "/tmp/agent-autofill.sqlite3")
-    ]
+    key = provider.load_or_create("db")
+    assert len(key) == 32
+    assert provider.load_or_create("db") == key
+    assert backend.get_calls == [("agent-autofill", "vault:v1")] * 2
+    assert len(backend.set_calls) == 1
+    assert list(backend.values) == [("agent-autofill", "vault:v1")]
 
 
-def test_keyring_lazily_migrates_connector_secret():
-    secret = b"oauth-refresh-token-fixture"
-    backend = FakeKeychain(
-        {
-            ("agent-autofill", "imap:v1:legacy"): base64.urlsafe_b64encode(
-                secret
-            ).decode()
-        }
-    )
+def test_keyring_secret_miss_checks_only_the_vault_and_sees_new_connectors():
+    backend = FakeKeychain()
+    reader = KeyringProvider(backend=backend)
+    assert reader.get_secret("connector") is None
+    assert backend.get_calls == [("agent-autofill", "vault:v1")]
+    assert backend.set_calls == []
+    KeyringProvider(backend=backend).set_secret("connector", b"fixture")
+    assert reader.get_secret("connector") == b"fixture"
+
+
+def test_failed_vault_write_preserves_the_cached_secret():
+    backend = FakeKeychain()
     provider = KeyringProvider(backend=backend)
-
-    assert provider.get_secret("imap:v1:legacy") == secret
-    assert ("agent-autofill", "imap:v1:legacy") not in backend.values
-    stored = json.loads(backend.values[("agent-autofill", "vault:v1")])
-    assert stored["secrets"]
-    assert backend.delete_calls == [("agent-autofill", "imap:v1:legacy")]
-
-
-def test_keyring_does_not_delete_legacy_secret_when_vault_write_fails():
-    secret = b"password-fixture"
-    backend = FakeKeychain(
-        {
-            ("agent-autofill", "imap:v1:legacy"): base64.urlsafe_b64encode(
-                secret
-            ).decode()
-        }
-    )
-    provider = KeyringProvider(backend=backend)
+    provider.set_secret("connector", b"original")
     backend.fail_set = True
-
     with pytest.raises(RuntimeError, match="OS credential store unavailable"):
-        provider.get_secret("imap:v1:legacy")
-
-    assert ("agent-autofill", "imap:v1:legacy") in backend.values
-    assert backend.delete_calls == []
+        provider.set_secret("connector", b"replacement")
+    assert provider.get_secret("connector") == b"original"
 
 
 def test_keyring_refreshes_vault_before_each_mutation():
@@ -142,7 +118,7 @@ def test_keyring_refreshes_vault_before_each_mutation():
     assert provider.get_secret("imap:v1:one") == b"first"
     provider.set_secret("imap:v1:two", b"second")
 
-    assert [call for call in backend.get_calls if call[1] == "vault:v1"] == [
+    assert backend.get_calls == [
         ("agent-autofill", "vault:v1"),
         ("agent-autofill", "vault:v1"),
     ]
@@ -198,18 +174,18 @@ def test_store_persists_encrypted_values_across_connections(tmp_path):
     assert plaintext not in raw
 
 
-def test_store_reopens_with_legacy_key_without_migrating_it(tmp_path):
+def test_store_reopens_with_vault_key_without_writing_to_keychain(tmp_path):
     path = tmp_path / "broker.sqlite"
     key = b"l" * 32
     first = Store(path, key=key)
     first.put("profile", "x", {"value": "Ada"})
     first.db.close()
-    backend = FakeKeychain({("agent-autofill", "db"): base64.urlsafe_b64encode(key).decode()})
+    backend = FakeKeychain.with_database_key("db", key)
 
     reopened = Store(path, key_provider=KeyringProvider(backend=backend), key_name="db")
 
     assert reopened.get("profile", "x") == {"value": "Ada"}
-    assert len(backend.set_calls) == len(backend.delete_calls) == 0
+    assert backend.set_calls == []
     reopened.db.close()
 
 
@@ -223,15 +199,13 @@ def test_store_refuses_populated_vault_with_missing_or_wrong_key(tmp_path, key_s
     first = Store(path, key=key)
     first.put("profile", "x", {"value": "Ada"})
     first.db.close()
-    backend = FakeKeychain()
-    if key_state == "wrong":
-        backend.values[("agent-autofill", "db")] = base64.urlsafe_b64encode(b"w" * 32).decode()
+    backend = FakeKeychain.with_database_key("db", b"w" * 32) if key_state == "wrong" else FakeKeychain()
     provider = KeyringProvider(backend=backend)
 
     with pytest.raises(ValueError, match=error):
         Store(path, key_provider=provider, key_name="db")
 
-    assert len(backend.set_calls) == len(backend.delete_calls) == 0
+    assert backend.set_calls == []
     reopened = Store(path, key=key)
     assert reopened.get("profile", "x") == {"value": "Ada"}
     reopened.db.close()
@@ -283,17 +257,14 @@ def test_store_allows_concurrent_reader_and_writer_connections(tmp_path):
     assert writer.get("profile", "y") == {"value": "Grace"}
 
 
-def test_store_purges_legacy_otp_keys_when_broker_reuses_open_store():
+def test_broker_reuses_open_store_without_repeating_cleanup():
     from agent_autofill.service import Broker
 
     store = Store(":memory:", key=b"m" * 32)
-    store.put("otp-used", "agent:account:123456", {"used_at": "fixture"})
-
+    statements = []
+    store.db.set_trace_callback(statements.append)
     Broker(store)
-
-    assert store.db.execute(
-        "select count(*) from kv where namespace='otp-used'"
-    ).fetchone()[0] == 0
+    assert not any("otp-used" in statement for statement in statements)
 
 
 def test_store_audit_redacts_nested_sensitive_keys():

@@ -18,9 +18,6 @@ class MemoryBackend:
     def set_password(self, service, account, value):
         self.values[(service, account)] = value
 
-    def delete_password(self, service, account):
-        self.values.pop((service, account), None)
-
 
 def test_default_database_prefers_existing_home_database(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
@@ -200,10 +197,6 @@ def test_connect_service_concurrent_first_run_pairs_consistently(tmp_path, monke
         def set_password(self, service, account, value):
             with backend_lock:
                 backend.set_password(service, account, value)
-
-        def delete_password(self, service, account):
-            with backend_lock:
-                backend.delete_password(service, account)
 
     shared = ThreadSafeBackend()
     results = []

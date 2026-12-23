@@ -173,8 +173,6 @@ pub trait KeychainBackend: Send + Sync {
         account: &str,
         password: &str,
     ) -> Result<(), CredentialStoreError>;
-
-    fn delete_password(&self, service: &str, account: &str) -> Result<(), CredentialStoreError>;
 }
 
 /// Native macOS Keychain backend wire-compatible with Python `keyring.backends.macOS`.
@@ -249,22 +247,6 @@ impl KeychainBackend for MacOsKeychain {
         set_generic_password(service, account, password.as_bytes())
             .map_err(|err| CredentialStoreError::from_macos_status(err.code()))
     }
-
-    fn delete_password(&self, service: &str, account: &str) -> Result<(), CredentialStoreError> {
-        use security_framework::passwords::delete_generic_password;
-        Self::ensure_default_keychain()?;
-        match delete_generic_password(service, account) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let code = err.code();
-                if code == -25300 {
-                    // errSecItemNotFound -> idempotent delete
-                    return Ok(());
-                }
-                Err(CredentialStoreError::from_macos_status(code))
-            }
-        }
-    }
 }
 
 /// Fallback backend on non-macOS systems when no OS keyring is configured.
@@ -288,10 +270,6 @@ impl KeychainBackend for UnavailableKeychain {
         _account: &str,
         _password: &str,
     ) -> Result<(), CredentialStoreError> {
-        Err(CredentialStoreError::generic())
-    }
-
-    fn delete_password(&self, _service: &str, _account: &str) -> Result<(), CredentialStoreError> {
         Err(CredentialStoreError::generic())
     }
 }
@@ -349,12 +327,6 @@ impl KeychainBackend for MemoryKeychain {
             (service.to_string(), account.to_string()),
             Zeroizing::new(password.to_string()),
         );
-        Ok(())
-    }
-
-    fn delete_password(&self, service: &str, account: &str) -> Result<(), CredentialStoreError> {
-        let mut guard = self.values.lock().unwrap();
-        guard.remove(&(service.to_string(), account.to_string()));
         Ok(())
     }
 }
@@ -437,12 +409,7 @@ impl KeyringProvider {
         Ok(SecretBytes::new(decoded))
     }
 
-    fn load_vault(&self, force: bool) -> Result<VaultPayload, BrokerError> {
-        if !force
-            && let Some(vault) = self.cached_vault.lock().unwrap().clone()
-        {
-            return Ok(vault);
-        }
+    fn load_vault(&self) -> Result<VaultPayload, BrokerError> {
         let serialized = self.backend.get_password(&self.service, VAULT_ACCOUNT)?;
         let vault = match serialized {
             None => VaultPayload::default(),
@@ -479,45 +446,26 @@ impl KeyringProvider {
         Ok(())
     }
 
-    fn legacy_get(&self, name: &str) -> Result<Option<SecretBytes>, BrokerError> {
-        if name == VAULT_ACCOUNT {
-            return Ok(None);
-        }
-        match self.backend.get_password(&self.service, name)? {
-            Some(val) if !val.is_empty() => Ok(Some(Self::decode_bytes(val.as_str(), "legacy secret")?)),
-            _ => Ok(None),
-        }
-    }
-
-    fn legacy_delete(&self, name: &str) -> Result<(), BrokerError> {
-        if name == VAULT_ACCOUNT {
-            return Ok(());
-        }
-        self.backend.delete_password(&self.service, name)?;
-        Ok(())
-    }
-
     /// Check whether the OS credential store is readable (used by `status`/`doctor`).
     pub fn check_available(&self) -> Result<(), BrokerError> {
-        self.load_vault(true)?;
+        self.load_vault()?;
         Ok(())
     }
 
-    /// Read a database key without creating or migrating any Keychain entry.
+    /// Read a database key without creating a Keychain entry.
     pub fn load(&self, name: &str) -> Result<Option<SecretBytes>, BrokerError> {
-        let vault = self.load_vault(true)?;
-        let raw = if let Some(encoded) = vault.database_keys.get(name) {
-            Some(Self::decode_bytes(encoded, "database key")?)
-        } else {
-            self.legacy_get(name)?
+        let vault = self.load_vault()?;
+        let Some(encoded) = vault.database_keys.get(name) else {
+            return Ok(None);
         };
-        Ok(raw.filter(|b| b.len() >= 16))
+        let raw = Self::decode_bytes(encoded, "database key")?;
+        Ok((raw.len() >= 16).then_some(raw))
     }
 
-    /// Load an existing database key, migrate a legacy item, or create a fresh 32-byte key.
+    /// Load an existing database key or create a fresh 32-byte key.
     pub fn load_or_create(&self, name: &str) -> Result<SecretBytes, BrokerError> {
         let _guard = self.vault_lock()?;
-        let vault = self.load_vault(true)?;
+        let vault = self.load_vault()?;
         if let Some(encoded) = vault.database_keys.get(name) {
             let raw = Self::decode_bytes(encoded, "database key")?;
             if raw.len() < 16 {
@@ -528,46 +476,29 @@ impl KeyringProvider {
             return Ok(raw);
         }
 
-        let legacy = self.legacy_get(name)?;
-        let raw = match &legacy {
-            Some(existing) => existing.clone(),
-            None => {
-                let mut buf = vec![0u8; 32];
-                OsRng.fill_bytes(&mut buf);
-                SecretBytes::new(buf)
-            }
-        };
+        let mut buf = vec![0u8; 32];
+        OsRng.fill_bytes(&mut buf);
+        let raw = SecretBytes::new(buf);
         let mut updated = vault;
         updated
             .database_keys
             .insert(name.to_string(), Self::encode_bytes(raw.expose()));
         self.persist_vault(updated)?;
-        if legacy.is_some() {
-            self.legacy_delete(name)?;
-        }
         Ok(raw)
     }
 
     pub fn get_secret(&self, name: &str) -> Result<Option<SecretBytes>, BrokerError> {
-        let vault = self.load_vault(false)?;
-        if let Some(encoded) = vault.secrets.get(name) {
-            return Ok(Some(Self::decode_bytes(encoded, "connector secret")?));
+        if let Some(vault) = self.cached_vault.lock().unwrap().as_ref()
+            && let Some(encoded) = vault.secrets.get(name)
+        {
+            return Self::decode_bytes(encoded, "connector secret").map(Some);
         }
-        let _guard = self.vault_lock()?;
-        let vault = self.load_vault(true)?;
-        if let Some(encoded) = vault.secrets.get(name) {
-            return Ok(Some(Self::decode_bytes(encoded, "connector secret")?));
-        }
-        let Some(legacy) = self.legacy_get(name)? else {
-            return Ok(None);
-        };
-        let mut updated = vault;
-        updated
+        // A different process may have added this connector since our last read.
+        self.load_vault()?
             .secrets
-            .insert(name.to_string(), Self::encode_bytes(legacy.expose()));
-        self.persist_vault(updated)?;
-        self.legacy_delete(name)?;
-        Ok(Some(legacy))
+            .get(name)
+            .map(|encoded| Self::decode_bytes(encoded, "connector secret"))
+            .transpose()
     }
 
     pub fn set_secret(&self, name: &str, value: &[u8]) -> Result<(), BrokerError> {
@@ -577,22 +508,19 @@ impl KeyringProvider {
             ));
         }
         let _guard = self.vault_lock()?;
-        let mut updated = self.load_vault(true)?;
+        let mut updated = self.load_vault()?;
         updated
             .secrets
             .insert(name.to_string(), Self::encode_bytes(value));
-        self.persist_vault(updated)?;
-        self.legacy_delete(name)?;
-        Ok(())
+        self.persist_vault(updated)
     }
 
     pub fn delete_secret(&self, name: &str) -> Result<(), BrokerError> {
         let _guard = self.vault_lock()?;
-        let mut updated = self.load_vault(true)?;
+        let mut updated = self.load_vault()?;
         if updated.secrets.remove(name).is_some() {
             self.persist_vault(updated)?;
         }
-        self.legacy_delete(name)?;
         Ok(())
     }
 }
@@ -611,32 +539,23 @@ mod tests {
     }
 
     #[test]
-    fn keyring_vault_roundtrip_and_legacy_migration() {
+    fn keyring_vault_roundtrip() {
         let backend = Arc::new(MemoryKeychain::new());
-        let legacy_key = b"legacy-database-key-32-bytes-ok!";
-        backend.insert_raw(
-            DEFAULT_SERVICE,
-            "/tmp/db.sqlite3",
-            &URL_SAFE.encode(legacy_key),
-        );
         let provider = KeyringProvider::with_backend(DEFAULT_SERVICE, backend.clone());
-
-        // Read-only load never migrates.
-        let loaded = provider.load("/tmp/db.sqlite3").unwrap().unwrap();
-        assert_eq!(loaded.expose(), legacy_key);
-        assert!(!backend.snapshot().contains_key(&(DEFAULT_SERVICE.into(), VAULT_ACCOUNT.into())));
-
-        // load_or_create migrates into vault:v1 and deletes legacy item.
-        let migrated = provider.load_or_create("/tmp/db.sqlite3").unwrap();
-        assert_eq!(migrated.expose(), legacy_key);
+        let db = "/tmp/db.sqlite3";
+        assert!(provider.load(db).unwrap().is_none());
+        assert!(backend.snapshot().is_empty());
+        let key = provider.load_or_create(db).unwrap();
+        assert_eq!(key.len(), 32);
+        assert_eq!(provider.load(db).unwrap().unwrap().expose(), key.expose());
         let snap = backend.snapshot();
-        assert!(!snap.contains_key(&(DEFAULT_SERVICE.into(), "/tmp/db.sqlite3".into())));
+        assert_eq!(snap.len(), 1);
         let vault_json = snap.get(&(DEFAULT_SERVICE.into(), VAULT_ACCOUNT.into())).unwrap();
         assert!(vault_json.contains("\"version\":1"));
         assert!(vault_json.contains("\"database_keys\""));
 
-        // Connector secret roundtrip.
-        provider.set_secret("local-agent:v1:abc", b"tok-123").unwrap();
+        let other = KeyringProvider::with_backend(DEFAULT_SERVICE, backend);
+        other.set_secret("local-agent:v1:abc", b"tok-123").unwrap();
         let got = provider.get_secret("local-agent:v1:abc").unwrap().unwrap();
         assert_eq!(got.expose(), b"tok-123");
         provider.delete_secret("local-agent:v1:abc").unwrap();

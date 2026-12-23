@@ -244,38 +244,14 @@ async function loginStep(tabId, documentId, args) {
 async function refreshRequests() {
   if (refreshingRequests || filling) return;
   refreshingRequests = true;
-  let verifying = false;
   try {
     pendingRequests = [];
     requestsInput.replaceChildren(new Option("Select an approved request", ""));
     detail.textContent = "";
     await refreshState();
     if (!bridgeReady || !pageState.supported) return;
-    const warning = warningKey(pageState.tabId);
-    const session = await chrome.storage.session.get(["pairingToken", "savedSignIn", warning]);
-    const {pairingToken, savedSignIn} = session;
+    const {pairingToken} = await chrome.storage.session.get("pairingToken");
     if (!pairingToken) { detail.textContent = "Pair this browser session to load pending requests and fill handles."; return; }
-    if (savedSignIn?.started && savedSignIn.tab === pageState.tabId) {
-      setStatus(UNCERTAIN, "warn");
-      return;
-    }
-    if (!session[warning] && savedSignIn && savedSignIn.tab === pageState.tabId) {
-      // Keep Forget able to cancel, even from a reopened popup. A started
-      // attempt is never automatically retried after an interrupted reply.
-      await chrome.storage.session.set({savedSignIn: {...savedSignIn, started: true}, [warning]: true});
-      verifying = true;
-      setStatus("Checking verification delivery…");
-      const result = await continueSavedSignIn(savedSignIn, pairingToken);
-      const current = await chrome.storage.session.get("savedSignIn");
-      if (current.savedSignIn?.transaction !== savedSignIn.transaction) return;
-      await chrome.storage.session.remove("savedSignIn");
-      if (result !== "indeterminate") await chrome.storage.session.remove(warning);
-      const confirmed = result === "filled";
-      setStatus(confirmed ? "Verification filled. Review before submitting."
-        : result === "indeterminate" ? UNCERTAIN
-        : "Verification needs your attention.", confirmed ? "ok" : "warn");
-      return;
-    }
     const response = await fetchWithTimeout(`${normalizeBridgeUrl(bridgeInput.value)}/v1/pending`, {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pairing_token: pairingToken, target_origin: pageState.origin}),
@@ -298,8 +274,7 @@ async function refreshRequests() {
     });
     detail.textContent = pendingRequests.length ? "Choose the account and purpose you approved." : "No current requests for this site.";
   } catch {
-    if (verifying) setStatus(UNCERTAIN, "warn");
-    else if (status.textContent !== UNCERTAIN) setStatus("Could not load approved requests.", "error");
+    if (status.textContent !== UNCERTAIN) setStatus("Could not load approved requests.", "error");
   } finally {
     refreshingRequests = false;
     updateFillButton();
@@ -313,28 +288,15 @@ requestsInput.addEventListener("change", () => {
     ? `${request.target_origin} · ${request.purpose} · one use · expires ${new Date(request.expires_at).toLocaleTimeString()}` : "";
   updateFillButton();
 });
-async function forgetPairing() {
-  const {pairingToken, savedSignIn} = await chrome.storage.session.get(["pairingToken", "savedSignIn"]);
-  await chrome.storage.session.remove(["pairingToken", "savedSignIn"]);
-  if (savedSignIn && pairingToken) {
-    const reply = await signInExchange(savedSignIn, pairingToken, {action: "cancel", reason: "refused"})
-      .catch(() => null);
-    const canceled = reply?.status === "refused";
-    if (canceled) await chrome.storage.session.remove(warningKey(savedSignIn.tab));
-    else await chrome.storage.session.set({[warningKey(savedSignIn.tab)]: true});
-    setStatus(canceled ? "Verification canceled." : UNCERTAIN, "warn");
-  }
-}
 
 document.getElementById("pair").addEventListener("click", async () => {
-  await forgetPairing();
   const token = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
   await chrome.storage.session.set({pairingToken: token});
   document.getElementById("pairing-code").value = token;
   document.getElementById("pair-command").textContent = `Run agent-autofill pair-browser --agent-id YOUR_AGENT_ID --extension-id ${chrome.runtime.id}, then paste the code into its hidden prompt.`;
 });
 document.getElementById("forget-pairing").addEventListener("click", async () => {
-  await forgetPairing();
+  await chrome.storage.session.remove("pairingToken");
   document.getElementById("pairing-code").value = "";
   pendingRequests = [];
   requestsInput.replaceChildren(new Option("Browser pairing forgotten", ""));
@@ -484,8 +446,6 @@ fillButton.addEventListener("click", async () => {
         handle,
         agent_id: agentId,
         target_origin: targetOrigin,
-        ...(selected?.purpose === "login" && requestedFillMode === "login" && targetOrigin.startsWith("https://")
-          ? {login: {tab: checkedPage.tabId, document: preflight.documentId}} : {}),
       }),
     }, 5000);
     const body = await withDeadline(response.json());
@@ -511,11 +471,7 @@ fillButton.addEventListener("click", async () => {
           ? "New password sent and Chrome Password Manager save requested. Check the form before submitting."
           : "New password sent. Check the form before submitting."
         : "Login details sent. Check the form before submitting.";
-    const completion = {[warning]: false};
-    if (activeFillMode === "login" && selected?.purpose === "login" && /^[a-f0-9]{64}$/.test(body.sign_in)) {
-      completion.savedSignIn = {transaction: body.sign_in, tab, origin: targetOrigin, bridge: bridgeUrl};
-    }
-    await chrome.storage.session.set(completion);
+    await chrome.storage.session.set({[warning]: false});
     setStatus(okMessage, "ok");
   } catch (error) {
     if (started) uncertain();

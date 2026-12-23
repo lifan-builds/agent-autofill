@@ -24,7 +24,6 @@ pub mod mcp;
 pub mod messages_adapter;
 pub mod otp;
 pub mod peer_auth;
-mod saved_sign_in;
 pub mod scope;
 pub mod secrets;
 #[cfg(any(target_os = "macos", test))]

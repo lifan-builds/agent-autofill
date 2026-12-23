@@ -27,7 +27,7 @@ const MAX_HEADER_LINE_BYTES: usize = 8192;
 const MAX_HEADERS: usize = 64;
 
 static RE_EXTENSION_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-p]{32}$").unwrap());
-pub(crate) static RE_EXTENSION_ORIGIN: LazyLock<Regex> =
+static RE_EXTENSION_ORIGIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^chrome-extension://[a-p]{32}$").unwrap());
 static RE_PAIRING_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-f0-9]{64}$").unwrap());
@@ -310,15 +310,7 @@ pub fn consume_payload(broker: &Broker, payload: &[u8], origin: Option<&str>) ->
     }
 
     match broker.consume_credential_handle(handle, &paired_agent_id, Some(target_origin)) {
-        Ok(mut result) => {
-            if let Some(login) = request.get("login")
-                && let Some(extension) = origin.and_then(|s| s.strip_prefix("chrome-extension://"))
-                && broker.sign_in.bind_login(broker, &sha256_hex(handle), extension, &request, login)
-            {
-                result["sign_in"] = json!(sha256_hex(handle));
-            }
-            (200, result)
-        }
+        Ok(result) => (200, result),
         Err(err) => (403, json!({"error": err.to_string()})),
     }
 }
@@ -436,10 +428,14 @@ fn handle_connection(
         return;
     }
 
-    if !matches!(path, "/v1/consume" | "/v1/pending" | "/v1/sign-in") {
-        write_empty_status(reader.get_mut(), 404);
-        return;
-    }
+    let handler = match path {
+        "/v1/consume" => consume_payload,
+        "/v1/pending" => pending_payload,
+        _ => {
+            write_empty_status(reader.get_mut(), 404);
+            return;
+        }
+    };
 
     if method == "OPTIONS" {
         let mut resp = String::from(
@@ -538,18 +534,9 @@ fn handle_connection(
             write_empty_status(reader.get_mut(), 500);
             return;
         };
-        route_payload(&guard, path, &payload, origin.as_deref())
+        handler(&guard, &payload, origin.as_deref())
     };
     write_json_response(reader.get_mut(), status, &result, origin.as_deref());
-}
-
-pub(crate) fn route_payload(broker: &Broker, path: &str, payload: &[u8], origin: Option<&str>) -> (u16, Value) {
-    match path {
-        "/v1/pending" => pending_payload(broker, payload, origin),
-        "/v1/consume" => consume_payload(broker, payload, origin),
-        "/v1/sign-in" => crate::saved_sign_in::paired_request(broker, payload, origin),
-        _ => (404, json!({})),
-    }
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> std::io::Result<Option<String>> {

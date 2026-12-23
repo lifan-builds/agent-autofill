@@ -397,15 +397,6 @@ def _broker(path: str) -> Broker:
     )
     keyring = KeyringProvider()
     broker = Broker(_store(str(effective_path), keyring))
-    connector_names = []
-    for row in broker.store.db.execute(
-        "select key from kv where namespace='connection'"
-    ):
-        config = broker.store.get("connection", row["key"])
-        if config and config.get("secret_name"):
-            connector_names.append(config["secret_name"])
-    migrate = getattr(keyring, "migrate_legacy", None)
-    setattr(broker, "_keyring_migrated_count", migrate(connector_names) if callable(migrate) else 0)  # noqa: B010 - CLI-only metadata
     setattr(broker, "_keyring_provider", keyring)  # noqa: B010 - CLI-only diagnostic hook
     return broker
 
@@ -1052,12 +1043,6 @@ def _cmd_record_delete(broker: Broker, args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_keychain(broker: Broker, _args: argparse.Namespace) -> int:
-    migrated = getattr(broker, "_keyring_migrated_count", 0)
-    print(f"Consolidated {migrated} legacy connector secrets into the Agent Autofill vault.")
-    return 0
-
-
 def _cmd_sources(broker: Broker, args: argparse.Namespace) -> int:
     print(
         json.dumps(
@@ -1696,7 +1681,6 @@ _BROKER_HANDLERS: dict[str, Callable[[Broker, argparse.Namespace], int]] = {
     "payment-card-add": _cmd_payment_card_add,
     "payment-card-edit": _cmd_payment_card_edit,
     "record-delete": _cmd_record_delete,
-    "keychain": _cmd_keychain,
     "sources": _cmd_sources,
     "source-remove": _cmd_source_remove,
     "email-add": _cmd_email_add,
@@ -1729,7 +1713,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     no_broker_handler = _NO_BROKER_HANDLERS.get(args.command)
     if no_broker_handler is not None:
         return no_broker_handler(parser, args)
-    if args.command == "keychain" and args.action == "check":
+    if args.command == "keychain":
         from .permissions import probe_keychain_non_interactive
 
         probe = probe_keychain_non_interactive()

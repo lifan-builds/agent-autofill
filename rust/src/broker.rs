@@ -404,7 +404,6 @@ type PreparedRecordWrite = (String, String, Map<String, Value>, Option<Map<Strin
 pub struct Broker {
     form_cache: FormCache,
     pub(crate) forward_handles: bool,
-    pub(crate) sign_in: crate::saved_sign_in::Session,
     pub(crate) store: Store,
     pub(crate) sources: BTreeMap<String, Value>,
     pub(crate) email_adapters: HashMap<String, Arc<dyn EmailAdapter>>,
@@ -417,7 +416,6 @@ pub struct Broker {
 
 impl Broker {
     pub fn new(store: Store) -> Result<Self, BrokerError> {
-        store.purge_legacy_otp_markers()?;
         let mut sources = BTreeMap::new();
         for (key, item) in store.list_entries("source")? {
             sources.insert(key, item);
@@ -425,7 +423,6 @@ impl Broker {
         Ok(Self {
             form_cache: FormCache::default(),
             forward_handles: false,
-            sign_in: Default::default(),
             store,
             sources,
             email_adapters: HashMap::new(),
@@ -2432,9 +2429,6 @@ impl Broker {
                 "purpose": purpose,
             }),
         )?;
-        if purpose == "login" {
-            self.sign_in.replace(self, None)?;
-        }
         Ok(Value::Object(result))
     }
 
@@ -2515,10 +2509,6 @@ impl Broker {
         let expires_at = (Utc::now() + Duration::seconds(expires_in))
             .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
             .to_string();
-        let transaction = sha256_hex(handle.expose());
-        let login = !chrome_save && agent_id.starts_with("service:") && norm_purpose == "login"
-            && target.starts_with("https://") && target == cred_origin;
-        self.sign_in.replace(self, login.then(|| transaction.clone()))?;
         let mut pending = json!({
             "agent_id": agent_id,
             "credential_id": cid,
@@ -2534,7 +2524,7 @@ impl Broker {
         } else {
             json!({"target_origin": target, "purpose": norm_purpose})
         };
-        self.store.put("credential-handle", &transaction, &pending)?;
+        self.store.put("credential-handle", &sha256_hex(handle.expose()), &pending)?;
         self.store.audit(agent_id, "credential.use", &cid, &now_iso(), &audit)?;
         Ok(json!({
             "handle": handle.expose(),
@@ -3081,9 +3071,6 @@ impl Broker {
         }
 
         let fill_handoff = if issue_fill_handle {
-            // Generated handoffs supersede a saved login but cannot inherit
-            // its verification authority or result.
-            self.sign_in.replace(self, None)?;
             let handle = token_urlsafe_32();
             let expires_at = (Utc::now() + Duration::seconds(expires_in))
                 .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")

@@ -883,7 +883,6 @@ class _OtpMixin:
             return self._ensure_email_source(account_id)
 
         adapter = authorized_source()
-        self.store.purge_legacy_otp_markers()
         lookback = min(3600, max(900, max_age_seconds * 2))
         sender_target = normalized_target if origin_policy == "target-origin" else None
 
@@ -1136,7 +1135,6 @@ class _OtpMixin:
             raise BrokerError("target-origin OTP selection requires target_origin")
 
         resolved_source_id, adapter = self._resolve_messages_source(source_id)
-        self.store.purge_legacy_otp_markers()
         brands = self._learned(normalized_target, "brands")
         checked_federation = False
         for elapsed in _poll(wait_seconds):
