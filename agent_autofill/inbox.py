@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import secrets
+import socket
+import time
 from collections.abc import Callable
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -28,6 +30,36 @@ from .status import _grant_attention, _source_statuses
 
 _VALID_SETUP_TASKS = frozenset({"demo", "vault", "browser", "messages", "mail", "mcp"})
 _MAX_ACTION_BODY_BYTES = 16_384
+_LINGER_CLOSE_TIMEOUT_SECONDS = 1.0
+_MAX_LINGER_DRAIN_BYTES = 65_536
+
+
+def _drain_after_shutdown(
+    sock: socket.socket,
+    *,
+    timeout: float = _LINGER_CLOSE_TIMEOUT_SECONDS,
+    max_bytes: int = _MAX_LINGER_DRAIN_BYTES,
+) -> int:
+    """Drain unread request bytes after SHUT_WR until peer FIN, byte cap, or timeout.
+
+    Implements RFC 9112 section 9.6 lingering close so early error responses on
+    body-bearing requests do not trigger TCP RST (WinError 10053) on Windows.
+    """
+    deadline = time.monotonic() + timeout
+    drained = 0
+    try:
+        while drained < max_bytes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            chunk = sock.recv(min(4096, max_bytes - drained))
+            if not chunk:
+                break
+            drained += len(chunk)
+    except OSError:
+        pass
+    return drained
 
 
 def _grant_counts(grants: list[dict]) -> dict[str, int]:
@@ -453,6 +485,16 @@ def make_server(
     class Server(HTTPServer):
         address_family = AF_INET6 if host == "::1" else AF_INET
 
+        def shutdown_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+            sock = request[1] if isinstance(request, tuple) else request
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            else:
+                _drain_after_shutdown(sock)
+            self.close_request(request)
+
     class Handler(BaseHTTPRequestHandler):
         _csp_override: str | None = None
 
@@ -482,6 +524,7 @@ def make_server(
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
 
@@ -513,6 +556,7 @@ def make_server(
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(payload)
                     return
@@ -520,6 +564,7 @@ def make_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(payload)
                 return
@@ -541,6 +586,7 @@ def make_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(payload)
                 return
