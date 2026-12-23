@@ -191,12 +191,20 @@ pub struct AuditWrite {
     pub metadata: Value,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Revision {
+    local: u64,
+    external: i64,
+    file: Option<(i64, i64, u64)>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     // Sign-in checks read paired records within an atomic update on this same thread.
     conn: Arc<ReentrantMutex<Connection>>,
     cipher: Arc<FernetCipher>,
     db_path: Option<PathBuf>,
+    identity: Option<(u64, u64)>,
 }
 
 impl Store {
@@ -333,7 +341,12 @@ impl Store {
             let _ = cipher.decrypt(val)?;
         }
 
+        let identity = db_path.as_ref().map(|path| path.metadata()
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|e| BrokerError::Storage(format!("sqlite metadata failed: {e}"))))
+            .transpose()?;
         let store = Self {
+            identity,
             conn: Arc::new(ReentrantMutex::new(conn)),
             cipher: Arc::new(cipher),
             db_path,
@@ -355,6 +368,26 @@ impl Store {
 
     pub fn db_path(&self) -> Option<&Path> {
         self.db_path.as_deref()
+    }
+
+    /// total_changes counts our writes, data_version covers other connections (including WAL).
+    pub(crate) fn revision(&self) -> Result<Revision, BrokerError> {
+        let conn = self.conn.lock();
+        let external = conn.query_row("pragma data_version", [], |row| row.get(0))
+            .map_err(|e| BrokerError::Storage(format!("sqlite data_version failed: {e}")))?;
+        let file = if let Some(path) = &self.db_path {
+            let m = path.metadata()
+                .map_err(|e| BrokerError::Storage(format!("sqlite metadata failed: {e}")))?;
+            if Some((m.dev(), m.ino())) != self.identity {
+                return Err(BrokerError::Invalid(
+                    "form_fingerprint_miss: reopen the replaced store and send full field metadata".into()
+                ));
+            }
+            Some((m.mtime(), m.mtime_nsec(), m.len()))
+        } else {
+            None
+        };
+        Ok(Revision { local: conn.total_changes(), external, file })
     }
 
     pub fn seal(&self, value: &Value) -> Result<String, BrokerError> {

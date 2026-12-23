@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime
 from typing import Any
 
+from .form_cache import MISS, MISMATCH, FormCache, descriptor, fingerprint, store_revision
 from .form_classify import _field_semantics
 from .form_memory import (
     _CHROME_FIELD_SEMANTICS,
@@ -212,6 +214,7 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
     def __init__(self, store: Store | None = None):
         self.store = store or Store()
         self.handles = Handles()
+        self._form_cache = FormCache()
         self.store.purge_legacy_otp_markers()
         self.email: dict[str, list[EmailMessage]] = {}
         self.texts: list[TextMessage] = []
@@ -690,29 +693,63 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
 
     def match_form_fields(
         self,
-        fields: list[dict[str, Any]],
+        fields: list[dict[str, Any]] | None = None,
         limit: int = 100,
         target_origin: str | None = None,
         purpose: str | None = None,
         persona: str | None = None,
         *,
         agent_id: str | None = None,
+        form_fingerprint: str | None = None,
+        formFingerprint: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return value-free mapping and missing-field guidance."""
 
-        if not isinstance(fields, list) or not fields:
-            raise BrokerError("fields must contain 1 to 100 items")
-        if len(fields) > _MAX_SCOPE_ITEMS:
-            raise BrokerError("fields must contain 1 to 100 items")
         if (target_origin is None) != (purpose is None):
             raise BrokerError("target_origin and purpose must be provided together")
         bounded = _bounded_limit(limit)
-        preferences: dict[str, dict[str, Any]] = {}
         target: str | None = None
         normalized_purpose: str | None = None
         if target_origin is not None and purpose is not None:
             target = _normalize_origin(target_origin, "target_origin")
             normalized_purpose = _normal_text(purpose, "purpose")
+
+        if persona is not None:
+            persona = _normal_identifier(persona, "persona")
+        if form_fingerprint is not None and formFingerprint is not None and form_fingerprint != formFingerprint:
+            raise BrokerError(MISMATCH)
+        supplied = form_fingerprint if form_fingerprint is not None else formFingerprint
+        if fields is not None:
+            if not isinstance(fields, list) or not 1 <= len(fields) <= _MAX_SCOPE_ITEMS:
+                raise BrokerError("fields must contain 1 to 100 items")
+            fields = [descriptor(raw) for raw in fields]
+            digest = fingerprint(target, normalized_purpose, persona, fields)
+            if supplied is not None and supplied != digest:
+                raise BrokerError(MISMATCH)
+        elif supplied is None:
+            raise BrokerError("fields must contain 1 to 100 items")
+        elif isinstance(supplied, str):
+            digest = supplied
+        else:
+            raise BrokerError(MISS)
+
+        key = (agent_id, target, normalized_purpose, persona, bounded, digest)
+        revision = store_revision(self)
+        cached = self._form_cache.lookup(key, revision, self)
+        if cached is not None:
+            cached[0].update(form_fingerprint=digest, cache_hit=True)
+            return cached
+        if fields is None:
+            raise BrokerError(MISS)
+
+        # A grant may expire without a database write during a broker session.
+        expiry = None
+        if agent_id is not None and self.store.count("context") and not self._is_trusted_local(agent_id):
+            expiry = min((datetime.fromisoformat(g["expires_at"]) for g in self.list_grants()
+                          if g["agent_id"] == agent_id and g["operation"] == "profile.read"
+                          and g["active"]), default=None)
+        preferences: dict[str, dict[str, Any]] = {}
+        if target is not None and normalized_purpose is not None:
             for raw in fields[:bounded]:
                 label = effective_form_field_label(raw)
                 normalized_label = normalize_form_label(label)
@@ -732,15 +769,13 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
             group["group_id"]: group for group in self.list_profile_groups()
         }
         profile = list(self._iter_profile_fields())
-        if persona is not None:
-            persona = _normal_identifier(persona, "persona")
         from .context_memory import ContextMemory
 
         profile = ContextMemory(self).persona_fields(
             profile, agent_id, target or "local://agent-autofill", normalized_purpose or "local-read"
         )
         try:
-            return _match_form_fields(
+            rows = _match_form_fields(
                 fields[:bounded],
                 profile,
                 preferences,
@@ -751,6 +786,11 @@ class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
             )
         except (TypeError, ValueError) as exc:
             raise BrokerError(str(exc)) from exc
+        if revision != store_revision(self) or (expiry and expiry <= datetime.now(UTC)):
+            raise BrokerError(MISS)
+        self._form_cache.remember(key, revision, expiry, rows)
+        rows[0].update(form_fingerprint=digest, cache_hit=False)
+        return rows
 
     @staticmethod
     def _form_mapping_key(target_origin: str, purpose: str, label: str) -> str:

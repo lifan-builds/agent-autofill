@@ -23,6 +23,7 @@ use crate::email_adapter::EmailAdapter;
 use crate::email_mime::EmailMessage;
 use crate::error::BrokerError;
 use crate::messages_adapter::{MessageAdapter, TextMessage};
+use crate::form_cache::{self, FormCache};
 use crate::form_classify::{
     build_group_summary, chrome_field_semantic_ci, effective_form_field_label, field_semantics,
     is_ephemeral_locator_uid, masked_recipient_initials, normalize_form_label, safe_country_code,
@@ -401,6 +402,7 @@ type ScopePatchEntry = (String, String, Map<String, Value>, Map<String, Value>);
 type PreparedRecordWrite = (String, String, Map<String, Value>, Option<Map<String, Value>>);
 
 pub struct Broker {
+    form_cache: FormCache,
     pub(crate) forward_handles: bool,
     pub(crate) sign_in: crate::saved_sign_in::Session,
     pub(crate) store: Store,
@@ -421,6 +423,7 @@ impl Broker {
             sources.insert(key, item);
         }
         Ok(Self {
+            form_cache: FormCache::default(),
             forward_handles: false,
             sign_in: Default::default(),
             store,
@@ -1565,42 +1568,63 @@ impl Broker {
     pub fn match_form_fields(
         &self, agent: &str, params: &Map<String, Value>,
     ) -> Result<Vec<Value>, BrokerError> {
-        let fields_val = params.get("fields");
-        let limit = params.get("limit");
-        let target_origin = params.get("target_origin");
-        let purpose = params.get("purpose");
+        let target_origin = params.get("target_origin").filter(|v| !v.is_null());
+        let purpose = params.get("purpose").filter(|v| !v.is_null());
         let persona = params.get("persona").filter(|v| !v.is_null())
             .map(|v| normal_identifier(Some(v), "persona")).transpose()?;
-        let arr = fields_val
-            .and_then(Value::as_array)
-            .ok_or_else(|| BrokerError::Invalid("fields must contain 1 to 100 items".into()))?;
-        if arr.is_empty() || arr.len() > MAX_SCOPE_ITEMS {
-            return Err(BrokerError::Invalid(
-                "fields must contain 1 to 100 items".into(),
-            ));
-        }
-        let has_to = target_origin.is_some_and(|v| !v.is_null());
-        let has_p = purpose.is_some_and(|v| !v.is_null());
-        if has_to != has_p {
+        if target_origin.is_some() != purpose.is_some() {
             return Err(BrokerError::Invalid(
                 "target_origin and purpose must be provided together".into(),
             ));
         }
-        let bounded = bounded_limit(limit, 100)?;
-        let mut field_objs: Vec<Map<String, Value>> = Vec::with_capacity(arr.len().min(bounded));
-        for item in arr.iter().take(bounded) {
-            let obj = item
-                .as_object()
-                .ok_or_else(|| BrokerError::Invalid("each form field must be an object".into()))?;
-            field_objs.push(obj.clone());
+        let bounded = bounded_limit(params.get("limit"), 100)?;
+        let norm_target = target_origin.map(|v| normalize_origin(Some(v), "target_origin")).transpose()?;
+        let norm_purpose = purpose.map(|v| normal_text(Some(v), "purpose", true, true)).transpose()?;
+        let supplied = params.get("form_fingerprint").filter(|v| !v.is_null());
+        let alias = params.get("formFingerprint").filter(|v| !v.is_null());
+        if supplied.is_some() && alias.is_some() && supplied != alias {
+            return Err(BrokerError::Invalid(form_cache::MISMATCH.into()));
         }
-
+        let supplied = supplied.or(alias);
+        let invalid_fields = || BrokerError::Invalid("fields must contain 1 to 100 items".into());
+        let mut field_objs = Vec::new();
+        let digest = if let Some(fields) = params.get("fields").filter(|v| !v.is_null()) {
+            let arr = fields.as_array().ok_or_else(invalid_fields)?;
+            if arr.is_empty() || arr.len() > MAX_SCOPE_ITEMS {
+                return Err(invalid_fields());
+            }
+            field_objs = arr.iter().map(form_cache::descriptor).collect::<Result<_, _>>()?;
+            let digest = form_cache::fingerprint(&norm_target, &norm_purpose, &persona, &field_objs);
+            if supplied.is_some_and(|v| v != &digest) {
+                return Err(BrokerError::Invalid(form_cache::MISMATCH.into()));
+            }
+            digest
+        } else {
+            supplied.ok_or_else(invalid_fields)?.as_str()
+                .ok_or_else(|| BrokerError::Invalid(form_cache::MISS.into()))?.to_owned()
+        };
+        let key = form_cache::Key {
+            agent: agent.to_string(), origin: norm_target, purpose: norm_purpose,
+            persona, limit: bounded, fingerprint: digest,
+        };
+        let revision = self.store.revision()?;
+        if let Some(mut rows) = self.form_cache.lookup(&key, revision, self)? {
+            rows[0]["form_fingerprint"] = Value::String(key.fingerprint);
+            rows[0]["cache_hit"] = Value::Bool(true);
+            return Ok(rows);
+        }
+        if field_objs.is_empty() {
+            return Err(BrokerError::Invalid(form_cache::MISS.into()));
+        }
+        field_objs.truncate(bounded);
+        // Grant expiry may change the persona join without a store write.
+        let expiry = if self.store.count("context")? > 0 && !self.is_trusted_local(agent)? {
+            self.list_grants()?.iter()
+                .filter(|g| g["agent_id"] == agent && g["operation"] == "profile.read" && g["active"] == true)
+                .filter_map(|g| parse_iso_datetime(g["expires_at"].as_str()?)).min()
+        } else { None };
         let mut preferences: HashMap<String, Map<String, Value>> = HashMap::new();
-        let mut norm_target: Option<String> = None;
-        let mut norm_purpose: Option<String> = None;
-        if has_to && has_p {
-            let t = normalize_origin(target_origin, "target_origin")?;
-            let p = normal_text(purpose, "purpose", true, true)?;
+        if let (Some(t), Some(p)) = (&key.origin, &key.purpose) {
             for raw in &field_objs {
                 let label = effective_form_field_label(raw);
                 let norm_label = normalize_form_label(&label);
@@ -1610,13 +1634,11 @@ impl Broker {
                 {
                     continue;
                 }
-                let key = Self::form_mapping_key(&t, &p, &norm_label);
+                let key = Self::form_mapping_key(t, p, &norm_label);
                 if let Some(Value::Object(pref)) = self.store.get(FORM_MAPPING_NAMESPACE, &key)? {
                     preferences.insert(norm_label, pref);
                 }
             }
-            norm_target = Some(t);
-            norm_purpose = Some(p);
         }
 
         let group_metadata: HashMap<String, Map<String, Value>> = self
@@ -1628,17 +1650,25 @@ impl Broker {
             })
             .collect();
         let mut profile_fields = self.iter_profile_fields(None, None)?;
-        persona_fields(self, agent, norm_target.as_deref().unwrap_or("local://agent-autofill"),
-            norm_purpose.as_deref().unwrap_or("local-read"), &mut profile_fields)?;
-        match_form_fields_impl(
+        persona_fields(self, agent, key.origin.as_deref().unwrap_or("local://agent-autofill"),
+            key.purpose.as_deref().unwrap_or("local-read"), &mut profile_fields)?;
+        let mut rows = match_form_fields_impl(
             &field_objs,
             &profile_fields,
             &preferences,
-            norm_target.as_deref(),
-            norm_purpose.as_deref(),
+            key.origin.as_deref(),
+            key.purpose.as_deref(),
             &group_metadata,
-            persona.as_deref(),
-        )
+            key.persona.as_deref(),
+        )?;
+        if revision != self.store.revision()? || expiry.is_some_and(|e| e <= Utc::now()) {
+            return Err(BrokerError::Invalid(form_cache::MISS.into()));
+        }
+        let digest = key.fingerprint.clone();
+        self.form_cache.remember(key, revision, expiry, &rows);
+        rows[0]["form_fingerprint"] = Value::String(digest);
+        rows[0]["cache_hit"] = Value::Bool(false);
+        Ok(rows)
     }
 
     pub fn record_form_mapping_feedback(

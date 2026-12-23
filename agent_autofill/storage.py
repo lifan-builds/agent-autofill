@@ -666,6 +666,8 @@ class Store:
             _prepare_private_sqlite_file(Path(db_path))
             for suffix in ("-wal", "-shm"):
                 _tighten_existing_private_file(Path(f"{db_path}{suffix}"))
+        self._path = Path(db_path).absolute() if db_path != ":memory:" else None
+        self._identity = self._path.stat() if self._path else None
         self.db = sqlite3.connect(db_path, timeout=10, check_same_thread=False)
         try:
             self.db.execute("pragma busy_timeout=10000")
@@ -740,6 +742,16 @@ class Store:
         except Exception:
             self.db.close()
             raise
+
+    def revision(self) -> tuple[int, ...]:
+        """Count local writes and commits from other connections, including WAL mode."""
+        revision = (self.db.total_changes, self.db.execute("pragma data_version").fetchone()[0])
+        if self._path and self._identity:
+            current = self._path.stat()
+            if not os.path.samestat(current, self._identity):
+                raise ValueError("form_fingerprint_miss: reopen the replaced store and send full field metadata")
+            return (*revision, current.st_mtime_ns, current.st_size)
+        return revision
 
     def _seal(self, value: Any) -> str:
         raw = json.dumps(value, separators=(",", ":")).encode()

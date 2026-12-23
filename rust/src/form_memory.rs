@@ -272,14 +272,13 @@ fn decision_fields(
     out
 }
 
-fn enrich_candidate_row(
-    entry: &Candidate<'_>,
+pub(crate) fn enrich_candidate_row(
+    candidate: &Map<String, Value>,
+    gid: &str,
     rank: usize,
     score: i64,
     group_metadata: &HashMap<String, Map<String, Value>>,
 ) -> Value {
-    let candidate = entry.field;
-    let gid = &entry.gid;
     let mut row = Map::new();
     for key in [
         "field_id",
@@ -293,7 +292,7 @@ fn enrich_candidate_row(
             row.insert(key.into(), val.clone());
         }
     }
-    row.insert("group_id".into(), Value::String(gid.clone()));
+    row.insert("group_id".into(), Value::String(gid.to_owned()));
     if let Some(info) = group_metadata.get(gid) {
         if let Some(v) = info.get("group_label").filter(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
             row.insert("group_label".into(), v.clone());
@@ -695,7 +694,7 @@ pub fn match_form_fields(
             .take(MAX_CANDIDATE_ROWS)
             .enumerate()
             .map(|(idx, (score, cand))| {
-                enrich_candidate_row(cand, idx + 1, *score, group_metadata)
+                enrich_candidate_row(cand.field, &cand.gid, idx + 1, *score, group_metadata)
             })
             .collect();
 

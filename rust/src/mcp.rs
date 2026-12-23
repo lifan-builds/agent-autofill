@@ -36,7 +36,7 @@ fn form_field_properties() -> Value {
         "value_state": {"type": "string", "enum": ["page_default", "user_entered", "stored_profile"]}
     });
     for key in [
-        "field_id", "uid", "label", "display_name", "name", "autocomplete", "type", "role",
+        "field_id", "id", "uid", "label", "display_name", "name", "autocomplete", "type", "role",
         "tag", "title", "src", "aria_haspopup", "aria_autocomplete", "aria_label", "placeholder",
         "section", "group_legend", "inputmode",
     ] {
@@ -185,13 +185,15 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "match_form_fields",
-            "description": "Build a value-free ranked record table for an acting LLM: it can use the top saved record, ask one focused question when the table is unclear, and record a confirmed choice for the next match. Shipping/task hints, consent hints, and page defaults stay separate from saved data. Pass persona to scope all fields to one subject. Use group_legend for mixed patient, guardian, subscriber or dependent forms. Pass tag, role and aria_autocomplete for dropdowns, and tag and src without query parameters for hosted payment frames. Descriptors include fill_strategy and never submit a form.",
+            "description": "Build a value-free ranked record table for an acting LLM: it can use the top saved record, ask one focused question when the table is unclear, and record a confirmed choice for the next match. Shipping/task hints, consent hints, and page defaults stay separate from saved data. Pass persona to scope all fields to one subject. Use group_legend for mixed patient, guardian, subscriber or dependent forms. Pass tag, role and aria_autocomplete for dropdowns, and tag and src without query parameters for hosted payment frames. Descriptors include fill_strategy and never submit a form. The first row includes form_fingerprint and cache_hit. For an unchanged form, repeat the same scope and limit with that fingerprint in place of fields. On form_fingerprint_miss send full field metadata.",
             "inputSchema": {
                 "type": "object",
-                "required": ["fields"],
+                "anyOf": [{"required": ["fields"]}, {"required": ["form_fingerprint"]}, {"required": ["formFingerprint"]}],
                 "properties": {
                     "agent_id": {"type": "string"},
                     "persona": {"type": "string"},
+                    "form_fingerprint": {"type": "string"},
+                    "formFingerprint": {"type": "string"},
                     "fields": {
                         "type": "array",
                         "items": {
@@ -691,7 +693,7 @@ fn core_tools() -> Vec<Value> {
             "list_sources" => "List configured sources.",
             "match_credentials" => "Match login metadata and carry credential_id across sign-in steps.",
             "request_profile_fields" => "Read selected profile fields.",
-            "match_form_fields" => "Rank value-free form matches.",
+            "match_form_fields" => "Rank value-free matches. Reuse first-row form_fingerprint only for unchanged forms.",
             "request_credential" => "Use delivery=fmu with target_origin and purpose for a handle.",
             "search_email" => "Search one mailbox.",
             "request_auth_code" => "Email code by sender domain. Explicit mailbox-read skips matching.",
