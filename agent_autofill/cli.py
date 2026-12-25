@@ -1643,7 +1643,51 @@ def _cmd_start_or_onboard(
     return _cmd_setup(broker, args)
 
 
+def _cmd_report_issue(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from .issue_report import ValidationError, execute_report_issue
+
+    payload: dict[str, Any] = {
+        "category": args.category,
+        "title": args.title,
+        "description": args.description,
+        "confirmedByUser": bool(args.confirmed_by_user),
+    }
+    if args.tool_name is not None:
+        payload["toolName"] = args.tool_name
+    if args.report_version is not None:
+        payload["version"] = args.report_version
+    if args.diagnostics is not None:
+        payload["redactedDiagnostics"] = args.diagnostics
+    try:
+        result = execute_report_issue(payload)
+    except ValidationError as exc:
+        if args.json:
+            err_body: dict[str, Any] = {
+                "type": type(exc).__name__,
+                "reason": exc.reason,
+                "message": str(exc),
+            }
+            if exc.field is not None:
+                err_body["field"] = exc.field
+            print(json.dumps({"error": err_body}, indent=2), file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Issue report status: {result['status']}")
+        if "issueUrl" in result:
+            print(f"Issue URL: {result['issueUrl']}")
+        if "githubIssueUrl" in result:
+            print(f"Prefilled GitHub URL: {result['githubIssueUrl']}")
+        if "message" in result:
+            print(result["message"])
+    return 0
+
+
 _NO_BROKER_HANDLERS: dict[str, Callable[[argparse.ArgumentParser, argparse.Namespace], int]] = {
+    "report-issue": _cmd_report_issue,
     "setup-signing": _cmd_signing,
     "sign-binary": _cmd_signing,
     "update": _cmd_update,

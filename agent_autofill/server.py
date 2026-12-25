@@ -28,9 +28,11 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "GoogleOAuthError": (".google_oauth", "GoogleOAuthError"),
     "IMAPAuthenticationError": (".imap_adapter", "IMAPAuthenticationError"),
     "IMAPEmailAdapter": (".imap_adapter", "IMAPEmailAdapter"),
+    "IssueValidationError": (".issue_report", "ValidationError"),
     "MacMessagesAdapter": (".messages_adapter", "MacMessagesAdapter"),
     "MessagesUnavailable": (".messages_adapter", "MessagesUnavailable"),
     "_build_saved_email_adapter": (".cli_connectors", "_build_saved_email_adapter"),
+    "execute_report_issue": (".issue_report", "execute_report_issue"),
 }
 
 
@@ -63,6 +65,9 @@ def _call(
     params: dict,
     connection: LocalConnection | None = None,
 ):
+    if name == "report_issue":
+        report_fn = globals().get("execute_report_issue") or __getattr__("execute_report_issue")
+        return report_fn(params)
     requested_agent = params.pop("agent_id", None)
     agent: str
     token: str | None
@@ -314,6 +319,12 @@ def main(argv=None):
             arguments = arguments.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise BrokerError("tool arguments must be an object")
+        if tool == "report_issue":
+            with measure("report_issue", arguments):
+                report_fn = globals().get("execute_report_issue") or __getattr__(
+                    "execute_report_issue"
+                )
+                return report_fn(arguments)
         with measure(tool, arguments), macos_keychain_non_interactive():
             active_broker, active_conn = _ensure_broker()
             return _call(active_broker, tool, arguments, active_conn)
@@ -399,7 +410,15 @@ def main(argv=None):
                 )
 
                 error_extra: dict[str, Any] = {}
-                if isinstance(e, (AuthCodeError, messages_unavail)):
+                issue_val_err = globals().get("IssueValidationError") or __getattr__(
+                    "IssueValidationError"
+                )
+                if isinstance(e, issue_val_err):
+                    error_extra = {
+                        "reason": e.reason,
+                        **({"field": e.field} if e.field is not None else {}),
+                    }
+                elif isinstance(e, (AuthCodeError, messages_unavail)):
                     error_extra = {"reason": e.reason, "next_action": e.next_action}
                 elif isinstance(e, CredentialStoreError):
                     from .permissions import classify_keychain_error

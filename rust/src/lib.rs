@@ -16,6 +16,7 @@ mod form_cache;
 pub mod form_classify;
 pub mod form_memory;
 pub mod handles;
+pub mod issue_report;
 pub mod keychain;
 #[cfg(target_os = "macos")]
 mod local_keychain;

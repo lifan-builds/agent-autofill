@@ -283,7 +283,7 @@ fn shared_daemon_redeems_python_handles_and_reloads_in_place() {
         let mut line = String::new();
         BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 15);
     }
     let metrics = home.path().join(".local/state/agent-autofill/metrics.jsonl");
     assert_eq!(metrics.metadata().unwrap().mode() & 0o777, 0o600);

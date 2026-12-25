@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 
-//! Parity tests for 31/31 MCP tool schemas, adversarial OTP extraction,
+//! Parity tests for 32/32 MCP tool schemas, adversarial OTP extraction,
 //! macOS Messages AX Unix socket / SQLite chat.db, and loopback HTTP fill-server.
 
 use agent_autofill_rs::broker::Broker;
@@ -51,7 +51,7 @@ fn call_tool(target: &mut ServerTarget, id: i64, name: &str, args: Value) -> Val
 }
 
 #[test]
-fn mcp_tools_list_matches_python_catalog_31_of_31_exactly() {
+fn mcp_tools_list_matches_python_catalog_32_of_32_exactly() {
     let py_out = Command::new("python3")
         .arg("-c")
         .arg("import json; from agent_autofill.catalog import TOOLS; print(json.dumps(TOOLS))")
@@ -64,10 +64,10 @@ fn mcp_tools_list_matches_python_catalog_31_of_31_exactly() {
         String::from_utf8_lossy(&py_out.stderr)
     );
     let py_tools: Vec<Value> = serde_json::from_slice(&py_out.stdout).unwrap();
-    assert_eq!(py_tools.len(), 31, "expected 31 Python MCP tools");
+    assert_eq!(py_tools.len(), 32, "expected 32 Python MCP tools");
 
     let rs_tools = tools_catalog().as_array().unwrap().clone();
-    assert_eq!(rs_tools.len(), 31, "expected 31 Rust MCP tools");
+    assert_eq!(rs_tools.len(), 32, "expected 32 Rust MCP tools");
 
     for (idx, (py_tool, rs_tool)) in py_tools.iter().zip(rs_tools.iter()).enumerate() {
         assert_eq!(
@@ -82,6 +82,12 @@ fn mcp_tools_list_matches_python_catalog_31_of_31_exactly() {
         assert_eq!(
             rs_tool["inputSchema"], py_tool["inputSchema"],
             "tool inputSchema mismatch for {}",
+            py_tool["name"]
+        );
+        assert_eq!(
+            rs_tool.get("annotations"),
+            py_tool.get("annotations"),
+            "tool annotations mismatch for {}",
             py_tool["name"]
         );
     }

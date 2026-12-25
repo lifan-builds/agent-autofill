@@ -43,3 +43,8 @@ Local CLI/Python only; confirm profile first (never auto-pick or force-close loc
 - **Addresses:** [Chrome intake](references/chrome-intake.md) ([scripts/local_intake.py](scripts/local_intake.py)).
 - **Passwords (separate yes/no):** [references/password-intake.md](references/password-intake.md).
 - **Payment cards (separate yes/no):** `agent-autofill chrome payment-cards --preview` → `--confirm-import` after approval (cloud-masked Google Pay rows use `payment-card-add`).
+
+## 4. Report Issues
+
+- **Two-step confirmation:** Call `report_issue` (or CLI `agent-autofill-rs report-issue ... --json`) with `confirmedByUser: false` first to generate a redacted draft and prefilled GitHub issue URL (`lifan-builds/agent-autofill`). Show the exact draft to the user and get explicit confirmation before calling `report_issue` again with `confirmedByUser: true` to submit via `gh` (when authenticated) or return `githubIssueUrl`.
+- **Zero sensitive data:** Never include secrets, API keys/tokens, PII (emails, SSNs, phone numbers, card/account numbers), raw home paths (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`), vault values, OTPs/verification codes, or Keychain labels/passwords in any field; the boundary sanitizer hard-rejects them rather than silently stripping.

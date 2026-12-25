@@ -8,6 +8,13 @@ pub enum BrokerError {
     #[error("{0}")]
     Invalid(String),
 
+    #[error("{message}")]
+    Validation {
+        reason: &'static str,
+        field: Option<String>,
+        message: String,
+    },
+
     #[error("{0}")]
     Authorization(String),
 
@@ -45,6 +52,7 @@ impl BrokerError {
     pub fn error_type(&self) -> &'static str {
         match self {
             Self::Invalid(_) => "BrokerError",
+            Self::Validation { .. } => "ValidationError",
             Self::Authorization(_) => "AuthorizationError",
             Self::CredentialUse(_) => "CredentialUseError",
             Self::Storage(_) => "ValueError",
@@ -53,6 +61,18 @@ impl BrokerError {
             Self::EmailAuth(_) => "IMAPAuthenticationError",
             Self::EmailAdapter(_) => "IMAPAdapterError",
             Self::CredentialStore(_) => "CredentialStoreError",
+        }
+    }
+
+    pub fn validation(
+        reason: &'static str,
+        field: Option<&str>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Validation {
+            reason,
+            field: field.map(ToString::to_string),
+            message: message.into(),
         }
     }
 

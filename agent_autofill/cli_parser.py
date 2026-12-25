@@ -717,4 +717,26 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
     pairing.add_argument("--extension-id", required=True)
     fill.add_argument("--host", default="127.0.0.1")
     fill.add_argument("--port", type=int, default=8766)
+    report_issue = sub.add_parser(
+        "report-issue",
+        help="draft or submit a redacted GitHub issue with zero cloud telemetry",
+    )
+    report_issue.add_argument(
+        "--category",
+        required=True,
+        choices=["bug", "wrong_behavior", "missing_feature", "compatibility", "docs", "other"],
+    )
+    report_issue.add_argument("--title", required=True)
+    report_issue.add_argument("--description", required=True)
+    report_issue.add_argument("--tool-name", dest="tool_name")
+    report_issue.add_argument("--version", dest="report_version")
+    report_issue.add_argument("--diagnostics", "--redacted-diagnostics", dest="diagnostics")
+    report_issue.add_argument(
+        "--confirmed-by-user",
+        "--confirm",
+        action="store_true",
+        dest="confirmed_by_user",
+        help="submit via authenticated gh CLI after reviewing the draft",
+    )
+    report_issue.add_argument("--json", action="store_true")
     return p

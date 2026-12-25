@@ -691,6 +691,85 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "report_issue",
+        "description": (
+            "Draft or submit a redacted GitHub issue for lifan-builds/agent-autofill with zero cloud telemetry. "
+            "Always call first with confirmedByUser=false to generate a reviewable draft and prefilled GitHub URL, "
+            "confirm the exact draft with the user, then call again with confirmedByUser=true to file via gh CLI "
+            "when authenticated or return the URL. Hard-rejects secrets, PII, raw home paths, vault values, OTPs, "
+            "and Keychain labels or passwords."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["category", "title", "description"],
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "bug",
+                        "wrong_behavior",
+                        "missing_feature",
+                        "compatibility",
+                        "docs",
+                        "other",
+                    ],
+                    "description": "Issue category.",
+                },
+                "title": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 160,
+                    "description": (
+                        "Concise single-line issue title (3-160 chars) without secrets, PII, "
+                        "raw home paths, vault values, OTPs, or Keychain data."
+                    ),
+                },
+                "description": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 4000,
+                    "description": (
+                        "Detailed reproduction steps or feature request (10-4000 chars) without secrets, "
+                        "PII, raw home paths, vault values, OTPs, or Keychain data."
+                    ),
+                },
+                "toolName": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "Optional MCP tool or CLI subcommand name involved.",
+                },
+                "version": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "description": "Optional package version; auto-populated with the installed version when omitted.",
+                },
+                "redactedDiagnostics": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "description": (
+                        "Optional non-PII diagnostics (max 2000 chars); auto-populated with OS, "
+                        "version, and ~/ paths when omitted."
+                    ),
+                },
+                "confirmedByUser": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Default false returns draft_ready and githubIssueUrl; pass true only after "
+                        "the user confirms the exact draft."
+                    ),
+                },
+            },
+        },
+    },
 ]
 
 TOOLS_BY_NAME = {tool["name"]: tool for tool in TOOLS}
@@ -709,6 +788,7 @@ _CORE = {
     "request_auth_code_for_recipient": "Match code by recipient and origin.",
     "match_email_sources": "Resolve recipient.",
     "request_messages_auth_code": "SMS/iMessage code. Explicit messages-read skips origin matching.",
+    "report_issue": "Draft or submit a redacted GitHub issue after user confirmation.",
 }
 
 
@@ -724,11 +804,14 @@ def core_tools() -> list[dict[str, Any]]:
             key: {k: v for k, v in spec.items() if k != "description"}
             for key, spec in schema["properties"].items()
         }
-        tools.append({
+        entry: dict[str, Any] = {
             "name": name,
             "description": _CORE[name],
             "inputSchema": {**schema, "properties": properties},
-        })
+        }
+        if "annotations" in tool:
+            entry["annotations"] = tool["annotations"]
+        tools.append(entry)
     tools.append({
         "name": ROUTER,
         "description": "List all operations, describe by name, or call with arguments. Includes writes, management and source diagnostics.",

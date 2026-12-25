@@ -518,7 +518,7 @@ def test_mcp_introspection_succeeds_without_touching_os_credential_store(
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, 6]
     assert replies[0]["result"]["serverInfo"]["name"] == "agent-autofill"
     assert replies[1]["result"] == {}
-    assert len(replies[2]["result"]["tools"]) == 14
+    assert len(replies[2]["result"]["tools"]) == 15
     assert replies[3]["result"] == {"resources": []}
     assert replies[4]["result"] == {"resourceTemplates": []}
     assert replies[5]["result"] == {"prompts": []}
@@ -779,12 +779,13 @@ def test_core_budget_and_full_compatibility(monkeypatch, capsys):
     core, = _exchange(monkeypatch, capsys, request)
     full, = _exchange(monkeypatch, capsys, request, "--profile", "full")
     assert full["result"]["tools"] == TOOLS
-    assert len(TOOLS) == 31
+    assert len(TOOLS) == 32
     assert {t["name"] for t in core["result"]["tools"]} == {
         "request_otp", "get_task_context", "write_records",
         "match_credentials", "request_credential", "request_profile_fields", "match_form_fields",
         "list_sources", "search_email", "match_email_sources", "request_auth_code",
-        "request_auth_code_for_recipient", "request_messages_auth_code", "autofill_tools",
+        "request_auth_code_for_recipient", "request_messages_auth_code", "report_issue",
+        "autofill_tools",
     }
 
     def wire(reply):
@@ -794,8 +795,8 @@ def test_core_budget_and_full_compatibility(monkeypatch, capsys):
     # Pin o200k_base measurements to exact frames so offline CI needs no tokenizer download.
     # Remeasure via len(tiktoken.get_encoding("o200k_base").encode(wire(reply).decode())).
     measured = {
-        "901ec88018626cd2abcda68eae403b752e7ddac0d1f536527a288392abf3d71b": 1807,
-        "10b64e584dc3b45291427df1a42790e0b1fdb29aa9788566aed74bcd23b6c760": 4816,
+        "4d349dc1bf07ef2d96b5f4abd8d341018b035981526b785e399ddf8dd31042b6": 1991,
+        "a9dda9b7ad5870a967dbe0e6f08d4ce56055108f03f2da1a94af37a028765b59": 5242,
     }
     assert measured[hashlib.sha256(wire(core)).hexdigest()] <= (
         0.38 * measured[hashlib.sha256(wire(full)).hexdigest()]

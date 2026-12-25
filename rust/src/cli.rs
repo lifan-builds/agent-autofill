@@ -61,7 +61,8 @@ commands:
   pair-browser --agent-id ID --extension-id ID      pair a browser extension session to an active agent
   status [--task TASK] [--json] [--strict]          show value-free vault readiness summary
   doctor [--task TASK] [--json] [--strict]          diagnose vault, Keychain, grants, and fmu-ax peer auth
-  peer-check [--socket PATH]                        verify fmu-ax Unix socket peer UID/PID via LOCAL_PEERPID"
+  peer-check [--socket PATH]                        verify fmu-ax Unix socket peer UID/PID via LOCAL_PEERPID
+  report-issue --category CAT --title T --description D [options]  draft or submit a redacted GitHub issue"
     );
 }
 
@@ -1117,9 +1118,123 @@ pub fn run_cli(args: Vec<String>) -> i32 {
                 }
             }
         }
+        "report-issue" => run_report_issue_cli(&args[idx..], &crate::issue_report::SystemGhRunner),
         other => {
             eprintln!("error: unknown command '{other}'. Run with --help for usage.");
             2
+        }
+    }
+}
+
+pub fn run_report_issue_cli(
+    args: &[String],
+    gh: &dyn crate::issue_report::GhRunner,
+) -> i32 {
+    let mut params = serde_json::Map::new();
+    let mut as_json = false;
+    let mut i = 0usize;
+
+    let usage = "usage: agent-autofill-rs report-issue --category <bug|wrong_behavior|missing_feature|compatibility|docs|other> --title <TITLE> --description <DESC> [--tool-name <NAME>] [--version <VER>] [--diagnostics <TEXT>] [--confirmed-by-user] [--json]";
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg, None),
+        };
+        match flag {
+            "-h" | "--help" => {
+                println!("{usage}");
+                return 0;
+            }
+            "--json" => {
+                if inline.is_some() {
+                    eprintln!("error: --json does not accept a value");
+                    return 2;
+                }
+                as_json = true;
+                i += 1;
+            }
+            "--confirmed-by-user" | "--confirm" => {
+                if inline.is_some() {
+                    eprintln!("error: {flag} does not accept a value");
+                    return 2;
+                }
+                params.insert("confirmedByUser".into(), Value::Bool(true));
+                i += 1;
+            }
+            "--category" | "--title" | "--description" | "--tool-name" | "--version"
+            | "--diagnostics" | "--redacted-diagnostics" => {
+                let value = if let Some(v) = inline {
+                    i += 1;
+                    v.to_string()
+                } else if i + 1 < args.len() {
+                    let v = args[i + 1].clone();
+                    i += 2;
+                    v
+                } else {
+                    eprintln!("error: {flag} requires a value");
+                    return 2;
+                };
+                let key = match flag {
+                    "--category" => "category",
+                    "--title" => "title",
+                    "--description" => "description",
+                    "--tool-name" => "toolName",
+                    "--version" => "version",
+                    "--diagnostics" | "--redacted-diagnostics" => "redactedDiagnostics",
+                    _ => unreachable!(),
+                };
+                params.insert(key.into(), Value::String(value));
+            }
+            other => {
+                eprintln!("error: unknown report-issue argument: {other}");
+                return 2;
+            }
+        }
+    }
+
+    match crate::issue_report::execute_report_issue(&params, gh) {
+        Ok(payload) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                let status = payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                println!("Issue report status: {status}");
+                if let Some(url) = payload.get("issueUrl").and_then(Value::as_str) {
+                    println!("Issue URL: {url}");
+                }
+                if let Some(url) = payload.get("githubIssueUrl").and_then(Value::as_str) {
+                    println!("Prefilled GitHub URL: {url}");
+                }
+                if let Some(msg) = payload.get("message").and_then(Value::as_str) {
+                    println!("{msg}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            if as_json {
+                let mut err_obj = serde_json::Map::new();
+                err_obj.insert("type".into(), json!(err.error_type()));
+                err_obj.insert("message".into(), json!(err.to_string()));
+                if let BrokerError::Validation { reason, field, .. } = &err {
+                    err_obj.insert("reason".into(), json!(reason));
+                    if let Some(f) = field {
+                        err_obj.insert("field".into(), json!(f));
+                    }
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"error": Value::Object(err_obj)})).unwrap()
+                );
+            } else {
+                eprintln!("error: {err}");
+            }
+            1
         }
     }
 }

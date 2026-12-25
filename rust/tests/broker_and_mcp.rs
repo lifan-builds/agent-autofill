@@ -158,8 +158,14 @@ fn mcp_protocol_lifecycle_and_error_handling() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 14);
-    for expected in ["list_sources", "match_form_fields", "request_auth_code", "autofill_tools"] {
+    assert_eq!(names.len(), 15);
+    for expected in [
+        "list_sources",
+        "match_form_fields",
+        "request_auth_code",
+        "report_issue",
+        "autofill_tools",
+    ] {
         assert!(names.contains(&expected), "missing MCP tool: {expected}");
     }
 
@@ -621,7 +627,7 @@ fn stdio_loop_and_compiled_binary_smoke() {
         .collect();
     assert_eq!(replies.len(), 2);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 15);
 }
 
 #[cfg(target_os = "macos")]
@@ -654,7 +660,7 @@ fn router_discovery_and_dispatch_match_every_operation() {
     let mut target = ServerTarget::direct(broker, Some(("service:test".into(), token.expose().into())));
     let tools = tools_catalog();
     let names = call_tool(&mut target, 1, "autofill_tools", json!({"action": "list"}));
-    assert_eq!(names.as_array().unwrap().len(), 31);
+    assert_eq!(names.as_array().unwrap().len(), 32);
     for (i, tool) in tools.as_array().unwrap().iter().enumerate() {
         let name = tool["name"].as_str().unwrap();
         assert_eq!(names[i], name);

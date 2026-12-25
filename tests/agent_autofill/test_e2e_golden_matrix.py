@@ -194,7 +194,7 @@ def test_ten_clients_shared_daemon():
             ready.wait(timeout=10)
             request = json.dumps({"id": index, "method": "tools/list"}) + "\n"
             result = json.loads(run(*command, request=request))
-            assert result["id"] == index and len(result["result"]["tools"]) == 14
+            assert result["id"] == index and len(result["result"]["tools"]) == 15
 
         try:
             with ThreadPoolExecutor(max_workers=10) as pool:
