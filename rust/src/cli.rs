@@ -294,6 +294,8 @@ pub fn build_status_snapshot(
     if !matches!(task, "profile" | "login" | "email" | "messages") {
         return Err(BrokerError::Invalid("unknown readiness task".into()));
     }
+    #[cfg(target_os = "macos")]
+    let keyring_is_system = keyring.is_none();
     let provider = keyring.unwrap_or_else(|| Arc::new(KeyringProvider::system()));
     let path = default_database_path(db);
     let key_name = database_key_name(&path);
@@ -324,7 +326,15 @@ pub fn build_status_snapshot(
         info["native_signing"] = crate::signing::inspect(std::path::Path::new(&exe_path));
         info
     };
-    let open_result = Store::open_with_provider(&path, &provider, &key_name).and_then(Broker::new);
+    let open_result = {
+        #[cfg(target_os = "macos")]
+        let _unattended = if keyring_is_system {
+            crate::keychain::MacOsKeychain::disable_user_interaction().ok()
+        } else {
+            None
+        };
+        Store::open_with_provider(&path, &provider, &key_name).and_then(Broker::new)
+    };
     match open_result {
         Err(err) => {
             let (code, os_status, next_action) = match &err {

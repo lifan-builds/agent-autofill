@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterable
@@ -201,6 +202,691 @@ def _looks_encrypted_audit(value: object) -> bool:
     return isinstance(value, str) and bool(value) and not value.lstrip().startswith("{")
 
 
+_MACOS_SECURITY_BIN = "/usr/bin/security"
+_MACOS_SECURITY_INTERACTIVE_MAX_LINE = 4094
+_MACOS_CHUNK_ENCODED_LEN = 3600
+_MACOS_CHUNK_STORAGE_TAG = "chunked-v1"
+_MACOS_CHUNK_ENCODING_TAG = "base64url"
+_MACOS_K_SEC_UNLOCK_STATE_STATUS = 1
+_MACOS_K_SEC_WRITE_PERM_STATUS = 4
+_MACOS_K_CF_STRING_ENCODING_UTF8 = 0x08000100
+
+
+def _macos_chunk_account(base_account: str, gen: str, index: int) -> str:
+    return f"{base_account}:c:{gen}:{index}"
+
+
+def _macos_parse_chunk_manifest(raw: str) -> dict[str, Any] | None:
+    if not raw.startswith("{") or _MACOS_CHUNK_STORAGE_TAG not in raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    chunks = parsed.get("chunks")
+    gen = parsed.get("gen")
+    sha256 = parsed.get("sha256")
+    if (
+        parsed.get("storage") != _MACOS_CHUNK_STORAGE_TAG
+        or parsed.get("encoding") != _MACOS_CHUNK_ENCODING_TAG
+        or not isinstance(chunks, int)
+        or not (1 <= chunks <= 256)
+        or not isinstance(gen, str)
+        or not (1 <= len(gen) <= 32)
+        or not all(c in "0123456789abcdefABCDEF" for c in gen)
+        or not isinstance(sha256, str)
+        or len(sha256) != 64
+        or not all(c in "0123456789abcdefABCDEF" for c in sha256)
+    ):
+        return None
+    return parsed
+
+
+def _macos_split_payload_into_chunks(payload: str, gen: str) -> tuple[dict[str, Any], list[str]]:
+    raw = payload.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    chunks = [
+        encoded[i : i + _MACOS_CHUNK_ENCODED_LEN]
+        for i in range(0, len(encoded), _MACOS_CHUNK_ENCODED_LEN)
+    ]
+    manifest = {
+        "chunks": len(chunks),
+        "encoding": _MACOS_CHUNK_ENCODING_TAG,
+        "gen": gen,
+        "sha256": digest,
+        "storage": _MACOS_CHUNK_STORAGE_TAG,
+    }
+    return manifest, chunks
+
+
+def _macos_reassemble_chunks(manifest: dict[str, Any], chunks: list[str]) -> str:
+    if len(chunks) != manifest["chunks"]:
+        raise CredentialStoreError(OSError(-25293, "macOS Keychain chunk count mismatch"))
+    joined = "".join(chunks)
+    pad = "=" * ((4 - len(joined) % 4) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode((joined + pad).encode("ascii"))
+    except ValueError as exc:
+        raise CredentialStoreError(OSError(-25293, "macOS Keychain chunk decode failed")) from exc
+    if hashlib.sha256(decoded).hexdigest().lower() != str(manifest["sha256"]).lower():
+        raise CredentialStoreError(OSError(-25293, "macOS Keychain chunk integrity check failed"))
+    try:
+        return decoded.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CredentialStoreError(OSError(-25293, "macOS Keychain chunk UTF-8 decode failed")) from exc
+
+
+def _macos_escape_security_arg(value: str) -> str:
+    if any(ch in value for ch in ("\x00", "\n", "\r")):
+        raise OSError(-50, "invalid Keychain parameter")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _macos_build_security_add_line(
+    *,
+    update: bool,
+    service: str,
+    account: str,
+    password: str,
+    keychain_path: str,
+) -> str:
+    svc = _macos_escape_security_arg(service)
+    acct = _macos_escape_security_arg(account)
+    kc = _macos_escape_security_arg(keychain_path)
+    flag = " -U" if update else ""
+    hex_value = password.encode("utf-8").hex()
+    hex_line = f"add-generic-password{flag} -s {svc} -a {acct} -X {hex_value} {kc}\n"
+    if len(hex_line.encode("utf-8")) <= _MACOS_SECURITY_INTERACTIVE_MAX_LINE:
+        return hex_line
+    raw_bytes = password.encode("utf-8")
+    if all(0x20 <= b <= 0x7E for b in raw_bytes):
+        escaped = _macos_escape_security_arg(password)
+        text_line = f"add-generic-password{flag} -s {svc} -a {acct} -w {escaped} {kc}\n"
+        if len(text_line.encode("utf-8")) <= _MACOS_SECURITY_INTERACTIVE_MAX_LINE:
+            return text_line
+    raise OSError(-50, "Keychain vault payload exceeds security -i line buffer")
+
+
+def _macos_decode_security_output(raw: bytes) -> str:
+    trimmed = raw.rstrip(b"\r\n")
+    text = trimmed.decode("utf-8")
+    if text and len(text) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in text):
+        try:
+            decoded = bytes.fromhex(text)
+            if any(b < 0x20 or b > 0x7E for b in decoded):
+                return decoded.decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return text
+
+
+def _macos_trusted_app_matches_security(blob: bytes) -> bool:
+    target = _MACOS_SECURITY_BIN.encode("ascii")
+    return blob == target or (target + b"\x00") in blob or blob.endswith(target)
+
+
+def _macos_partition_plist_allows_apple_tool(desc: str) -> bool:
+    trimmed = desc.strip()
+    if trimmed.startswith(("<?xml", "<plist")):
+        xml = trimmed
+    elif trimmed and len(trimmed) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in trimmed):
+        try:
+            xml = bytes.fromhex(trimmed).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return False
+    else:
+        return False
+    return "<string>apple-tool:</string>" in xml
+
+
+def _macos_default_keychain_info() -> tuple[int, str, int]:
+    """Return ``(status, keychain_path, status_flags)`` without prompting."""
+
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    security.SecKeychainCopyDefault.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    security.SecKeychainCopyDefault.restype = ctypes.c_int32
+    security.SecKeychainGetStatus.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    security.SecKeychainGetStatus.restype = ctypes.c_int32
+    security.SecKeychainGetPath.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_char_p,
+    ]
+    security.SecKeychainGetPath.restype = ctypes.c_int32
+    core.CFRelease.argtypes = [ctypes.c_void_p]
+    core.CFRelease.restype = None
+
+    keychain = ctypes.c_void_p()
+    status = int(security.SecKeychainCopyDefault(ctypes.byref(keychain)))
+    if status != 0 or not keychain.value:
+        return (status if status != 0 else -25307), "", 0
+    try:
+        flags = ctypes.c_uint32(0)
+        st_flags = int(security.SecKeychainGetStatus(keychain, ctypes.byref(flags)))
+        if st_flags != 0:
+            return st_flags, "", 0
+        buf = ctypes.create_string_buffer(4096)
+        buf_len = ctypes.c_uint32(len(buf))
+        st_path = int(security.SecKeychainGetPath(keychain, ctypes.byref(buf_len), buf))
+        if st_path != 0:
+            return st_path, "", int(flags.value)
+        raw_path = buf.raw[: min(int(buf_len.value), len(buf))].split(b"\x00", 1)[0]
+        return 0, raw_path.decode("utf-8"), int(flags.value)
+    finally:
+        core.CFRelease(keychain)
+
+
+def _macos_inspect_item_access(service: str, account: str) -> tuple[int, bool, bool]:
+    """Return ``(status, item_exists, security_tool_allowed)`` without reading secrets or prompting."""
+
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    security.SecKeychainCopyDefault.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    security.SecKeychainCopyDefault.restype = ctypes.c_int32
+    security.SecKeychainFindGenericPassword.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    security.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+    security.SecKeychainItemCopyAccess.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    security.SecKeychainItemCopyAccess.restype = ctypes.c_int32
+    security.SecAccessCopyACLList.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    security.SecAccessCopyACLList.restype = ctypes.c_int32
+    security.SecACLCopyAuthorizations.argtypes = [ctypes.c_void_p]
+    security.SecACLCopyAuthorizations.restype = ctypes.c_void_p
+    security.SecACLCopyContents.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    security.SecACLCopyContents.restype = ctypes.c_int32
+    security.SecTrustedApplicationCopyData.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    security.SecTrustedApplicationCopyData.restype = ctypes.c_int32
+    core.CFRelease.argtypes = [ctypes.c_void_p]
+    core.CFRelease.restype = None
+    core.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+    core.CFArrayGetCount.restype = ctypes.c_long
+    core.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+    core.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+    core.CFDataGetLength.argtypes = [ctypes.c_void_p]
+    core.CFDataGetLength.restype = ctypes.c_long
+    core.CFDataGetBytePtr.argtypes = [ctypes.c_void_p]
+    core.CFDataGetBytePtr.restype = ctypes.c_void_p
+    core.CFStringGetLength.argtypes = [ctypes.c_void_p]
+    core.CFStringGetLength.restype = ctypes.c_long
+    core.CFStringGetMaximumSizeForEncoding.argtypes = [ctypes.c_long, ctypes.c_uint32]
+    core.CFStringGetMaximumSizeForEncoding.restype = ctypes.c_long
+    core.CFStringGetCString.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_long,
+        ctypes.c_uint32,
+    ]
+    core.CFStringGetCString.restype = ctypes.c_bool
+
+    def cfstr(ref: int | None) -> str | None:
+        if not ref:
+            return None
+        length = int(core.CFStringGetLength(ref))
+        max_size = int(core.CFStringGetMaximumSizeForEncoding(length, _MACOS_K_CF_STRING_ENCODING_UTF8))
+        if max_size < 0:
+            return None
+        buf = ctypes.create_string_buffer(max_size + 1)
+        if core.CFStringGetCString(ref, buf, max_size + 1, _MACOS_K_CF_STRING_ENCODING_UTF8):
+            return buf.value.decode("utf-8", "replace")
+        return None
+
+    keychain = ctypes.c_void_p()
+    st = int(security.SecKeychainCopyDefault(ctypes.byref(keychain)))
+    if st != 0 or not keychain.value:
+        return (st if st != 0 else -25307), False, False
+    try:
+        svc_b = service.encode("utf-8")
+        acct_b = account.encode("utf-8")
+        item = ctypes.c_void_p()
+        st_find = int(
+            security.SecKeychainFindGenericPassword(
+                keychain, len(svc_b), svc_b, len(acct_b), acct_b, None, None, ctypes.byref(item)
+            )
+        )
+        if st_find == -25300:
+            return 0, False, False
+        if st_find != 0 or not item.value:
+            return (st_find if st_find != 0 else -25293), False, False
+        try:
+            access = ctypes.c_void_p()
+            if int(security.SecKeychainItemCopyAccess(item, ctypes.byref(access))) != 0 or not access.value:
+                return 0, True, False
+            try:
+                acls = ctypes.c_void_p()
+                if int(security.SecAccessCopyACLList(access, ctypes.byref(acls))) != 0 or not acls.value:
+                    return 0, True, False
+                try:
+                    decrypt_ok = False
+                    has_partition = False
+                    partition_ok = False
+                    for idx in range(int(core.CFArrayGetCount(acls))):
+                        acl = core.CFArrayGetValueAtIndex(acls, idx)
+                        if not acl:
+                            continue
+                        auths = security.SecACLCopyAuthorizations(acl)
+                        if not auths:
+                            continue
+                        try:
+                            auth_names = {
+                                name
+                                for j in range(int(core.CFArrayGetCount(auths)))
+                                if (name := cfstr(core.CFArrayGetValueAtIndex(auths, j)))
+                            }
+                        finally:
+                            core.CFRelease(auths)
+                        is_decrypt = "ACLAuthorizationDecrypt" in auth_names
+                        is_partition = "ACLAuthorizationPartitionID" in auth_names
+                        if not is_decrypt and not is_partition:
+                            continue
+                        apps = ctypes.c_void_p()
+                        desc = ctypes.c_void_p()
+                        prompt = ctypes.c_uint32(0)
+                        st_acl = int(
+                            security.SecACLCopyContents(
+                                acl, ctypes.byref(apps), ctypes.byref(desc), ctypes.byref(prompt)
+                            )
+                        )
+                        try:
+                            if st_acl != 0:
+                                continue
+                            if is_decrypt and prompt.value == 0:
+                                if not apps.value:
+                                    decrypt_ok = True
+                                else:
+                                    for j in range(int(core.CFArrayGetCount(apps))):
+                                        ta = core.CFArrayGetValueAtIndex(apps, j)
+                                        if not ta:
+                                            continue
+                                        data = ctypes.c_void_p()
+                                        if (
+                                            int(security.SecTrustedApplicationCopyData(ta, ctypes.byref(data))) == 0
+                                            and data.value
+                                        ):
+                                            try:
+                                                ln = int(core.CFDataGetLength(data))
+                                                ptr = core.CFDataGetBytePtr(data)
+                                                if ln > 0 and ptr:
+                                                    blob = ctypes.string_at(ptr, ln)
+                                                    if _macos_trusted_app_matches_security(blob):
+                                                        decrypt_ok = True
+                                                        break
+                                            finally:
+                                                core.CFRelease(data)
+                            if is_partition:
+                                has_partition = True
+                                desc_str = cfstr(desc.value)
+                                if desc_str and _macos_partition_plist_allows_apple_tool(desc_str):
+                                    partition_ok = True
+                        finally:
+                            if apps.value:
+                                core.CFRelease(apps)
+                            if desc.value:
+                                core.CFRelease(desc)
+                    return 0, True, decrypt_ok and (not has_partition or partition_ok)
+                finally:
+                    core.CFRelease(acls)
+            finally:
+                core.CFRelease(access)
+        finally:
+            core.CFRelease(item)
+    finally:
+        core.CFRelease(keychain)
+
+
+def _macos_security_env() -> dict[str, str]:
+    return {
+        key: os.environ[key]
+        for key in ("HOME", "USER", "LOGNAME", "TMPDIR", "CFFIXED_USER_HOME")
+        if key in os.environ
+    }
+
+
+def _macos_map_security_exit_code(code: int) -> int:
+    return {44: -25300, 36: -25293, 50: -25308, 128: -128}.get(code, -25293)
+
+
+class _MacOsSecurityKeychain:
+    """Upgrade-proof macOS Keychain backend using Apple-signed `/usr/bin/security`."""
+
+    def __init__(self, legacy_keyring: Any):
+        self._legacy = legacy_keyring
+
+    @staticmethod
+    def _security_read_raw(service: str, account: str, keychain_path: str) -> str | None:
+        proc = subprocess.run(
+            [
+                _MACOS_SECURITY_BIN,
+                "find-generic-password",
+                "-s",
+                service,
+                "-a",
+                account,
+                "-w",
+                keychain_path,
+            ],
+            env=_macos_security_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if proc.returncode != 0:
+            mapped = _macos_map_security_exit_code(proc.returncode)
+            if mapped == -25300:
+                return None
+            raise CredentialStoreError(OSError(mapped, "macOS Keychain read failed"))
+        return _macos_decode_security_output(proc.stdout)
+
+    @classmethod
+    def _security_read_chunks(
+        cls,
+        service: str,
+        base_account: str,
+        manifest: dict[str, Any],
+        keychain_path: str,
+        *,
+        interactive: bool,
+    ) -> str:
+        svc = _macos_escape_security_arg(service)
+        kc = _macos_escape_security_arg(keychain_path)
+        lines: list[str] = []
+        for idx in range(manifest["chunks"]):
+            acct_name = _macos_chunk_account(base_account, manifest["gen"], idx)
+            if not interactive:
+                st_item, exists, allowed = _macos_inspect_item_access(service, acct_name)
+                if st_item != 0:
+                    raise CredentialStoreError(OSError(st_item, "macOS Keychain lookup failed"))
+                if not exists:
+                    raise CredentialStoreError(OSError(-25300, "macOS Keychain chunk missing"))
+                if not allowed:
+                    raise CredentialStoreError(OSError(-25293, "macOS Keychain chunk access denied"))
+            acct = _macos_escape_security_arg(acct_name)
+            lines.append(f"find-generic-password -s {svc} -a {acct} -w {kc}\n")
+        proc = subprocess.run(
+            [_MACOS_SECURITY_BIN, "-i"],
+            input="".join(lines).encode("utf-8"),
+            env=_macos_security_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0 or proc.stderr:
+            raise CredentialStoreError(
+                OSError(_macos_map_security_exit_code(proc.returncode), "macOS Keychain chunk read failed")
+            )
+        chunks = [
+            _macos_decode_security_output(line)
+            for line in proc.stdout.splitlines()
+            if line
+        ]
+        return _macos_reassemble_chunks(manifest, chunks)
+
+    @classmethod
+    def _security_read(
+        cls,
+        service: str,
+        account: str,
+        keychain_path: str,
+        *,
+        interactive: bool,
+    ) -> str | None:
+        raw = cls._security_read_raw(service, account, keychain_path)
+        if raw is None:
+            return None
+        manifest = _macos_parse_chunk_manifest(raw)
+        if manifest is not None:
+            return cls._security_read_chunks(
+                service, account, manifest, keychain_path, interactive=interactive
+            )
+        return raw
+
+    @staticmethod
+    def _run_security_batch(script: str) -> None:
+        proc = subprocess.run(
+            [_MACOS_SECURITY_BIN, "-i"],
+            input=script.encode("utf-8"),
+            env=_macos_security_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0 or proc.stderr:
+            raise CredentialStoreError(
+                OSError(_macos_map_security_exit_code(proc.returncode), "macOS Keychain write failed")
+            )
+
+    @classmethod
+    def _cleanup_old_chunks(
+        cls,
+        service: str,
+        base_account: str,
+        old_manifest: dict[str, Any],
+        keychain_path: str,
+    ) -> None:
+        try:
+            svc = _macos_escape_security_arg(service)
+            kc = _macos_escape_security_arg(keychain_path)
+            lines = [
+                f"delete-generic-password -s {svc} -a {_macos_escape_security_arg(_macos_chunk_account(base_account, old_manifest['gen'], idx))} {kc}\n"
+                for idx in range(old_manifest["chunks"])
+            ]
+            subprocess.run(
+                [_MACOS_SECURITY_BIN, "-i"],
+                input="".join(lines).encode("utf-8"),
+                env=_macos_security_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError:
+            pass
+
+    @classmethod
+    def _security_write(
+        cls,
+        service: str,
+        account: str,
+        password: str,
+        keychain_path: str,
+        *,
+        replace_legacy: bool,
+    ) -> None:
+        previous_manifest: dict[str, Any] | None = None
+        if not replace_legacy:
+            try:
+                existing = cls._security_read_raw(service, account, keychain_path)
+                if existing is not None:
+                    previous_manifest = _macos_parse_chunk_manifest(existing)
+            except CredentialStoreError:
+                previous_manifest = None
+
+        single_line: str | None = None
+        try:
+            single_line = _macos_build_security_add_line(
+                update=not replace_legacy,
+                service=service,
+                account=account,
+                password=password,
+                keychain_path=keychain_path,
+            )
+        except OSError:
+            single_line = None
+
+        if single_line is not None:
+            if replace_legacy:
+                del_proc = subprocess.run(
+                    [
+                        _MACOS_SECURITY_BIN,
+                        "delete-generic-password",
+                        "-s",
+                        service,
+                        "-a",
+                        account,
+                        keychain_path,
+                    ],
+                    env=_macos_security_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if del_proc.returncode not in {0, 44}:
+                    raise CredentialStoreError(
+                        OSError(_macos_map_security_exit_code(del_proc.returncode), "macOS Keychain delete failed")
+                    )
+            cls._run_security_batch(single_line)
+            if previous_manifest is not None:
+                cls._cleanup_old_chunks(service, account, previous_manifest, keychain_path)
+            return
+
+        gen = secrets.token_hex(6)
+        manifest, chunks = _macos_split_payload_into_chunks(password, gen)
+        chunk_lines = [
+            _macos_build_security_add_line(
+                update=True,
+                service=service,
+                account=_macos_chunk_account(account, gen, idx),
+                password=chunk,
+                keychain_path=keychain_path,
+            )
+            for idx, chunk in enumerate(chunks)
+        ]
+        cls._run_security_batch("".join(chunk_lines))
+
+        manifest_json = json.dumps(manifest, separators=(",", ":"), sort_keys=True)
+        manifest_line = _macos_build_security_add_line(
+            update=not replace_legacy,
+            service=service,
+            account=account,
+            password=manifest_json,
+            keychain_path=keychain_path,
+        )
+        if replace_legacy:
+            del_proc = subprocess.run(
+                [
+                    _MACOS_SECURITY_BIN,
+                    "delete-generic-password",
+                    "-s",
+                    service,
+                    "-a",
+                    account,
+                    keychain_path,
+                ],
+                env=_macos_security_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if del_proc.returncode not in {0, 44}:
+                cls._cleanup_old_chunks(service, account, manifest, keychain_path)
+                raise CredentialStoreError(
+                    OSError(_macos_map_security_exit_code(del_proc.returncode), "macOS Keychain delete failed")
+                )
+        try:
+            cls._run_security_batch(manifest_line)
+        except CredentialStoreError:
+            cls._cleanup_old_chunks(service, account, manifest, keychain_path)
+            raise
+        if previous_manifest is not None:
+            cls._cleanup_old_chunks(service, account, previous_manifest, keychain_path)
+
+    def _migrate_legacy_item(self, service: str, account: str, secret: str, keychain_path: str) -> None:
+        lock_name = hashlib.sha256(f"{service}\0{account}".encode()).hexdigest()[:24]
+        try:
+            with _acquire_lock_file(f"keychain-migrate-{lock_name}.lock"):
+                st, exists, allowed = _macos_inspect_item_access(service, account)
+                if st == 0 and exists and allowed:
+                    return
+                try:
+                    self._security_write(service, account, secret, keychain_path, replace_legacy=True)
+                except (OSError, CredentialStoreError):
+                    self._legacy.set_password(service, account, secret)
+        except (OSError, RuntimeError):
+            pass
+
+    def get_password(self, service: str, account: str) -> str | None:
+        st, kc_path, flags = _macos_default_keychain_info()
+        if st != 0:
+            raise CredentialStoreError(OSError(st, "macOS default Keychain unavailable"))
+        st_ui, interactive = _macos_get_keychain_user_interaction()
+        if st_ui != 0:
+            raise CredentialStoreError(OSError(st_ui, "macOS Keychain interaction query failed"))
+        if not interactive and not (flags & _MACOS_K_SEC_UNLOCK_STATE_STATUS):
+            raise CredentialStoreError(OSError(-25308, "macOS Keychain is locked"))
+        st_item, exists, allowed = _macos_inspect_item_access(service, account)
+        if st_item != 0:
+            raise CredentialStoreError(OSError(st_item, "macOS Keychain lookup failed"))
+        if not exists:
+            return None
+        if allowed:
+            return self._security_read(service, account, kc_path, interactive=interactive)
+        # Legacy cdhash-partitioned item: try non-interactive read via current interpreter first,
+        # then migrate in-place to `/usr/bin/security` (`apple-tool:`) ownership.
+        try:
+            with macos_keychain_non_interactive():
+                legacy_secret = self._legacy.get_password(service, account)
+        except Exception:  # noqa: BLE001 - fall through to interactive/error path safely
+            legacy_secret = None
+        if isinstance(legacy_secret, str):
+            if flags & _MACOS_K_SEC_WRITE_PERM_STATUS:
+                self._migrate_legacy_item(service, account, legacy_secret, kc_path)
+            return legacy_secret
+        if not interactive:
+            raise CredentialStoreError(OSError(-25293, "macOS Keychain authentication failed"))
+        secret = self._security_read(service, account, kc_path, interactive=True)
+        if isinstance(secret, str) and (flags & _MACOS_K_SEC_WRITE_PERM_STATUS):
+            self._migrate_legacy_item(service, account, secret, kc_path)
+        return secret
+
+    def set_password(self, service: str, account: str, password: str) -> None:
+        st, kc_path, flags = _macos_default_keychain_info()
+        if st != 0:
+            raise CredentialStoreError(OSError(st, "macOS default Keychain unavailable"))
+        st_ui, interactive = _macos_get_keychain_user_interaction()
+        if st_ui != 0:
+            raise CredentialStoreError(OSError(st_ui, "macOS Keychain interaction query failed"))
+        if not interactive and not (flags & _MACOS_K_SEC_UNLOCK_STATE_STATUS):
+            raise CredentialStoreError(OSError(-25308, "macOS Keychain is locked"))
+        st_item, exists, allowed = _macos_inspect_item_access(service, account)
+        if st_item != 0:
+            raise CredentialStoreError(OSError(st_item, "macOS Keychain lookup failed"))
+        self._security_write(
+            service,
+            account,
+            password,
+            kc_path,
+            replace_legacy=exists and not allowed,
+        )
+
+
 def _macos_default_keychain_status() -> int:
     security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
     core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -221,7 +907,7 @@ def _macos_default_keychain_status() -> int:
         core.CFRelease(keychain)
 
 
-_KEYCHAIN_INTERACTION_LOCK = threading.Lock()
+_KEYCHAIN_INTERACTION_LOCK = threading.RLock()
 
 
 def _macos_get_keychain_user_interaction() -> tuple[int, bool]:
@@ -441,6 +1127,8 @@ class KeyringProvider(KeyProvider):
             status = _macos_default_keychain_status()
             if status != 0:
                 raise CredentialStoreError(OSError(status, "macOS default Keychain unavailable"))
+            if os.path.exists(_MACOS_SECURITY_BIN):
+                return _MacOsSecurityKeychain(keyring)
         return keyring
 
     @staticmethod
@@ -518,7 +1206,9 @@ class KeyringProvider(KeyProvider):
         self._vault = vault
 
     def load(self, name: str) -> bytes | None:
-        vault = self._load_vault()
+        vault = self._vault
+        if vault is None or name not in vault["database_keys"]:
+            vault = self._load_vault()
         encoded = vault["database_keys"].get(name)
         raw = self._decode(encoded, "database key") if encoded else None
         if raw and len(raw) >= 16:
@@ -533,6 +1223,12 @@ class KeyringProvider(KeyProvider):
         return raw
 
     def load_or_create(self, name: str) -> bytes:
+        cached = self._vault
+        if cached is not None and name in cached["database_keys"]:
+            raw = self._decode(cached["database_keys"][name], "database key")
+            if len(raw) < 16:
+                raise RuntimeError("Keychain vault contains an invalid database key")
+            return raw
         try:
             with self._vault_lock():
                 vault = self._load_vault()

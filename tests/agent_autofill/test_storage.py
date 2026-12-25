@@ -85,7 +85,7 @@ def test_keyring_creates_one_database_key_in_the_vault():
     key = provider.load_or_create("db")
     assert len(key) == 32
     assert provider.load_or_create("db") == key
-    assert backend.get_calls == [("agent-autofill", "vault:v1")] * 2
+    assert backend.get_calls == [("agent-autofill", "vault:v1")]
     assert len(backend.set_calls) == 1
     assert list(backend.values) == [("agent-autofill", "vault:v1")]
 

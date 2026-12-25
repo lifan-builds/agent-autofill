@@ -31,10 +31,6 @@ pub fn read() -> Result<Vec<u8>, i32> {
     request(if interactive { b'A' } else { b'R' }, &[])
 }
 
-pub fn write(value: &str) -> Result<(), i32> {
-    request(b'W', value.as_bytes()).map(drop)
-}
-
 fn request(action: u8, data: &[u8]) -> Result<Vec<u8>, i32> {
     let dir = home_dir().join(".agent-autofill/signing");
     let pin = std::fs::read_to_string(dir.join("certificate")).map_err(|_| DENIED)?;
