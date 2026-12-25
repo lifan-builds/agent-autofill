@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.6
+
+- Added local-first `report_issue` MCP tool (exposed in both Core and Full tool
+  catalogs with standard MCP annotations) and `report-issue --json` CLI in both
+  Rust (`agent-autofill-rs`) and Python (`agent-autofill`), with zero cloud
+  telemetry, two-step user confirmation (`draft_ready` + prefilled GitHub Issue
+  URL capped at 6000 chars with `markdownFallback`, optional `gh issue create`
+  on `confirmedByUser=true`), and a fail-fast Single Boundary Sanitizer
+  rejecting secrets, PII, raw home paths, vault values, OTPs, and Keychain
+  labels/passwords.
+- Added value-free form structure fingerprint caching in `match_form_fields`,
+  persona-isolated household form matching, and linked sign-in ranking.
+- Preserved native macOS vault consent across signed broker upgrades, imported
+  selected vault exports with Chrome save-back confirmation, added local MCP
+  request telemetry, and fixed Windows `WinError 10053` RST on early inbox HTTP
+  error responses.
+- Updated `agent-autofill` skill documentation with `report_issue` two-step
+  confirmation and zero-secret guardrails.
+
 ## 0.3.5
 
 - The setup guide, Agent Inbox and interactive demo bring the next action
