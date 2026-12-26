@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.7
+
+- Fixed macOS Keychain `OSStatus -25293` authentication failures and repeated
+  re-approval prompts after `agent-autofill-rs` binary upgrades (local rebuilds,
+  Homebrew, PyPI, GitHub Releases) and Python interpreter upgrades by routing
+  macOS Keychain access in both Rust (`rust/src/keychain.rs`) and Python
+  (`agent_autofill/storage.py`) through Apple-signed `/usr/bin/security`
+  (`apple-tool:` Keychain partition), with secrets streamed over stdout/stdin
+  (`security -i`) and never passed on `argv`.
+- Added in-process `Security.framework` non-interactive preflight
+  (`SecKeychainCopyDefault`, `SecKeychainGetStatus`, metadata-only item lookup,
+  and ACL/Partitions inspection) so locked or unauthorized non-interactive calls
+  fail fast (`-25308` / `-25293`) with zero macOS popups, guarded Rust
+  `doctor`/`status` with `disable_user_interaction()`, and made Python
+  `macos_keychain_non_interactive()` reentrant (`RLock`).
+- Added crash-safe generational `chunked-v1` base64url Keychain storage with
+  SHA-256 verification and post-commit stale-chunk cleanup for vaults larger
+  than `security -i`'s 4,095-byte stdin line buffer, seamless in-place migration
+  for legacy `cdhash`-partitioned items, and in-memory database key caching in
+  `KeyringProvider`.
+
 ## 0.3.6
 
 - Added local-first `report_issue` MCP tool (exposed in both Core and Full tool
