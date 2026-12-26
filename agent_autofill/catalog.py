@@ -4,6 +4,8 @@
 
 from typing import Any
 
+_WRITE_RECORDS = "Save confirmed records. Each entries[] item requires record_type (profile|credential|financial). Use top-level keys without a fields wrapper. Cards use values.card_number."
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "write_context",
@@ -247,7 +249,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "write_records",
-        "description": "Persist explicitly confirmed profile, credential, or financial records. Profile entries can specify persona (self, spouse, dependent_1, business). Credential entries can include linked_origins (exact HTTP or HTTPS origins), auth_method (password, google_sso, apple_sso, passkey, magic_link), sso_account_hint, proxy_profiles (persona IDs), post_login_notes and date_last_used (ISO timestamp). Use only nonsecret hints. Passwordless methods can omit password.",
+        "description": _WRITE_RECORDS + " Financial entries require record_id, kind, display_name and a nonempty values object. Use kind=payment_card for cards. Profile entries require field_id, category, display_name and value. They can specify persona (self, spouse, dependent_1, business). Credential entries require credential_id, name and origin. They can include linked_origins (exact HTTP or HTTPS origins), auth_method (password, google_sso, apple_sso, passkey, magic_link), sso_account_hint, proxy_profiles (persona IDs), post_login_notes and date_last_used (ISO timestamp). Use only nonsecret hints. Passwordless methods can omit password. Use record_id in place of field_id or credential_id if preferred.",
         "inputSchema": {
             "type": "object",
             "required": ["target_origin", "purpose", "confirmed", "entries"],
@@ -777,7 +779,7 @@ ROUTER = "autofill_tools"
 _CORE = {
     "request_otp": "Check TOTP, Messages and email for target_origin and purpose. Use delivery=fmu for a handle.",
     "get_task_context": "Find authorized context for requested fields.",
-    "write_records": "Save confirmed records.",
+    "write_records": _WRITE_RECORDS,
     "list_sources": "List configured sources.",
     "match_credentials": "Match login metadata and carry credential_id across sign-in steps.",
     "request_profile_fields": "Read selected profile fields.",

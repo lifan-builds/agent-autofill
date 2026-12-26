@@ -23,6 +23,8 @@ pub const ATTRIBUTION: &str =
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+const WRITE_RECORDS: &str = "Save confirmed records. Each entries[] item requires record_type (profile|credential|financial). Use top-level keys without a fields wrapper. Cards use values.card_number.";
+
 const UNAUTHENTICATED_TOOLS: &[&str] = &[
     "list_sources",
     "list_profile_fields",
@@ -263,7 +265,7 @@ pub fn tools_catalog() -> Value {
         }),
         json!({
             "name": "write_records",
-            "description": "Persist explicitly confirmed profile, credential, or financial records. Profile entries can specify persona (self, spouse, dependent_1, business). Credential entries can include linked_origins (exact HTTP or HTTPS origins), auth_method (password, google_sso, apple_sso, passkey, magic_link), sso_account_hint, proxy_profiles (persona IDs), post_login_notes and date_last_used (ISO timestamp). Use only nonsecret hints. Passwordless methods can omit password.",
+            "description": format!("{WRITE_RECORDS} Financial entries require record_id, kind, display_name and a nonempty values object. Use kind=payment_card for cards. Profile entries require field_id, category, display_name and value. They can specify persona (self, spouse, dependent_1, business). Credential entries require credential_id, name and origin. They can include linked_origins (exact HTTP or HTTPS origins), auth_method (password, google_sso, apple_sso, passkey, magic_link), sso_account_hint, proxy_profiles (persona IDs), post_login_notes and date_last_used (ISO timestamp). Use only nonsecret hints. Passwordless methods can omit password. Use record_id in place of field_id or credential_id if preferred."),
             "inputSchema": {
                 "type": "object",
                 "required": ["target_origin", "purpose", "confirmed", "entries"],
@@ -743,7 +745,7 @@ fn core_tools() -> Vec<Value> {
         let description = match tool["name"].as_str().unwrap() {
             "request_otp" => "Check TOTP, Messages and email for target_origin and purpose. Use delivery=fmu for a handle.",
             "get_task_context" => "Find authorized context for requested fields.",
-            "write_records" => "Save confirmed records.",
+            "write_records" => WRITE_RECORDS,
             "list_sources" => "List configured sources.",
             "match_credentials" => "Match login metadata and carry credential_id across sign-in steps.",
             "request_profile_fields" => "Read selected profile fields.",
@@ -1498,6 +1500,43 @@ mod tests {
     #[cfg(target_os = "macos")]
     use security_framework::os::macos::keychain::SecKeychain;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn write_records_describes_entry_shape_in_both_catalogs() {
+        for tools in [&core_tools()[..], catalog()] {
+            let tool = tools.iter().find(|t| t["name"] == "write_records").unwrap();
+            let description = tool["description"].as_str().unwrap();
+            for term in [
+                "entries[]", "requires record_type", "profile", "credential", "financial",
+                "top-level", "fields", "values.card_number",
+            ] {
+                assert!(description.contains(term), "missing {term} in {description}");
+            }
+        }
+    }
+
+    #[test]
+    fn write_records_rejects_unknown_financial_keys_with_valid_fields() {
+        let broker = Broker::new(Store::open_in_memory(Some(&[1; 32])).unwrap()).unwrap();
+        let valid = "allowed_origins, allowed_purposes, display_name, is_default, kind, matching_hints, provenance, record_id, record_type, sensitivity, values";
+        for (key, hint) in [
+            ("fields", " Pass record keys at the top level."),
+            ("card_number", " Use values.card_number."),
+            ("extra", ""),
+        ] {
+            let params = json!({
+                "target_origin": "https://shop.example", "purpose": "checkout", "confirmed": true,
+                "entries": [{"record_type": "financial", "record_id": "card", (key): "private"}]
+            });
+            let error = broker
+                .write_records("test", params.as_object().unwrap())
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("unknown financial record field: {key}.{hint} Valid fields: {valid}")
+            );
+        }
+    }
 
     struct Denied(i32);
 

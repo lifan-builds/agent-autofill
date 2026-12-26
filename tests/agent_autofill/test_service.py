@@ -1512,6 +1512,22 @@ def test_put_payment_card_rejects_malformed_sensitive_fields(field, value, messa
     assert broker.list_financial_records() == []
 
 
+@pytest.mark.parametrize(("key", "hint"), [
+    ("fields", " Pass record keys at the top level."),
+    ("card_number", " Use values.card_number."),
+    ("extra", ""),
+])
+def test_write_records_rejects_unknown_financial_keys_with_valid_fields(key, hint):
+    entry = {"record_type": "financial", "record_id": "primary-card", key: "private"}
+    with pytest.raises(BrokerError) as error:
+        _record_broker().write_records("codex", "example.com", "form", True, [entry])
+    assert str(error.value) == (
+        f"unknown financial record field: {key}.{hint} Valid fields: "
+        "allowed_origins, allowed_purposes, display_name, is_default, kind, "
+        "matching_hints, provenance, record_id, record_type, sensitivity, values"
+    )
+
+
 def test_write_records_rejects_confirmation_transient_fields_and_rolls_back():
     broker = _record_broker()
     with pytest.raises(BrokerError, match="confirmed"):

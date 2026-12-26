@@ -1378,9 +1378,15 @@ class _ScopeMixin:
                         raise BrokerError(
                             "entries cannot store transient authentication material"
                         )
-                    raise BrokerError(
-                        f"unknown {record_type} record field: {key}"
-                    )
+                    message = f"unknown {record_type} record field: {key}"
+                    if record_type == "financial":
+                        hint = {
+                            "fields": " Pass record keys at the top level.",
+                            "card_number": " Use values.card_number.",
+                        }.get(key, "")
+                        valid = ", ".join(sorted(_RECORD_ENTRY_KEYS[record_type]))
+                        message += f".{hint} Valid fields: {valid}"
+                    raise BrokerError(message)
             if record_type == "profile":
                 normalized = self._prepare_profile_record(raw_entry)
                 namespace = "profile"

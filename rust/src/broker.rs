@@ -153,17 +153,17 @@ fn login_step<'a>(meta: &'a Map<String, Value>, state: &str, proxy: Option<&str>
 }
 
 const FINANCIAL_ENTRY_KEYS: &[&str] = &[
-    "record_type",
-    "record_id",
-    "kind",
-    "display_name",
-    "values",
-    "matching_hints",
-    "is_default",
-    "sensitivity",
     "allowed_origins",
     "allowed_purposes",
+    "display_name",
+    "is_default",
+    "kind",
+    "matching_hints",
     "provenance",
+    "record_id",
+    "record_type",
+    "sensitivity",
+    "values",
 ];
 
 const PROFILE_SCOPE_PATCH_KEYS: &[&str] = &[
@@ -4514,9 +4514,19 @@ impl Broker {
                             "entries cannot store transient authentication material".into(),
                         ));
                     }
-                    return Err(BrokerError::Invalid(format!(
-                        "unknown {rtype} record field: {key}"
-                    )));
+                    let message = format!("unknown {rtype} record field: {key}");
+                    if rtype == "financial" {
+                        let hint = match key.as_str() {
+                            "fields" => " Pass record keys at the top level.",
+                            "card_number" => " Use values.card_number.",
+                            _ => "",
+                        };
+                        return Err(BrokerError::Invalid(format!(
+                            "{message}.{hint} Valid fields: {}",
+                            allowed_keys.join(", ")
+                        )));
+                    }
+                    return Err(BrokerError::Invalid(message));
                 }
             }
 
