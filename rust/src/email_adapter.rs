@@ -29,6 +29,8 @@ const KEYCHAIN_PAYLOAD_VERSION: i64 = 1;
 const TOKEN_HTTP_TIMEOUT_SECS: u64 = 30;
 const TOKEN_REFRESH_SKEW_SECS: f64 = 60.0;
 const MAX_GMAIL_RESPONSE_BYTES: usize = 40_000_000;
+const GMAIL_FETCH_CONCURRENCY: usize = 4;
+const IMAP_FETCH_BATCH: usize = 10;
 
 static RE_GMAIL_MSG_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,128}$").unwrap());
@@ -639,8 +641,8 @@ impl EmailAdapter for GmailEmailAdapter {
                 _ => BrokerError::EmailAdapter("Gmail message list is invalid".into()),
             })?;
             let messages = match data.get("messages") {
-                None => Vec::new(),
-                Some(Value::Array(arr)) => arr.clone(),
+                None => &[][..],
+                Some(Value::Array(arr)) => arr.as_slice(),
                 _ => {
                     return Err(BrokerError::EmailAdapter(
                         "Gmail message list is invalid".into(),
@@ -648,18 +650,29 @@ impl EmailAdapter for GmailEmailAdapter {
                 }
             };
             let slice_len = messages.len().min(remaining);
-            for item in &messages[..slice_len] {
-                let id = item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        BrokerError::EmailAdapter("Gmail message list is invalid".into())
-                    })?;
-                match self.get_inner(id) {
-                    Ok(msg) => result.push(msg),
-                    Err(GmailGetError::NotFound | GmailGetError::OutOfScope) => continue,
-                    Err(GmailGetError::Other(err)) => return Err(err),
-                }
+            for batch in messages[..slice_len].chunks(GMAIL_FETCH_CONCURRENCY) {
+                std::thread::scope(|scope| {
+                    let mut jobs = Vec::with_capacity(batch.len());
+                    for item in batch {
+                        jobs.push(scope.spawn(move || {
+                            let id = item.get("id").and_then(Value::as_str).ok_or_else(|| {
+                                GmailGetError::Other(BrokerError::EmailAdapter(
+                                    "Gmail message list is invalid".into(),
+                                ))
+                            })?;
+                            self.get_inner(id)
+                        }));
+                    }
+                    // Join in list order so both results and errors keep their original priority.
+                    for job in jobs {
+                        match job.join().unwrap() {
+                            Ok(msg) => result.push(msg),
+                            Err(GmailGetError::NotFound | GmailGetError::OutOfScope) => continue,
+                            Err(GmailGetError::Other(err)) => return Err(err),
+                        }
+                    }
+                    Ok(())
+                })?;
             }
             remaining -= slice_len;
             let next_page = match data.get("nextPageToken") {
@@ -784,8 +797,11 @@ impl<S: Read + Write> ImapSession<S> {
         inside.trim_end_matches('+').parse::<usize>().ok()
     }
 
-    fn read_tagged_response(&mut self, tag: &str) -> Result<(bool, Vec<ImapResponseItem>), BrokerError> {
-        let mut items = Vec::new();
+    fn read_tagged_response(
+        &mut self,
+        tag: &str,
+        mut visit: impl FnMut(ImapResponseItem) -> Result<(), BrokerError>,
+    ) -> Result<bool, BrokerError> {
         let ok_prefix = format!("{tag} OK");
         let no_prefix = format!("{tag} NO");
         let bad_prefix = format!("{tag} BAD");
@@ -793,10 +809,10 @@ impl<S: Read + Write> ImapSession<S> {
         loop {
             let line = self.read_line_lossy()?;
             if line.starts_with(&ok_prefix) {
-                return Ok((true, items));
+                return Ok(true);
             }
             if line.starts_with(&no_prefix) || line.starts_with(&bad_prefix) {
-                return Ok((false, items));
+                return Ok(false);
             }
             if let Some(lit_len) = Self::parse_literal_len(&line) {
                 if lit_len > MAX_GMAIL_RESPONSE_BYTES {
@@ -807,25 +823,29 @@ impl<S: Read + Write> ImapSession<S> {
                     .read_exact(&mut lit)
                     .map_err(|_| BrokerError::EmailAdapter("IMAP literal read failed".into()))?;
                 let trailer = self.read_line_lossy()?;
-                items.push(ImapResponseItem {
+                visit(ImapResponseItem {
                     line,
                     literal: Some(lit),
                     trailer,
-                });
+                })?;
             } else {
-                items.push(ImapResponseItem {
+                visit(ImapResponseItem {
                     line,
                     literal: None,
                     trailer: String::new(),
-                });
+                })?;
             }
         }
     }
 
-    fn command(&mut self, cmd: &str) -> Result<(bool, Vec<ImapResponseItem>), BrokerError> {
+    fn command(
+        &mut self,
+        cmd: &str,
+        visit: impl FnMut(ImapResponseItem) -> Result<(), BrokerError>,
+    ) -> Result<bool, BrokerError> {
         let tag = self.next_tag();
         self.write_all_flush(format!("{tag} {cmd}\r\n").as_bytes())?;
-        self.read_tagged_response(&tag)
+        self.read_tagged_response(&tag, visit)
     }
 
     fn authenticate_xoauth2(&mut self, username: &str, token: &str) -> Result<(), BrokerError> {
@@ -858,8 +878,8 @@ impl<S: Read + Write> ImapSession<S> {
             imap_quote(username),
             imap_quote(password)
         );
-        let (ok, _) = self
-            .command(&cmd)
+        let ok = self
+            .command(&cmd, |_| Ok(()))
             .map_err(|_| BrokerError::EmailAuth("IMAP authentication failed".into()))?;
         if !ok {
             return Err(BrokerError::EmailAuth("IMAP authentication failed".into()));
@@ -876,8 +896,8 @@ impl<S: Read + Write> ImapSession<S> {
         } else {
             mailbox.to_string()
         };
-        let (ok, _) = self
-            .command(&format!("EXAMINE {target}"))
+        let ok = self
+            .command(&format!("EXAMINE {target}"), |_| Ok(()))
             .map_err(|_| BrokerError::EmailAdapter("IMAP mailbox selection failed".into()))?;
         if !ok {
             return Err(BrokerError::EmailAdapter(
@@ -905,51 +925,109 @@ impl<S: Read + Write> ImapSession<S> {
         }
         self.write_all_flush(query_bytes)?;
         self.write_all_flush(b"\r\n")?;
-        let (ok, items) = self.read_tagged_response(&tag)?;
-        if !ok {
-            return Err(BrokerError::EmailAdapter("IMAP search failed".into()));
-        }
-        Ok(parse_search_uids(&items))
+        self.read_search_response(&tag)
     }
 
     fn uid_search_since(&mut self, since_date: &str) -> Result<Vec<String>, BrokerError> {
-        let (ok, items) = self.command(&format!("UID SEARCH SINCE {since_date}"))?;
+        let tag = self.next_tag();
+        self.write_all_flush(format!("{tag} UID SEARCH SINCE {since_date}\r\n").as_bytes())?;
+        self.read_search_response(&tag)
+    }
+
+    fn read_search_response(&mut self, tag: &str) -> Result<Vec<String>, BrokerError> {
+        let mut uids = Vec::new();
+        let ok = self.read_tagged_response(tag, |item| {
+            let mut words = item.line.split_ascii_whitespace();
+            if words.next() == Some("*")
+                && words.next().is_some_and(|w| w.eq_ignore_ascii_case("SEARCH"))
+            {
+                for uid in words {
+                    validate_uid(uid)?;
+                    uids.push(uid.to_owned());
+                }
+            }
+            Ok(())
+        })?;
         if !ok {
             return Err(BrokerError::EmailAdapter("IMAP search failed".into()));
         }
-        Ok(parse_search_uids(&items))
+        Ok(uids)
     }
 
-    fn uid_fetch(&mut self, uid: &str, account_id: &str) -> Result<Option<EmailMessage>, BrokerError> {
-        if !RE_IMAP_UID.is_match(uid) || uid.parse::<u64>().map_or(true, |n| n > u32::MAX as u64) {
-            return Err(BrokerError::EmailAdapter("Invalid IMAP message UID".into()));
+    fn fetch_latest(
+        &mut self,
+        uids: &[String],
+        limit: usize,
+        account_id: &str,
+    ) -> Result<Vec<EmailMessage>, BrokerError> {
+        let latest: Vec<_> = uids.iter().rev().take(limit).map(String::as_str).collect();
+        let mut messages = Vec::new();
+        for batch in latest.chunks(IMAP_FETCH_BATCH) {
+            messages.extend(self.uid_fetch(batch, account_id)?);
         }
-        let (ok, items) = self.command(&format!("UID FETCH {uid} (INTERNALDATE RFC822)"))?;
-        if !ok {
-            return Err(BrokerError::EmailAdapter("IMAP fetch failed".into()));
-        }
-        for item in items {
-            if let Some(raw) = item.literal {
-                if raw.is_empty() {
-                    return Ok(None);
+        Ok(messages)
+    }
+
+    fn uid_fetch(
+        &mut self,
+        uids: &[&str],
+        account_id: &str,
+    ) -> Result<Vec<EmailMessage>, BrokerError> {
+        let cmd = format!("UID FETCH {} (UID INTERNALDATE RFC822)", uids.join(","));
+        // Servers can reorder replies or omit expunged messages. Decode each literal
+        // immediately so a batch never buffers multiple full attachments.
+        let mut ordered = vec![None; uids.len()];
+        let ok = self.command(&cmd, |item| {
+            let Some(raw) = item.literal else {
+                return Ok(()); // Unsolicited flag updates carry no message.
+            };
+            let invalid = || BrokerError::EmailAdapter("Invalid IMAP FETCH response".into());
+            let (prefix, attrs) = item.line.split_once('(').ok_or_else(invalid)?;
+            let mut fields = prefix.split_ascii_whitespace();
+            if fields.next() != Some("*")
+                || fields.next().and_then(|n| n.parse::<u32>().ok()).is_none()
+                || !fields.next().is_some_and(|w| w.eq_ignore_ascii_case("FETCH"))
+            {
+                return Err(invalid());
+            }
+            let trailer = item.trailer.trim_end().strip_suffix(')').ok_or_else(invalid)?;
+            let meta = format!(" {attrs} {trailer}");
+            let mut words = meta.split_ascii_whitespace();
+            let mut uid = None;
+            while let Some(word) = words.next() {
+                if word.eq_ignore_ascii_case("UID") {
+                    if uid.is_some() {
+                        return Err(invalid());
+                    }
+                    uid = Some(words.next().ok_or_else(invalid)?);
                 }
-                let combined_meta = format!("{} {}", item.line, item.trailer);
-                let internal_date = RE_IMAP_INTERNALDATE_META
-                    .captures(&combined_meta)
-                    .and_then(|c| c.get(1).map(|m| m.as_str().to_string()));
-                return Ok(Some(parse_rfc822_message(
+            }
+            let uid = uid.ok_or_else(invalid)?;
+            let index = uids.iter().position(|&id| id == uid).ok_or_else(invalid)?;
+            if ordered[index].is_some() {
+                return Err(invalid());
+            }
+            if !raw.is_empty() {
+                let date = RE_IMAP_INTERNALDATE_META
+                    .captures(&meta)
+                    .and_then(|c| c.get(1));
+                ordered[index] = Some(parse_rfc822_message(
                     &raw,
                     uid,
                     account_id,
-                    internal_date.as_deref(),
-                )));
+                    date.map(|m| m.as_str()),
+                ));
             }
+            Ok(())
+        })?;
+        if !ok {
+            return Err(BrokerError::EmailAdapter("IMAP fetch failed".into()));
         }
-        Ok(None)
+        Ok(ordered.into_iter().flatten().collect())
     }
 
     fn logout(mut self) {
-        let _ = self.command("LOGOUT");
+        let _ = self.command("LOGOUT", |_| Ok(()));
     }
 }
 
@@ -958,20 +1036,11 @@ fn imap_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn parse_search_uids(items: &[ImapResponseItem]) -> Vec<String> {
-    let mut uids = Vec::new();
-    for item in items {
-        let upper = item.line.to_ascii_uppercase();
-        if let Some(rest_idx) = upper.strip_prefix("* SEARCH") {
-            let offset = item.line.len() - rest_idx.len();
-            for tok in item.line[offset..].split_whitespace() {
-                if RE_IMAP_UID.is_match(tok) {
-                    uids.push(tok.to_string());
-                }
-            }
-        }
+fn validate_uid(uid: &str) -> Result<(), BrokerError> {
+    if !RE_IMAP_UID.is_match(uid) || uid.parse::<u32>().is_err() {
+        return Err(BrokerError::EmailAdapter("Invalid IMAP message UID".into()));
     }
-    uids
+    Ok(())
 }
 
 impl ImapEmailAdapter {
@@ -1100,13 +1169,7 @@ impl EmailAdapter for ImapEmailAdapter {
         }
         self.with_session(|session| {
             let uids = session.uid_search_text(query)?;
-            let mut out = Vec::new();
-            for uid in uids.iter().rev().take(limit) {
-                if let Some(msg) = session.uid_fetch(uid, &self.account_id)? {
-                    out.push(msg);
-                }
-            }
-            Ok(out)
+            session.fetch_latest(&uids, limit, &self.account_id)
         })
     }
 
@@ -1118,10 +1181,7 @@ impl EmailAdapter for ImapEmailAdapter {
             let uids = session.uid_search_since(&since)?;
             let mut out = Vec::new();
             let now = Utc::now();
-            for uid in uids.iter().rev().take(100) {
-                let Some(msg) = session.uid_fetch(uid, &self.account_id)? else {
-                    continue;
-                };
+            for msg in session.fetch_latest(&uids, 100, &self.account_id)? {
                 let Some(ref raw_ts) = msg.received_at else {
                     continue;
                 };
@@ -1138,10 +1198,10 @@ impl EmailAdapter for ImapEmailAdapter {
     }
 
     fn get(&self, message_id: &str) -> Result<EmailMessage, BrokerError> {
-        match self.with_session(|session| session.uid_fetch(message_id, &self.account_id))? {
-            Some(msg) => Ok(msg),
-            None => Err(BrokerError::Invalid("message not found".into())),
-        }
+        validate_uid(message_id)?;
+        self.with_session(|session| session.uid_fetch(&[message_id], &self.account_id))?
+            .pop()
+            .ok_or_else(|| BrokerError::Invalid("message not found".into()))
     }
 }
 
@@ -1240,6 +1300,9 @@ pub fn build_saved_email_adapter(
         None,
     )))
 }
+
+#[cfg(test)]
+mod batch_tests;
 
 #[cfg(test)]
 mod tests {
