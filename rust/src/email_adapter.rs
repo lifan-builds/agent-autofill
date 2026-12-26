@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use native_tls::TlsConnector;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::email_mime::{EmailMessage, decode_base64url_strict, parse_rfc822_message};
 use crate::error::BrokerError;
 use crate::keychain::KeyringProvider;
+use crate::otp::OtpEmail;
 use crate::secrets::SecretString;
 
 pub const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
@@ -47,6 +48,96 @@ pub trait EmailAdapter: Send + Sync {
     fn search(&self, query: &str, limit: usize) -> Result<Vec<EmailMessage>, BrokerError>;
     fn recent(&self, max_age_seconds: i64) -> Result<Vec<EmailMessage>, BrokerError>;
     fn get(&self, message_id: &str) -> Result<EmailMessage, BrokerError>;
+
+    fn recent_for_otp(
+        &self,
+        max_age_seconds: i64,
+        _mail: &mut OtpMail,
+    ) -> Result<Vec<OtpEmail>, BrokerError> {
+        Ok(self
+            .recent(max_age_seconds)?
+            .into_iter()
+            .map(OtpEmail::from)
+            .collect())
+    }
+}
+
+#[derive(Hash, Eq, PartialEq)]
+enum MailboxKey {
+    Gmail(String, String),
+    Imap(String, String, UidValidity),
+}
+
+// One wait owns this map. None records an expired message or one without codes.
+// Missing, out-of-scope and unreadable messages never acquire an entry.
+#[derive(Default)]
+pub struct OtpMail {
+    sources: HashMap<MailboxKey, HashMap<String, Option<OtpEmail>>>,
+}
+
+fn received_time(msg: &EmailMessage) -> Option<DateTime<Utc>> {
+    let dt = DateTime::parse_from_rfc3339(msg.received_at.as_deref()?).ok()?;
+    Some(dt.with_timezone(&Utc))
+}
+
+fn age_seconds(now: DateTime<Utc>, timestamp: DateTime<Utc>) -> f64 {
+    (now - timestamp).num_milliseconds() as f64 / 1000.0
+}
+
+fn recent_messages(
+    messages: Vec<EmailMessage>,
+    now: DateTime<Utc>,
+    lookback: i64,
+) -> Vec<EmailMessage> {
+    messages
+        .into_iter()
+        .filter(|msg| {
+            received_time(msg).is_some_and(|dt| (0.0..=lookback as f64).contains(&age_seconds(now, dt)))
+        })
+        .collect()
+}
+
+impl OtpMail {
+    fn collect(
+        &mut self,
+        source: MailboxKey,
+        ids: &[&str],
+        now: DateTime<Utc>,
+        lookback: i64,
+        batch_size: usize,
+        mut fetch: impl FnMut(&[&str]) -> Result<Vec<EmailMessage>, BrokerError>,
+    ) -> Result<Vec<OtpEmail>, BrokerError> {
+        let seen = self.sources.entry(source).or_default();
+        let mut requested = HashSet::new();
+        let unseen: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| !seen.contains_key(*id) && requested.insert(*id))
+            .collect();
+        for batch in unseen.chunks(batch_size) {
+            for msg in fetch(batch)? {
+                let Some(dt) = received_time(&msg) else {
+                    continue;
+                };
+                let id = msg.message_id.clone();
+                let candidate = (age_seconds(now, dt) <= lookback as f64)
+                    .then(|| OtpEmail::new(msg, Some(dt)))
+                    .filter(|msg| !msg.codes.is_empty());
+                seen.insert(id, candidate);
+            }
+        }
+        // Reapply the current listing and clock. Expunged messages drop out,
+        // future dates can become eligible, and ties keep their original order.
+        Ok(ids
+            .iter()
+            .filter_map(|id| seen.get(*id)?.as_ref())
+            .filter(|msg| {
+                msg.timestamp
+                    .is_some_and(|dt| (0.0..=lookback as f64).contains(&age_seconds(now, dt)))
+            })
+            .cloned()
+            .collect())
+    }
 }
 
 type RefreshCallback = Arc<dyn Fn(&[u8]) -> Result<(), BrokerError> + Send + Sync>;
@@ -556,6 +647,95 @@ impl GmailEmailAdapter {
         msg.received_at = Some(received);
         Ok(msg)
     }
+
+    fn fetch_batch(&self, batch: &[&str]) -> Result<Vec<EmailMessage>, BrokerError> {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch
+                .iter()
+                .map(|id| scope.spawn(move || self.get_inner(id)))
+                .collect();
+            let mut result = Vec::new();
+            // Join in list order so both results and errors keep their original priority.
+            for job in jobs {
+                match job.join().unwrap() {
+                    Ok(msg) => result.push(msg),
+                    Err(GmailGetError::NotFound | GmailGetError::OutOfScope) => continue,
+                    Err(GmailGetError::Other(err)) => return Err(err),
+                }
+            }
+            Ok(result)
+        })
+    }
+
+    fn search_pages(
+        &self,
+        query: &str,
+        limit: usize,
+        label: &str,
+        mut visit: impl FnMut(&[&str]) -> Result<(), BrokerError>,
+    ) -> Result<(), BrokerError> {
+        let mut remaining = limit.min(500);
+        let mut seen_pages: HashSet<String> = HashSet::new();
+        let mut page_token: Option<String> = None;
+
+        while remaining > 0 {
+            let mut params = vec![
+                ("q", query.to_string()),
+                ("labelIds", label.to_string()),
+                ("includeSpamTrash", "true".to_string()),
+                ("maxResults", remaining.to_string()),
+            ];
+            if let Some(ref pt) = page_token {
+                params.push(("pageToken", pt.clone()));
+            }
+            let data = self
+                .request_json("messages", &params)
+                .map_err(|e| match e {
+                    GmailGetError::Other(err) => err,
+                    _ => BrokerError::EmailAdapter("Gmail message list is invalid".into()),
+                })?;
+            let messages = match data.get("messages") {
+                None => &[][..],
+                Some(Value::Array(arr)) => arr.as_slice(),
+                _ => {
+                    return Err(BrokerError::EmailAdapter(
+                        "Gmail message list is invalid".into(),
+                    ));
+                }
+            };
+            let slice_len = messages.len().min(remaining);
+            let ids = messages[..slice_len]
+                .iter()
+                .map(|item| {
+                    item.get("id").and_then(Value::as_str).ok_or_else(|| {
+                        BrokerError::EmailAdapter("Gmail message list is invalid".into())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            visit(&ids)?;
+            remaining -= slice_len;
+            let next_page = match data.get("nextPageToken") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.is_empty() => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => {
+                    return Err(BrokerError::EmailAdapter(
+                        "Gmail pagination response is invalid".into(),
+                    ));
+                }
+            };
+            let Some(pt) = next_page else {
+                break;
+            };
+            if messages.is_empty() || !seen_pages.insert(pt.clone()) {
+                return Err(BrokerError::EmailAdapter(
+                    "Gmail pagination response is invalid".into(),
+                ));
+            }
+            page_token = Some(pt);
+        }
+        Ok(())
+    }
 }
 
 impl EmailAdapter for GmailEmailAdapter {
@@ -621,80 +801,36 @@ impl EmailAdapter for GmailEmailAdapter {
             return Ok(Vec::new());
         }
         let label = self.ensure_label()?;
-        let mut remaining = limit.min(500);
         let mut result = Vec::new();
-        let mut seen_pages: HashSet<String> = HashSet::new();
-        let mut page_token: Option<String> = None;
+        self.search_pages(query, limit, &label, |ids| {
+            for batch in ids.chunks(GMAIL_FETCH_CONCURRENCY) {
+                result.extend(self.fetch_batch(batch)?);
+            }
+            Ok(())
+        })?;
+        Ok(result)
+    }
 
-        while remaining > 0 {
-            let mut params = vec![
-                ("q", query.to_string()),
-                ("labelIds", label.clone()),
-                ("includeSpamTrash", "true".to_string()),
-                ("maxResults", remaining.to_string()),
-            ];
-            if let Some(ref pt) = page_token {
-                params.push(("pageToken", pt.clone()));
-            }
-            let data = self.request_json("messages", &params).map_err(|e| match e {
-                GmailGetError::Other(err) => err,
-                _ => BrokerError::EmailAdapter("Gmail message list is invalid".into()),
-            })?;
-            let messages = match data.get("messages") {
-                None => &[][..],
-                Some(Value::Array(arr)) => arr.as_slice(),
-                _ => {
-                    return Err(BrokerError::EmailAdapter(
-                        "Gmail message list is invalid".into(),
-                    ));
-                }
-            };
-            let slice_len = messages.len().min(remaining);
-            for batch in messages[..slice_len].chunks(GMAIL_FETCH_CONCURRENCY) {
-                std::thread::scope(|scope| {
-                    let mut jobs = Vec::with_capacity(batch.len());
-                    for item in batch {
-                        jobs.push(scope.spawn(move || {
-                            let id = item.get("id").and_then(Value::as_str).ok_or_else(|| {
-                                GmailGetError::Other(BrokerError::EmailAdapter(
-                                    "Gmail message list is invalid".into(),
-                                ))
-                            })?;
-                            self.get_inner(id)
-                        }));
-                    }
-                    // Join in list order so both results and errors keep their original priority.
-                    for job in jobs {
-                        match job.join().unwrap() {
-                            Ok(msg) => result.push(msg),
-                            Err(GmailGetError::NotFound | GmailGetError::OutOfScope) => continue,
-                            Err(GmailGetError::Other(err)) => return Err(err),
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-            remaining -= slice_len;
-            let next_page = match data.get("nextPageToken") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) if s.is_empty() => None,
-                Some(Value::String(s)) => Some(s.clone()),
-                _ => {
-                    return Err(BrokerError::EmailAdapter(
-                        "Gmail pagination response is invalid".into(),
-                    ));
-                }
-            };
-            let Some(pt) = next_page else {
-                break;
-            };
-            if messages.is_empty() || !seen_pages.insert(pt.clone()) {
-                return Err(BrokerError::EmailAdapter(
-                    "Gmail pagination response is invalid".into(),
-                ));
-            }
-            page_token = Some(pt);
-        }
+    fn recent_for_otp(
+        &self,
+        max_age_seconds: i64,
+        mail: &mut OtpMail,
+    ) -> Result<Vec<OtpEmail>, BrokerError> {
+        let now = Utc::now();
+        let after_ts = (now.timestamp() - max_age_seconds - 1).max(0);
+        let label = self.ensure_label()?;
+        let mut result = Vec::new();
+        self.search_pages(&format!("after:{after_ts}"), 100, &label, |ids| {
+            result.extend(mail.collect(
+                MailboxKey::Gmail(self.account_id.clone(), label.clone()),
+                ids,
+                now,
+                max_age_seconds,
+                GMAIL_FETCH_CONCURRENCY,
+                |batch| self.fetch_batch(batch),
+            )?);
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -702,20 +838,7 @@ impl EmailAdapter for GmailEmailAdapter {
         let now = Utc::now();
         let after_ts = (now.timestamp() - max_age_seconds - 1).max(0);
         let messages = self.search(&format!("after:{after_ts}"), 100)?;
-        let mut out = Vec::new();
-        for msg in messages {
-            let Some(ref raw_ts) = msg.received_at else {
-                continue;
-            };
-            let Ok(dt) = DateTime::parse_from_rfc3339(raw_ts) else {
-                continue;
-            };
-            let age = (now - dt.with_timezone(&Utc)).num_milliseconds() as f64 / 1000.0;
-            if (0.0..=max_age_seconds as f64).contains(&age) {
-                out.push(msg);
-            }
-        }
-        Ok(out)
+        Ok(recent_messages(messages, now, max_age_seconds))
     }
 }
 
@@ -741,14 +864,26 @@ struct ImapResponseItem {
     trailer: String,
 }
 
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+enum UidValidity {
+    Known(u32),
+    // Without a server-provided epoch, UIDs are usable only on this connection.
+    Connection(u64),
+}
+
 struct ImapSession<S: Read + Write> {
+    uid_validity: UidValidity,
     reader: BufReader<S>,
     tag_seq: u32,
 }
 
 impl<S: Read + Write> ImapSession<S> {
     fn new(stream: S) -> Result<Self, BrokerError> {
+        static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut session = Self {
+            uid_validity: UidValidity::Connection(
+                NEXT_CONNECTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ),
             reader: BufReader::new(stream),
             tag_seq: 0,
         };
@@ -797,6 +932,32 @@ impl<S: Read + Write> ImapSession<S> {
         inside.trim_end_matches('+').parse::<usize>().ok()
     }
 
+    fn observe_uid_validity(&mut self, line: &str) -> Result<(), BrokerError> {
+        let mut words = line.split_ascii_whitespace();
+        if words.next() != Some("*")
+            || !words.next().is_some_and(|w| w.eq_ignore_ascii_case("OK"))
+            || !words
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("[UIDVALIDITY"))
+        {
+            return Ok(());
+        }
+        let value = words
+            .next()
+            .and_then(|w| w.strip_suffix(']'))
+            .filter(|w| RE_IMAP_UID.is_match(w))
+            .and_then(|w| w.parse::<u32>().ok())
+            .ok_or_else(|| BrokerError::EmailAdapter("Invalid IMAP UIDVALIDITY".into()))?;
+        if let UidValidity::Known(previous) = self.uid_validity
+            && previous != value
+        {
+            // Discard this selection and let with_session reconnect before using any UIDs.
+            return Err(BrokerError::EmailAdapter("IMAP UIDVALIDITY changed".into()));
+        }
+        self.uid_validity = UidValidity::Known(value);
+        Ok(())
+    }
+
     fn read_tagged_response(
         &mut self,
         tag: &str,
@@ -808,6 +969,7 @@ impl<S: Read + Write> ImapSession<S> {
 
         loop {
             let line = self.read_line_lossy()?;
+            self.observe_uid_validity(&line)?;
             if line.starts_with(&ok_prefix) {
                 return Ok(true);
             }
@@ -952,6 +1114,44 @@ impl<S: Read + Write> ImapSession<S> {
             return Err(BrokerError::EmailAdapter("IMAP search failed".into()));
         }
         Ok(uids)
+    }
+
+    fn recent_uids(&mut self, max_age_seconds: i64) -> Result<Vec<String>, BrokerError> {
+        let since =
+            (Utc::now() - ChronoDuration::seconds(max_age_seconds) - ChronoDuration::days(1))
+                .format("%d-%b-%Y")
+                .to_string();
+        self.uid_search_since(&since)
+    }
+
+    fn recent(
+        &mut self,
+        account_id: &str,
+        max_age_seconds: i64,
+    ) -> Result<Vec<EmailMessage>, BrokerError> {
+        let uids = self.recent_uids(max_age_seconds)?;
+        let now = Utc::now();
+        let messages = self.fetch_latest(&uids, 100, account_id)?;
+        Ok(recent_messages(messages, now, max_age_seconds))
+    }
+
+    fn recent_for_otp(
+        &mut self,
+        account_id: &str,
+        mailbox: &str,
+        max_age_seconds: i64,
+        mail: &mut OtpMail,
+    ) -> Result<Vec<OtpEmail>, BrokerError> {
+        let uids = self.recent_uids(max_age_seconds)?;
+        let latest: Vec<_> = uids.iter().rev().take(100).map(String::as_str).collect();
+        mail.collect(
+            MailboxKey::Imap(account_id.into(), mailbox.into(), self.uid_validity),
+            &latest,
+            Utc::now(),
+            max_age_seconds,
+            IMAP_FETCH_BATCH,
+            |batch| self.uid_fetch(batch, account_id),
+        )
     }
 
     fn fetch_latest(
@@ -1173,28 +1373,18 @@ impl EmailAdapter for ImapEmailAdapter {
         })
     }
 
-    fn recent(&self, max_age_seconds: i64) -> Result<Vec<EmailMessage>, BrokerError> {
+    fn recent_for_otp(
+        &self,
+        max_age_seconds: i64,
+        mail: &mut OtpMail,
+    ) -> Result<Vec<OtpEmail>, BrokerError> {
         self.with_session(|session| {
-            let since = (Utc::now() - ChronoDuration::seconds(max_age_seconds) - ChronoDuration::days(1))
-                .format("%d-%b-%Y")
-                .to_string();
-            let uids = session.uid_search_since(&since)?;
-            let mut out = Vec::new();
-            let now = Utc::now();
-            for msg in session.fetch_latest(&uids, 100, &self.account_id)? {
-                let Some(ref raw_ts) = msg.received_at else {
-                    continue;
-                };
-                let Ok(dt) = DateTime::parse_from_rfc3339(raw_ts) else {
-                    continue;
-                };
-                let age = (now - dt.with_timezone(&Utc)).num_milliseconds() as f64 / 1000.0;
-                if (0.0..=max_age_seconds as f64).contains(&age) {
-                    out.push(msg);
-                }
-            }
-            Ok(out)
+            session.recent_for_otp(&self.account_id, &self.mailbox, max_age_seconds, mail)
         })
+    }
+
+    fn recent(&self, max_age_seconds: i64) -> Result<Vec<EmailMessage>, BrokerError> {
+        self.with_session(|session| session.recent(&self.account_id, max_age_seconds))
     }
 
     fn get(&self, message_id: &str) -> Result<EmailMessage, BrokerError> {
@@ -1303,6 +1493,8 @@ pub fn build_saved_email_adapter(
 
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod otp_tests;
 
 #[cfg(test)]
 mod tests {

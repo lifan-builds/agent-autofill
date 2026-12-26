@@ -15,9 +15,10 @@ use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
 use crate::broker::Broker;
-use crate::email_adapter::EmailAdapter;
+use crate::email_adapter::{EmailAdapter, OtpMail};
 use crate::email_mime::EmailMessage;
 use crate::error::BrokerError;
+use crate::secrets::SecretOtp;
 use crate::messages_adapter::{
     MessageAdapter, TextMessage, is_tapback_reaction_body, sender_matches_filter,
 };
@@ -620,34 +621,68 @@ fn message_received_at(raw: Option<&str>) -> Option<DateTime<Utc>> {
     parse_iso_datetime(s)
 }
 
+// Keep only what selection needs across retries, never entire message bodies.
+#[derive(Clone)]
+pub struct OtpEmail {
+    pub(crate) message_id: String,
+    account_id: String,
+    sender: String,
+    received_at: Option<String>,
+    pub(crate) timestamp: Option<DateTime<Utc>>,
+    pub(crate) codes: Vec<SecretOtp>,
+}
+
+impl From<EmailMessage> for OtpEmail {
+    fn from(message: EmailMessage) -> Self {
+        let timestamp = message_received_at(message.received_at.as_deref());
+        Self::new(message, timestamp)
+    }
+}
+
+impl OtpEmail {
+    pub(crate) fn new(message: EmailMessage, timestamp: Option<DateTime<Utc>>) -> Self {
+        Self {
+            timestamp,
+            message_id: message.message_id,
+            account_id: message.account_id,
+            sender: message.sender,
+            received_at: message.received_at,
+            codes: extract_email_auth_codes(&message.subject, &message.body)
+                .into_iter()
+                .map(SecretOtp::new)
+                .collect(),
+        }
+    }
+}
+
 // Only an empty selection is retryable. A mismatch or an expired code is final.
-fn select_email_auth_code(
-    messages: Vec<EmailMessage>,
+pub(crate) fn select_email_auth_code(
+    messages: Vec<OtpEmail>,
     account_id: &str,
     target_origin: Option<&str>,
     max_age_seconds: i64,
     domains: &[String],
-) -> Result<Option<(EmailMessage, String)>, BrokerError> {
+) -> Result<Option<(OtpEmail, SecretOtp)>, BrokerError> {
     let now = Utc::now();
     let max_age = chrono::Duration::seconds(max_age_seconds);
-    let mut candidates: Vec<(EmailMessage, String, DateTime<Utc>)> = Vec::new();
+    let mut candidates: Vec<(OtpEmail, SecretOtp, DateTime<Utc>)> = Vec::new();
     let mut stale = false;
     let mut unmatched = false;
 
-    for m in messages {
+    for mut m in messages {
         if m.account_id != account_id {
             return Err(BrokerError::Invalid(
                 "Email message belongs to a different mailbox".into(),
             ));
         }
-        let Some(received_at) = message_received_at(m.received_at.as_deref()) else {
+        let Some(received_at) = m.timestamp else {
             continue;
         };
         let age = now - received_at;
         if age < chrono::Duration::zero() || age > chrono::Duration::hours(1) {
             continue;
         }
-        let codes = extract_email_auth_codes(&m.subject, &m.body);
+        let codes = std::mem::take(&mut m.codes);
         if codes.is_empty() {
             continue;
         }
@@ -698,7 +733,7 @@ fn select_email_auth_code(
     Ok(Some((msg, code)))
 }
 
-fn poll_with<T>(
+pub(crate) fn poll_with<T>(
     wait: u64,
     clock: impl Fn() -> u64,
     sleep: impl Fn(u64),
@@ -848,6 +883,7 @@ impl Broker {
             ));
         }
         let args = options.as_object().unwrap();
+        let mut mail = OtpMail::default();
         let result = self.poll(params, || {
             let mut mismatch = None;
             let mut missing = false;
@@ -856,7 +892,7 @@ impl Broker {
                 let result = if *channel == "messages" {
                     self.messages_once(agent, args)
                 } else {
-                    self.email_once(agent, args)
+                    self.email_once(agent, args, &mut mail)
                 };
                 match result {
                     Err(BrokerError::AuthCode { ref reason, .. }) if reason == "otp_not_found" => {
@@ -1142,13 +1178,16 @@ impl Broker {
         params: &Map<String, Value>,
     ) -> Result<Value, BrokerError> {
         let delivery = crate::handles::Delivery::parse(params)?;
-        delivery.finish(self, self.poll(params, || self.email_once(agent_id, params))?)
+        let mut mail = OtpMail::default();
+        let result = self.poll(params, || self.email_once(agent_id, params, &mut mail))?;
+        delivery.finish(self, result)
     }
 
     fn email_once(
         &self,
         agent_id: &str,
         params: &Map<String, Value>,
+        mail: &mut OtpMail,
     ) -> Result<Value, BrokerError> {
         let account_id = params
             .get("account_id")
@@ -1221,8 +1260,14 @@ impl Broker {
         let lookback = (max_age_seconds * 2).clamp(900, 3600);
         let target = normalized_target.as_deref().filter(|_| origin_policy == "target-origin");
         let messages = match &adapter {
-            Some(ad) => ad.recent(lookback)?,
-            None => self.memory_emails.get(account_id).cloned().unwrap_or_default(),
+            Some(ad) => ad.recent_for_otp(lookback, mail)?,
+            None => self.memory_emails
+                .get(account_id)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .map(OtpEmail::from)
+                .collect(),
         };
         let domains = self.learned(target,"sender_domains")?;
         let (msg, code) = select_email_auth_code(messages, account_id, target, max_age_seconds, &domains)?
@@ -1256,7 +1301,7 @@ impl Broker {
         )?;
 
         Ok(json!({
-            "code": code,
+            "code": code.expose(),
             "provenance": {
                 "source": "email",
                 "account_id": account_id,

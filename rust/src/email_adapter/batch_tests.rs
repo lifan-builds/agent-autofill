@@ -10,6 +10,13 @@ fn gmail(
     ids: Vec<usize>,
     fetch: impl Fn(usize) -> (u16, Value) + Send + Sync + 'static,
 ) -> GmailEmailAdapter {
+    gmail_with_list(move || ids.clone(), fetch)
+}
+
+pub(super) fn gmail_with_list(
+    list: impl Fn() -> Vec<usize> + Send + Sync + 'static,
+    fetch: impl Fn(usize) -> (u16, Value) + Send + Sync + 'static,
+) -> GmailEmailAdapter {
     let provider = OAuthTokenProvider {
         provider: String::new(),
         client_id: String::new(),
@@ -35,7 +42,7 @@ fn gmail(
         Arc::new(move |url, _, _| {
             let (path, _) = url.split_once('?').unwrap();
             let (status, value) = if path == "messages" {
-                let messages: Vec<_> = ids.iter().map(|id| json!({"id":id.to_string()})).collect();
+                let messages: Vec<_> = list().iter().map(|id| json!({"id":id.to_string()})).collect();
                 (200, json!({"messages":messages}))
             } else {
                 fetch(path.strip_prefix("messages/").unwrap().parse().unwrap())
