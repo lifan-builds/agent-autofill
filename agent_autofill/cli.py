@@ -88,6 +88,7 @@ from .cli_parser import (
     _parser as _parser,  # noqa: PLC0414 - legacy re-export
 )
 from .cli_parser import main as main
+from .cli_parser import extension_install_hint
 from .form_policy import (
     get_form_submission_policy,
     set_form_submission_policy,
@@ -670,6 +671,7 @@ def _cmd_pair_browser(_parser_obj: argparse.ArgumentParser, args: argparse.Names
 def _cmd_fill_server(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     from .fill_server import serve as fill_serve
 
+    print(extension_install_hint(), file=sys.stderr)
     try:
         fill_serve(_broker(args.db), args.host, args.port)
     except RuntimeError as exc:

@@ -18,8 +18,8 @@ second dashboard or a general form-filling UI.
      --db ~/.agent-autofill.sqlite3 fill-server
    ```
 
-2. Open `chrome://extensions`, enable Developer mode, choose **Load unpacked**,
-   and select this `browser_extension/` directory.
+2. Follow the installation instructions printed by `fill-server`. You can
+   also see them with `agent-autofill fill-server --help`.
 3. Open **Pair this browser session** in the popup and generate a pairing code.
    Run the displayed `agent-autofill pair-browser --agent-id YOUR_AGENT_ID
    --extension-id EXTENSION_ID` command, using the same database as the bridge.
@@ -42,10 +42,10 @@ one-time handle is a scoped verification handoff, not a reusable verification
 link or proof that the site accepted the value. Review the populated page and
 submit it yourself.
 
-The extension checks for a visible, unambiguous existing-account login before
-consuming a handle, then verifies origin and fields again at delivery. Hidden,
-multiple-password, and password-creation forms require manual recovery. On a
-username-first page, a paired request fills only the username and leaves the
+For a login, the extension checks for a visible, unambiguous existing-account
+form before consuming a handle, then verifies origin and fields again at
+delivery. Signup and password changes require a matching new-password
+request. On a username-first page, a paired request fills only the username and leaves the
 handle unused. At the password step, refresh requests and select the same
 request again. The extension checks the form again and skips the username.
 
@@ -56,3 +56,26 @@ unconsumed handoffs encrypted for paired discovery, rejects them after expiry,
 and clears the handoff when consumed; they are never
 included in audits or diagnostics. The extension never navigates, clicks, or
 submits. Review the populated page before submitting.
+
+## Privacy policy
+
+Agent Autofill uses the active tab's URL to check the destination when you
+open the popup. It sends the site origin (scheme, host and port) to the
+Agent Autofill bridge on your computer to find approved requests. The
+popup shows account labels, agents and purposes. When you choose **Fill**,
+the extension checks the page's login controls and uses the paired bridge
+to deliver credentials to that site. The password stays out of the agent's
+response. Site scripts can read filled values before you submit.
+
+For requests that include saving to Chrome, the extension passes the
+credential to Chrome Password Manager. Your browser and account settings
+govern saving and syncing. The extension sends no data to the developer
+or analytics services and does not sell data or use it for advertising.
+
+Chrome stores the agent ID and local bridge address on this device until
+you change them or remove the extension. Pairing codes and delivery receipts
+last only for the browser session. Use **Forget pairing on this browser**
+to clear the pairing code sooner. The extension does not persist passwords
+or one-time handles. See the [local broker privacy policy](https://clifan.com/agent-autofill/privacy.html)
+for vault retention and deletion. For privacy questions, contact
+[Lifan Builds](mailto:lifan.builds@gmail.com).
