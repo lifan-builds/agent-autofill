@@ -188,7 +188,7 @@ agent-autofill --db ~/.agent-autofill.sqlite3 \
 agent-autofill --db ~/.agent-autofill.sqlite3 \
   grant-site agent-1 https://example.test "account setup" --delivery direct
 
-# 3. Optional: start the loopback bridge and load browser_extension/ as an unpacked Chrome extension
+# 3. Optional: start the local bridge and follow the printed Chrome installation steps
 agent-autofill --db ~/.agent-autofill.sqlite3 fill-server
 ```
 

@@ -11,6 +11,19 @@ from pathlib import Path
 from . import ATTRIBUTION, __version__
 from .form_policy import CONFIRMATION_MODES
 
+# Set to the published listing only once the extension is live.
+CHROME_WEB_STORE_URL: str | None = None
+
+
+def extension_install_hint() -> str:
+    if CHROME_WEB_STORE_URL:
+        return f"Install Agent Autofill from the Chrome Web Store: {CHROME_WEB_STORE_URL}"
+    return (
+        "Open chrome://extensions, enable Developer mode and choose Load unpacked. "
+        "Select browser_extension/ from the Agent Autofill source checkout."
+    )
+
+
 class _MarkExplicitAction(argparse.Action):
     """Keep a legacy default while remembering whether an option was supplied."""
 
@@ -710,9 +723,13 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
     )
     connect.add_argument("--service", required=True)
     fill = sub.add_parser(
-        "fill-server", help="run the loopback browser credential-fill bridge"
+        "fill-server", help="run the loopback browser credential-fill bridge",
+        epilog=extension_install_hint(), formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    pairing = sub.add_parser("pair-browser", help="pair one browser session to an agent for eight hours")
+    pairing = sub.add_parser(
+        "pair-browser", help="pair one browser session to an agent for eight hours",
+        epilog=extension_install_hint(), formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     pairing.add_argument("--agent-id", required=True)
     pairing.add_argument("--extension-id", required=True)
     fill.add_argument("--host", default="127.0.0.1")

@@ -1,9 +1,21 @@
 {
   "manifest_version": 3,
-  "name": "Agent Autofill Local Fill",
+  "name": "Agent Autofill",
+  "short_name": "Autofill",
   "version": "0.3.7",
-  "description": "Fill a user-approved one-time Agent Autofill credential handle without submitting the page.",
-  "action": {"default_popup": "popup.html"},
+  "minimum_chrome_version": "106",
+  "description": "Fill approved logins from your local Agent Autofill vault on the matching site. You review and submit the form.",
+  "homepage_url": "https://clifan.com/agent-autofill/",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {"16": "icons/16.png", "32": "icons/32.png"}
+  },
   "permissions": ["activeTab", "scripting", "storage"],
   "host_permissions": ["http://127.0.0.1:8766/*", "http://localhost:8766/*"]
 }

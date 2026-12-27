@@ -31,7 +31,7 @@ GITHUB_PYPROJECT_URL = (
     "https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/pyproject.toml"
 )
 MCP_RELOAD_HINT = "Restart the Agent Autofill MCP server in your AI client."
-CHROME_EXTENSION_HINT = "If you use the browser extension, reload it on chrome://extensions."
+CHROME_EXTENSION_HINT = "If you loaded the extension unpacked, reload it on chrome://extensions."
 
 
 def detect_install_kind() -> str:
