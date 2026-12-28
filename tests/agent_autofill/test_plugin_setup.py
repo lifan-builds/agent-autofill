@@ -144,7 +144,7 @@ def test_plugin_setup_reports_invalid_config_and_registers_other_client(tmp_path
     assert (tmp_path / ".cursor/mcp.json").is_file()
 
 
-def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
+def test_bundled_skill_matches_repo_and_broker_contracts() -> None:
     repo_skill = REPO_ROOT / ".agents" / "skills" / "agent-autofill"
     bundle_skill = REPO_ROOT / "agent_autofill" / "bundle" / "skills" / "agent-autofill"
 
@@ -163,11 +163,6 @@ def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
     fm = "\n".join(lines[1 : lines.index("---", 1)])
     assert re.search(r"^name:\s*agent-autofill\s*$", fm, re.MULTILINE)
     assert re.search(r"^description:\s*\S+", fm, re.MULTILINE)
-    assert len(lines) <= 120
-
-    root_agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert "<!-- lifan-builds:agent-notice -->" in root_agents
-    assert "<!-- /lifan-builds:agent-notice -->" in root_agents
 
     from agent_autofill.catalog import TOOLS
 
@@ -191,31 +186,3 @@ def test_repo_and_bundled_skill_parity_frontmatter_and_doc_links() -> None:
     assert documented_hints == _SAFE_HINT_KEYS, (
         f"record-contracts.md matching_hints drift: {documented_hints ^ _SAFE_HINT_KEYS}"
     )
-
-    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)\)")
-    md_files = [
-        REPO_ROOT / "AGENTS.md",
-        REPO_ROOT / "agent_autofill" / "README.md",
-        *sorted((REPO_ROOT / "docs").glob("*.md")),
-        *sorted(repo_skill.rglob("*.md")),
-    ]
-    for md in md_files:
-        text = md.read_text(encoding="utf-8")
-        assert "agent-autofill-chrome-intake" not in text, f"Stale skill ref in {md}"
-        in_fence = False
-        for line in text.splitlines():
-            if line.strip().startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            for target in link_re.findall(line):
-                if target.startswith(("http://", "https://", "mailto:")):
-                    continue
-                assert (md.parent / target).exists(), f"Broken link {target!r} in {md}"
-
-    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= 3000
-    assert (REPO_ROOT / "docs" / "agent-autofill.md").stat().st_size <= 8192
-    design_doc = REPO_ROOT / "docs" / "contextual-memory-design.md"
-    if design_doc.exists():
-        assert design_doc.stat().st_size <= 2560

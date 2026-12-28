@@ -5,6 +5,7 @@
 import hashlib
 import json
 import secrets
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -79,39 +80,37 @@ def _save_imap_configuration(
 
     previous = broker.store.get("connection", account_id)
     secret_name = config["secret_name"]
+    committed = False
     try:
-        keyring.set_secret(secret_name, secret)
-    except Exception as exc:
         try:
-            keyring.delete_secret(secret_name)
+            keyring.set_secret(secret_name, secret)
         except (OSError, RuntimeError):
-            pass
-        raise SystemExit(
-            f"Could not save {provider_name} connector secret"
-        ) from exc
-
-    try:
-        broker.store.put_many(
-            [("connection", account_id, config), ("source", account_id, source)]
-        )
-    except Exception as exc:
+            raise SystemExit(f"Could not save {provider_name} connector secret") from None
         try:
-            keyring.delete_secret(secret_name)
-        except Exception as cleanup_exc:
-            raise SystemExit(
-                f"Could not save {provider_name} configuration or clean up its temporary connector secret"
-            ) from cleanup_exc
-        raise SystemExit(f"Could not save {provider_name} configuration") from exc
+            broker.store.put_many(
+                [("connection", account_id, config), ("source", account_id, source)]
+            )
+        except sqlite3.Error:
+            raise SystemExit(f"Could not save {provider_name} configuration") from None
+        committed = True
+    finally:
+        if not committed:
+            try:
+                keyring.delete_secret(secret_name)
+            except (OSError, RuntimeError):
+                raise SystemExit(
+                    f"Could not save {provider_name} configuration or clean up its temporary connector secret"
+                ) from None
 
     broker.sources[account_id] = source
     old_secret_name = (previous or {}).get("secret_name")
     if old_secret_name and old_secret_name != secret_name:
         try:
             keyring.delete_secret(old_secret_name)
-        except Exception as exc:
+        except (OSError, RuntimeError):
             raise SystemExit(
                 f"Saved the new {provider_name} configuration but could not remove the previous connector secret"
-            ) from exc
+            ) from None
     return config
 
 
@@ -142,8 +141,6 @@ def _configure_imap(
         adapter.check_connection()
     except IMAPAdapterError as exc:
         raise SystemExit(str(exc)) from exc
-    except Exception as exc:
-        raise SystemExit("IMAP connection check failed") from exc
 
     if keyring is None:
         keyring = KeyringProvider()
@@ -182,8 +179,8 @@ def _oauth_keychain_secret(provider: object) -> bytes:
         raise SystemExit("OAuth provider cannot save refresh state")
     try:
         value = serializer()
-    except Exception as exc:
-        raise SystemExit("OAuth provider cannot save refresh state") from exc
+    except Exception:  # noqa: BLE001 - redact arbitrary provider serializer errors
+        raise SystemExit("OAuth provider cannot save refresh state") from None
     if not isinstance(value, bytes) or not value:
         raise SystemExit("OAuth provider returned invalid refresh state")
     try:
@@ -223,8 +220,8 @@ def _load_saved_google_oauth_client(
         if type(provider) is not GoogleOAuthTokenProvider:
             raise ValueError("Unsupported provider")
         client = GoogleOAuthClient(provider.client_id, provider.client_secret)
-    except Exception as exc:
-        raise SystemExit("Saved Google OAuth client is unavailable") from exc
+    except (OSError, RuntimeError, ValueError):
+        raise SystemExit("Saved Google OAuth client is unavailable") from None
     return config, client
 
 
@@ -322,24 +319,20 @@ def _configure_gmail(
                     file=sys.stderr,
                 )
                 oauth_provider = authorize_google_desktop(client, login_hint=username)
-        except SystemExit:
-            raise
         except GoogleOAuthConfigurationError as exc:
             raise SystemExit("Google OAuth client configuration is invalid") from exc
         except GoogleOAuthAuthorizationError as exc:
             raise SystemExit("Google authorization failed") from exc
         except GoogleOAuthTokenError as exc:
             raise SystemExit("Google OAuth token exchange failed") from exc
-        except Exception as exc:
-            raise SystemExit("Google OAuth setup failed") from exc
+        except Exception:  # noqa: BLE001 - redact injected authorization errors
+            raise SystemExit("Google OAuth setup failed") from None
 
     adapter = GmailEmailAdapter(account_id, username, oauth_provider, mailbox)
     try:
         adapter.check_connection()
     except IMAPAdapterError as exc:
         raise SystemExit(str(exc)) from exc
-    except Exception as exc:
-        raise SystemExit("Gmail connection check failed") from exc
 
     source_label = label or account_id
     config = {
@@ -390,8 +383,8 @@ def _reconnect_gmail(
                 file=sys.stderr,
             )
             renewed = authorize_google_desktop(client, login_hint=config["username"])
-    except Exception as exc:
-        raise SystemExit("Google authorization failed; saved connection was preserved") from exc
+    except Exception:  # noqa: BLE001 - redact injected authorization errors
+        raise SystemExit("Google authorization failed; saved connection was preserved") from None
     # The existing setup flow verifies account identity and mailbox before
     # replacing the connection. Its scope is Gmail read-only, including when
     # migrating an older IMAP connector with full-mail OAuth permission.
@@ -440,8 +433,8 @@ def _test_saved_imap(broker: Broker, account_id: str, keyring: KeyringProvider) 
         raise SystemExit("Saved IMAP connector secret is unavailable")
     try:
         secret = keyring.get_secret(secret_name)
-    except Exception as exc:
-        raise SystemExit("Saved IMAP connector secret is unavailable") from exc
+    except (OSError, RuntimeError):
+        raise SystemExit("Saved IMAP connector secret is unavailable") from None
     if not secret:
         raise SystemExit("Saved IMAP connector secret is unavailable")
     try:
@@ -460,8 +453,6 @@ def _test_saved_imap(broker: Broker, account_id: str, keyring: KeyringProvider) 
         adapter.check_connection()
     except IMAPAdapterError as exc:
         raise SystemExit(str(exc)) from exc
-    except Exception as exc:
-        raise SystemExit("IMAP connection check failed") from exc
     return config
 
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import base64
+import binascii
 import ctypes
 import errno
 import hashlib
@@ -1141,8 +1142,8 @@ class KeyringProvider(KeyProvider):
             raise RuntimeError(f"Keychain vault contains an invalid {label}")  # noqa: TRY004 - vault corruption boundary
         try:
             decoded = base64.urlsafe_b64decode(value.encode("ascii"))
-        except Exception as exc:
-            raise RuntimeError(f"Keychain vault contains an invalid {label}") from exc
+        except (binascii.Error, UnicodeEncodeError):
+            raise RuntimeError(f"Keychain vault contains an invalid {label}") from None
         if not decoded:
             raise RuntimeError(f"Keychain vault contains an empty {label}")
         return decoded
@@ -1229,25 +1230,20 @@ class KeyringProvider(KeyProvider):
             if len(raw) < 16:
                 raise RuntimeError("Keychain vault contains an invalid database key")
             return raw
-        try:
-            with self._vault_lock():
-                vault = self._load_vault()
-                encoded = vault["database_keys"].get(name)
-                if encoded:
-                    raw = self._decode(encoded, "database key")
-                    if len(raw) < 16:
-                        raise RuntimeError("Keychain vault contains an invalid database key")
-                    return raw
-
-                raw = secrets.token_bytes(32)
-                updated = self._copy_vault(vault)
-                updated["database_keys"][name] = self._encode(raw)
-                self._persist_vault(updated)
+        with self._vault_lock():
+            vault = self._load_vault()
+            encoded = vault["database_keys"].get(name)
+            if encoded:
+                raw = self._decode(encoded, "database key")
+                if len(raw) < 16:
+                    raise RuntimeError("Keychain vault contains an invalid database key")
                 return raw
-        except (OSError, RuntimeError):
-            raise
-        except Exception as exc:  # noqa: BLE001 - redact unexpected keyring backend errors
-            raise CredentialStoreError(exc) from None
+
+            raw = secrets.token_bytes(32)
+            updated = self._copy_vault(vault)
+            updated["database_keys"][name] = self._encode(raw)
+            self._persist_vault(updated)
+            return raw
 
     def get_secret(self, name: str) -> bytes | None:
         vault = self._vault
@@ -1453,7 +1449,7 @@ class Store:
             )
             for agent_id, operation, resource, created_at, metadata in (audits or [])
         ]
-        try:
+        with self.db:
             self.db.execute("begin immediate")
             for namespace, key, value in expected:
                 if self.get(namespace, key) != value:
@@ -1484,10 +1480,6 @@ class Store:
                     "insert into audit(agent_id,operation,resource,created_at,metadata) values(?,?,?,?,?)",
                     sealed_audits,
                 )
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
 
     def put_if_absent(self, namespace: str, key: str, value: Any) -> bool:
         """Insert one value only when its namespace/key is unused.
@@ -1500,16 +1492,12 @@ class Store:
 
         sealed = self._seal(value)
         try:
-            self.db.execute(
-                "insert into kv values (?,?,?)", (namespace, key, sealed)
-            )
-            self.db.commit()
+            with self.db:
+                self.db.execute(
+                    "insert into kv values (?,?,?)", (namespace, key, sealed)
+                )
         except sqlite3.IntegrityError:
-            self.db.rollback()
             return False
-        except Exception:
-            self.db.rollback()
-            raise
         return True
 
     def update_if(
@@ -1521,7 +1509,7 @@ class Store:
     ) -> bool:
         """Update one sealed value while holding SQLite's write lock."""
 
-        try:
+        with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "select value from kv where namespace=? and key=?",
@@ -1539,11 +1527,7 @@ class Store:
                 "update kv set value=? where namespace=? and key=?",
                 (self._seal(updated), namespace, key),
             )
-            self.db.commit()
             return True
-        except Exception:
-            self.db.rollback()
-            raise
 
     def get(self, namespace: str, key: str) -> Any | None:
         row = self.db.execute(

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent_autofill import cli
+from agent_autofill import cli, cli_connectors
 from agent_autofill.imap_adapter import IMAPAuthenticationError
 from agent_autofill.service import Broker
 from agent_autofill.storage import Store
@@ -86,35 +86,12 @@ def test_cli_version_prints_agpl_attribution(capsys):
     assert "AGPL-3.0-only" in out
 
 
-def test_cli_progressive_onboarding_aliases_and_safe_views_are_available():
+def test_cli_view_and_edit_commands():
     parser = cli._parser()
-
-    assert parser.parse_args(["start"]).command == "start"
-    assert parser.parse_args(["onboard"]).command == "onboard"
-    assert parser.parse_args(["demo", "--json"]).json is True
+    assert parser.parse_args(["quickstart"]).command == "quickstart"
+    assert parser.parse_args(["profile", "edit", "legal_name"]).profile_command == "edit"
     assert parser.parse_args(["data", "--json"]).command == "data"
     assert parser.parse_args(["access", "--json"]).command == "access"
-
-
-def test_setup_profile_selection_requires_an_explicit_choice(monkeypatch, tmp_path):
-    profiles = [tmp_path / "Default", tmp_path / "Profile 1"]
-    monkeypatch.setattr(cli, "discover_profiles", lambda *_args: profiles)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "2")
-
-    assert cli._select_setup_profile(None) == str(profiles[1])
-
-
-def test_setup_profile_selection_accepts_explicit_path_and_skips_discovery(monkeypatch):
-    monkeypatch.setattr(
-        cli,
-        "discover_profiles",
-        lambda *_args: pytest.fail("explicit profile should not discover profiles"),
-    )
-
-    assert (
-        cli._select_setup_profile("/tmp/selected-chrome-profile")
-        == "/tmp/selected-chrome-profile"
-    )
 
 
 def test_demo_is_memory_only_and_does_not_open_the_user_broker(monkeypatch, capsys):
@@ -147,16 +124,6 @@ def test_start_keychain_block_has_a_fix_without_traceback(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "Agent Autofill start: needs-attention" in output
     assert "Fix: Unlock the login Keychain" in output
-
-
-def test_cli_exposes_read_only_quickstart_doctor_and_interactive_profile_paths():
-    parser = cli._parser()
-    assert parser.parse_args(["quickstart"]).command == "quickstart"
-    assert parser.parse_args(["status"]).command == "status"
-    assert parser.parse_args(["doctor", "--json"]).command == "doctor"
-    parsed = parser.parse_args(["profile", "add", "legal_name"])
-    assert parsed.profile_command == "add"
-    assert parser.parse_args(["profile", "edit", "legal_name"]).profile_command == "edit"
 
 
 def test_doctor_reports_keychain_startup_block_without_traceback(monkeypatch, capsys):
@@ -289,7 +256,7 @@ def test_email_otp_grant_prints_scoped_code_next_step_without_code(
 def test_cli_accepts_safe_financial_match_hints():
     parsed = cli._parser().parse_args(
         [
-            "financial-records",
+            "financial-records", "list",
             "--kind",
             "payment_card",
             "--network",
@@ -304,15 +271,6 @@ def test_cli_accepts_safe_financial_match_hints():
     )
     assert parsed.kind == "payment_card"
     assert parsed.expiration_year == "2031"
-
-
-def test_record_and_financial_commands_are_available():
-    assert cli._parser().parse_args(["financial-records", "list"]).command == (
-        "financial-records"
-    )
-    parsed = cli._parser().parse_args(["record-delete", "financial", "primary-card"])
-    assert parsed.record_type == "financial"
-    assert parsed.record_id == "primary-card"
 
 
 def test_keychain_check_command_is_available():
@@ -525,13 +483,13 @@ def test_record_delete_command_deletes_the_exact_record(monkeypatch, capsys):
 
 
 def test_configure_imap_checks_before_persisting_and_uses_versioned_key(monkeypatch):
-    monkeypatch.setattr(cli, "IMAPEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "IMAPEmailAdapter", FakeAdapter)
     FakeAdapter.instances = []
     FakeAdapter.check_error = None
     broker = _broker()
     keyring = MemoryKeyring()
 
-    config = cli._configure_imap(
+    config = cli_connectors._configure_imap(
         broker,
         "/tmp/agent-autofill.sqlite",
         "personal",
@@ -554,11 +512,11 @@ def test_configure_imap_checks_before_persisting_and_uses_versioned_key(monkeypa
 
 
 def test_configure_imap_replacement_cleans_old_secret_after_commit(monkeypatch):
-    monkeypatch.setattr(cli, "IMAPEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "IMAPEmailAdapter", FakeAdapter)
     FakeAdapter.check_error = None
     broker = _broker()
     keyring = MemoryKeyring()
-    first = cli._configure_imap(
+    first = cli_connectors._configure_imap(
         broker,
         "/tmp/agent-autofill.sqlite",
         "personal",
@@ -569,7 +527,7 @@ def test_configure_imap_replacement_cleans_old_secret_after_commit(monkeypatch):
         "first-fixture-password",
         keyring=keyring,
     )
-    second = cli._configure_imap(
+    second = cli_connectors._configure_imap(
         broker,
         "/tmp/agent-autofill.sqlite",
         "personal",
@@ -591,7 +549,7 @@ def test_configure_imap_replacement_cleans_old_secret_after_commit(monkeypatch):
 
 
 def test_configure_imap_failed_check_does_not_touch_saved_source(monkeypatch):
-    monkeypatch.setattr(cli, "IMAPEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "IMAPEmailAdapter", FakeAdapter)
     FakeAdapter.check_error = IMAPAuthenticationError("IMAP authentication failed")
     broker = _broker()
     broker.store.put(
@@ -603,7 +561,7 @@ def test_configure_imap_failed_check_does_not_touch_saved_source(monkeypatch):
     keyring.values["old-name"] = b"old-fixture-password"
 
     with pytest.raises(SystemExit, match="IMAP authentication failed"):
-        cli._configure_imap(
+        cli_connectors._configure_imap(
             broker,
             "/tmp/agent-autofill.sqlite",
             "personal",
@@ -620,11 +578,11 @@ def test_configure_imap_failed_check_does_not_touch_saved_source(monkeypatch):
 
 
 def test_email_test_reconnects_saved_secret_without_returning_it(monkeypatch):
-    monkeypatch.setattr(cli, "IMAPEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "IMAPEmailAdapter", FakeAdapter)
     FakeAdapter.check_error = None
     broker = _broker()
     keyring = MemoryKeyring()
-    config = cli._configure_imap(
+    config = cli_connectors._configure_imap(
         broker,
         "/tmp/agent-autofill.sqlite",
         "personal",
@@ -636,30 +594,25 @@ def test_email_test_reconnects_saved_secret_without_returning_it(monkeypatch):
         keyring=keyring,
     )
 
-    tested = cli._test_saved_imap(broker, "personal", keyring)
+    tested = cli_connectors._test_saved_imap(broker, "personal", keyring)
 
     assert tested == config
     assert "fixture-password" not in str(tested)
 
 
 def test_configure_gmail_verifies_before_saving_refresh_state(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli._connector_flows, "GmailEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "GmailEmailAdapter", FakeAdapter)
     FakeAdapter.instances = []
     FakeAdapter.check_error = None
-    client_path = tmp_path / "desktop-client.json"
-    client_path.write_text(
-        '{"installed":{"client_id":"client-id","client_secret":"client-secret"}}'
-    )
     broker = _broker()
     keyring = MemoryKeyring()
     provider = FakeOAuthProvider()
 
-    config = cli._configure_gmail(
+    config = cli_connectors._configure_gmail(
         broker,
         str(tmp_path / "broker.sqlite"),
         "personal",
         "user@gmail.test",
-        client_path,
         keyring=keyring,
         oauth_provider=provider,
     )
@@ -677,14 +630,13 @@ def test_configure_gmail_verifies_before_saving_refresh_state(monkeypatch, tmp_p
 
 @pytest.mark.parametrize("failure", [None, "authorization", "identity"])
 def test_reconnect_gmail_preserves_old_source_until_verified(monkeypatch, tmp_path, failure):
-    flows = cli._connector_flows
     broker = _broker()
     keyring = MemoryKeyring()
     old = {"kind": "imap", "auth_kind": "google_oauth", "secret_name": "old",
            "username": "user@gmail.test", "mailbox": "INBOX", "label": "Personal"}
     broker.store.put("connection", "personal", old)
     keyring.set_secret("old", FakeOAuthProvider().to_keychain_secret())
-    monkeypatch.setattr(flows, "GmailEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "GmailEmailAdapter", FakeAdapter)
     monkeypatch.setattr(FakeAdapter, "check_error",
                         IMAPAuthenticationError("different account") if failure == "identity" else None)
     def authorize(client):
@@ -695,13 +647,13 @@ def test_reconnect_gmail_preserves_old_source_until_verified(monkeypatch, tmp_pa
         return FakeOAuthProvider()
     if failure:
         with pytest.raises(SystemExit) as caught:
-            flows._reconnect_gmail(broker, str(tmp_path / "broker.sqlite"), "personal", keyring,
+            cli_connectors._reconnect_gmail(broker, str(tmp_path / "broker.sqlite"), "personal", keyring,
                                    authorize_fn=authorize)
         assert "synthetic-private" not in str(caught.value)
         assert broker.store.get("connection", "personal") == old
         assert list(keyring.values) == ["old"]
     else:
-        result = flows._reconnect_gmail(broker, str(tmp_path / "broker.sqlite"), "personal", keyring,
+        result = cli_connectors._reconnect_gmail(broker, str(tmp_path / "broker.sqlite"), "personal", keyring,
                                        authorize_fn=authorize)
         assert result["kind"] == "gmail"
         assert result["username"] == old["username"]
@@ -714,13 +666,10 @@ def test_reconnect_gmail_rejects_other_connectors():
     broker = _broker()
     broker.store.put("connection", "other", {"kind": "imap", "auth_kind": "microsoft_oauth"})
     with pytest.raises(SystemExit, match="not a saved Google"):
-        cli._connector_flows._reconnect_gmail(broker, "unused", "other", MemoryKeyring())
+        cli_connectors._reconnect_gmail(broker, "unused", "other", MemoryKeyring())
 
 
-def test_configure_gmail_authorization_failure_does_not_save(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "IMAPEmailAdapter", FakeAdapter)
-    FakeAdapter.instances = []
-    FakeAdapter.check_error = None
+def test_configure_gmail_authorization_failure_does_not_save(tmp_path):
     client_path = tmp_path / "desktop-client.json"
     client_path.write_text('{"installed":{"client_id":"client-id"}}')
     broker = _broker()
@@ -732,7 +681,7 @@ def test_configure_gmail_authorization_failure_does_not_save(monkeypatch, tmp_pa
         raise GoogleOAuthError("access-token-fixture leaked by provider")
 
     with pytest.raises(SystemExit, match="Google OAuth setup failed") as caught:
-        cli._configure_gmail(
+        cli_connectors._configure_gmail(
             broker,
             str(tmp_path / "broker.sqlite"),
             "personal",
@@ -750,8 +699,7 @@ def test_configure_gmail_authorization_failure_does_not_save(monkeypatch, tmp_pa
 def test_configure_gmail_reuses_saved_keychain_client_and_ignores_imap(monkeypatch, tmp_path):
     from agent_autofill.google_oauth import GoogleOAuthTokenProvider
 
-    flows = cli._connector_flows
-    monkeypatch.setattr(flows, "GmailEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "GmailEmailAdapter", FakeAdapter)
     FakeAdapter.instances = []
     FakeAdapter.check_error = None
     broker = _broker()
@@ -780,7 +728,7 @@ def test_configure_gmail_reuses_saved_keychain_client_and_ignores_imap(monkeypat
         seen_clients.append(client.client_id)
         return FakeOAuthProvider()
 
-    config = cli._configure_gmail(
+    config = cli_connectors._configure_gmail(
         broker,
         str(tmp_path / "broker.sqlite"),
         "second-gmail",
@@ -799,15 +747,14 @@ def test_configure_gmail_reuses_saved_keychain_client_and_ignores_imap(monkeypat
 def test_configure_gmail_without_client_secrets_requires_saved_or_disambiguation(monkeypatch, tmp_path):
     from agent_autofill.google_oauth import GoogleOAuthTokenProvider
 
-    flows = cli._connector_flows
-    monkeypatch.setattr(flows, "GmailEmailAdapter", FakeAdapter)
+    monkeypatch.setattr(cli_connectors, "GmailEmailAdapter", FakeAdapter)
     FakeAdapter.check_error = None
     broker = _broker()
     keyring = MemoryKeyring()
 
     # 0 saved Gmail API sources -> actionable message
     with pytest.raises(SystemExit, match="pass --client-secrets"):
-        cli._configure_gmail(
+        cli_connectors._configure_gmail(
             broker,
             str(tmp_path / "broker.sqlite"),
             "first",
@@ -832,7 +779,7 @@ def test_configure_gmail_without_client_secrets_requires_saved_or_disambiguation
     keyring.set_secret("sec-b", p2.to_keychain_secret())
 
     with pytest.raises(SystemExit, match="Multiple saved Gmail OAuth clients.*gmail-a, gmail-b"):
-        cli._configure_gmail(
+        cli_connectors._configure_gmail(
             broker,
             str(tmp_path / "broker.sqlite"),
             "third",
@@ -844,7 +791,7 @@ def test_configure_gmail_without_client_secrets_requires_saved_or_disambiguation
 
     # Explicit --client-from picks the chosen client cleanly
     picked = []
-    cli._configure_gmail(
+    cli_connectors._configure_gmail(
         broker,
         str(tmp_path / "broker.sqlite"),
         "third",
@@ -880,14 +827,14 @@ def test_email_add_gmail_parser_client_flags_optional_and_mutually_exclusive():
 
 def test_oauth_keychain_serializer_is_validated_and_canonicalized():
     provider = FakeOAuthProvider()
-    saved = cli._oauth_keychain_secret(provider)
+    saved = cli_connectors._oauth_keychain_secret(provider)
     assert saved == (
         b'{"client_id":"client-id","provider":"google",'
         b'"refresh_token":"refresh-token-fixture","version":1}'
     )
 
     with pytest.raises(SystemExit, match="invalid refresh state"):
-        cli._oauth_keychain_secret(ExtraFieldOAuthProvider())
+        cli_connectors._oauth_keychain_secret(ExtraFieldOAuthProvider())
 
 
 def _setup_grant_broker():

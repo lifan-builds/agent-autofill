@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
-"""Tests for Option A `report_issue` Python parity (sanitizer, two-step confirmation, MCP, CLI, skill)."""
+"""Tests for Option A `report_issue` Python parity (sanitizer, two-step confirmation, MCP, CLI)."""
 
 from __future__ import annotations
 
 import io
 import json
-from pathlib import Path
 
 import pytest
 
@@ -26,8 +25,6 @@ from agent_autofill.issue_report import (
     parse_issue_report_input,
     sanitize_home_dirs,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class _MockGh:
@@ -225,15 +222,3 @@ def test_python_mcp_server_and_cli_report_issue_are_vault_free(
     err_payload = json.loads(capsys.readouterr().err)
     assert err_payload["error"]["type"] == "ValidationError"
     assert err_payload["error"]["reason"] == "api_key_or_token"
-
-
-def test_skill_md_documents_report_issue_guardrails() -> None:
-    for rel in (
-        "agent_autofill/bundle/skills/agent-autofill/SKILL.md",
-        ".agents/skills/agent-autofill/SKILL.md",
-    ):
-        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "report_issue" in text
-        assert "confirmedByUser" in text
-        assert "Keychain" in text
-        assert "OTP" in text

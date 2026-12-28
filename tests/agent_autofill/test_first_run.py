@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_autofill import cli, server
+from agent_autofill import cli, cli_connectors, server
 from agent_autofill.local import database_key_name
 from agent_autofill.models import EmailMessage
 from agent_autofill.service import Broker
@@ -129,7 +129,8 @@ def first_run(tmp_path, monkeypatch, capsys):
 
     for module in (cli, server):
         monkeypatch.setattr(module, "KeyringProvider", lambda: keyring)
-        monkeypatch.setattr(module, "IMAPEmailAdapter", FixtureIMAP)
+    monkeypatch.setattr(cli_connectors, "IMAPEmailAdapter", FixtureIMAP)
+    monkeypatch.setattr(server, "IMAPEmailAdapter", FixtureIMAP)
     monkeypatch.delenv("AGENT_AUTOFILL_AGENT_TOKEN", raising=False)
     monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: MAILBOX_SECRET)
     # Exact prompt order is part of the wizard's first-run path.

@@ -5,7 +5,7 @@ from typing import ClassVar
 
 import pytest
 
-from agent_autofill import cli
+from agent_autofill import cli_connectors
 from agent_autofill.service import Broker
 from agent_autofill.storage import Store
 from agent_autofill.thunderbird import (
@@ -126,7 +126,7 @@ def test_thunderbird_import_requires_confirmation_and_persists_only_provider_pay
     keyring = MemoryKeyring()
     broker = Broker(Store(":memory:", key=b"t" * 32))
     with pytest.raises(SystemExit, match="--confirm-import"):
-        cli._import_thunderbird(
+        cli_connectors._import_thunderbird(
             broker,
             "/tmp/test.sqlite",
             tmp_path,
@@ -137,7 +137,7 @@ def test_thunderbird_import_requires_confirmation_and_persists_only_provider_pay
             adapter_factory=FakeAdapter,
         )
     assert keyring.values == {}
-    imported = cli._import_thunderbird(
+    imported = cli_connectors._import_thunderbird(
         broker,
         "/tmp/test.sqlite",
         tmp_path,

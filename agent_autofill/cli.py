@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from . import cli_connectors as _connector_flows
+from . import cli_connectors
 from .chrome import (
     ChromeImportError,
     chrome_password_sync_status,
@@ -40,19 +40,6 @@ from .cli_cards import (
 )
 from .cli_cards import (
     _reject_raw_card_metadata as _reject_raw_card_metadata,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_connectors import IMAPEmailAdapter
-from .cli_connectors import (
-    _configure_gmail as _configure_gmail_impl,
-)
-from .cli_connectors import (
-    _configure_imap as _configure_imap_impl,
-)
-from .cli_connectors import (
-    _import_thunderbird as _import_thunderbird_impl,
-)
-from .cli_connectors import (
-    _oauth_keychain_secret as _oauth_keychain_secret,  # noqa: PLC0414 - legacy re-export
 )
 from .cli_grants import (
     _SETUP_GRANT_EXPIRES_IN as _SETUP_GRANT_EXPIRES_IN,  # noqa: PLC0414 - legacy re-export
@@ -188,28 +175,6 @@ def _print_onboarding_banner() -> None:
         "5. Optional AI Agent MCP & loopback fill bridge",
         "Press Ctrl-C at any prompt to cancel safely.",
     )
-
-
-def _select_setup_profile(explicit_profile: str | None) -> str:
-    """Choose a Chrome profile without silently selecting the first one."""
-
-    if explicit_profile:
-        return explicit_profile
-    profiles = discover_profiles()
-    if profiles:
-        print("Detected Chrome profiles (choose one explicitly; values are not read yet):")
-        for index, profile in enumerate(profiles, start=1):
-            print(f"  {index}. {profile}")
-        choice = input("Chrome profile number or path (blank to skip): ").strip()
-        if not choice:
-            return ""
-        if choice.isdigit():
-            selected = int(choice)
-            if 1 <= selected <= len(profiles):
-                return str(profiles[selected - 1])
-            raise SystemExit("Choose one of the listed Chrome profile numbers")
-        return choice
-    return input("Chrome profile directory (blank to skip): ").strip()
 
 
 def _default_setup_profile(explicit_profile: str | None) -> str:
@@ -355,31 +320,6 @@ def _demo_snapshot() -> dict[str, object]:
         return snapshot
     finally:
         demo_store.db.close()
-
-
-def _sync_connector_test_seams() -> None:
-    """Keep legacy CLI monkeypatch/import seams working after extraction."""
-
-    setattr(_connector_flows, "IMAPEmailAdapter", IMAPEmailAdapter)  # noqa: B010 - replaceable test seam
-
-
-def _configure_imap(*args: Any, **kwargs: Any) -> dict:
-    _sync_connector_test_seams()
-    return _configure_imap_impl(*args, **kwargs)
-
-
-def _configure_gmail(*args: Any, **kwargs: Any) -> dict:
-    _sync_connector_test_seams()
-    return _configure_gmail_impl(*args, **kwargs)
-
-
-def _test_saved_imap(*args: Any, **kwargs: Any) -> dict:
-    _sync_connector_test_seams()
-    return _connector_flows._test_saved_imap(*args, **kwargs)
-
-
-def _import_thunderbird(*args: Any, **kwargs: Any) -> list[dict]:
-    return _import_thunderbird_impl(*args, **kwargs)
 
 
 def _store(path: str, keyring: KeyringProvider | None = None) -> Store:
@@ -1064,10 +1004,10 @@ def _cmd_source_remove(broker: Broker, args: argparse.Namespace) -> int:
     if config and config.get("secret_name"):
         try:
             _keyring_for(broker).delete_secret(config["secret_name"])
-        except Exception as exc:
+        except (OSError, RuntimeError):
             raise SystemExit(
                 "Could not remove Keychain secret; source remains configured"
-            ) from exc
+            ) from None
     broker.remove_source(args.source_id)
     print(f"Removed source {args.source_id}")
     return 0
@@ -1078,7 +1018,7 @@ def _cmd_email_add(broker: Broker, args: argparse.Namespace) -> int:
     secret = getpass.getpass(
         f"IMAP {'OAuth2 token' if args.oauth2 else 'password'} for {args.username}@{args.host} (stored in Keychain): "
     )
-    config = _configure_imap(
+    config = cli_connectors._configure_imap(
         broker,
         args.db,
         args.account_id,
@@ -1100,7 +1040,7 @@ def _cmd_email_add(broker: Broker, args: argparse.Namespace) -> int:
 
 
 def _cmd_email_add_gmail(broker: Broker, args: argparse.Namespace) -> int:
-    config = _configure_gmail(
+    config = cli_connectors._configure_gmail(
         broker,
         args.db,
         args.account_id,
@@ -1120,7 +1060,7 @@ def _cmd_email_add_gmail(broker: Broker, args: argparse.Namespace) -> int:
 
 
 def _cmd_email_reconnect_gmail(broker: Broker, args: argparse.Namespace) -> int:
-    config = _connector_flows._reconnect_gmail(
+    config = cli_connectors._reconnect_gmail(
         broker, args.db, args.account_id, _keyring_for(broker),
     )
     print(f"Reconnected read-only Gmail source {config['source_id']}")
@@ -1128,7 +1068,7 @@ def _cmd_email_reconnect_gmail(broker: Broker, args: argparse.Namespace) -> int:
 
 
 def _cmd_email_test(broker: Broker, args: argparse.Namespace) -> int:
-    config = _test_saved_imap(broker, args.account_id, _keyring_for(broker))
+    config = cli_connectors._test_saved_imap(broker, args.account_id, _keyring_for(broker))
     provider = "Gmail API" if config.get("kind") == "gmail" else "IMAP"
     endpoint = config["host"]
     if config.get("kind") != "gmail":
@@ -1145,7 +1085,7 @@ def _cmd_email_test(broker: Broker, args: argparse.Namespace) -> int:
 def _cmd_email_import_thunderbird(broker: Broker, args: argparse.Namespace) -> int:
     try:
         profile = Path(args.profile).expanduser() if args.profile else discover_profile()
-        imported = _import_thunderbird(
+        imported = cli_connectors._import_thunderbird(
             broker,
             args.db,
             profile,
@@ -1519,7 +1459,7 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
         host = input("IMAP host: ").strip()
         username = input("Username: ").strip()
         password = getpass.getpass("IMAP password (stored in Keychain): ")
-        _configure_imap(
+        cli_connectors._configure_imap(
             broker,
             args.db,
             account_id,
