@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 
 import pytest
 
@@ -27,7 +28,8 @@ def test_first_verified_success_hints_once_on_interactive_stderr(tmp_path, monke
 
     assert star_hint.note_verified_success("login") is True
     assert stderr.getvalue() == HINT
-    assert marker.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert marker.stat().st_mode & 0o777 == 0o600
 
     assert star_hint.note_verified_success("otp") is False
     assert star_hint.note_verified_success("login") is False
