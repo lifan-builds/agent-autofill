@@ -11,7 +11,7 @@ import pytest
 from agent_autofill import cli, cli_connectors
 from agent_autofill.imap_adapter import IMAPAuthenticationError
 from agent_autofill.service import Broker
-from agent_autofill.storage import Store
+from agent_autofill.storage import CredentialStoreError, Store
 
 
 class MemoryKeyring:
@@ -480,6 +480,35 @@ def test_record_delete_command_deletes_the_exact_record(monkeypatch, capsys):
     )
     assert broker.store.get("financial", "primary-card") is None
     assert "Deleted financial record primary-card" in capsys.readouterr().out
+
+
+def test_save_imap_set_secret_failure_keeps_original_error_when_cleanup_fails():
+    class LockedKeyring:
+        def __init__(self):
+            self.delete_calls = []
+
+        def set_secret(self, _name, _value):
+            raise CredentialStoreError(OSError(-25308, "macOS Keychain is locked"))
+
+        def delete_secret(self, name):
+            self.delete_calls.append(name)
+            raise CredentialStoreError(OSError(-25308, "macOS Keychain is locked"))
+
+    keyring = LockedKeyring()
+    with pytest.raises(SystemExit, match="Could not save IMAP connector secret"):
+        cli_connectors._save_imap_configuration(
+            _broker(),
+            "personal",
+            {
+                "source_id": "personal",
+                "kind": "imap",
+                "secret_name": "imap:v1:abc",
+            },
+            {"source_id": "personal", "kind": "email", "label": "personal"},
+            b"secret-value",
+            keyring,
+        )
+    assert keyring.delete_calls == ["imap:v1:abc"]
 
 
 def test_configure_imap_checks_before_persisting_and_uses_versioned_key(monkeypatch):

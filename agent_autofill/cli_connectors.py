@@ -80,27 +80,27 @@ def _save_imap_configuration(
 
     previous = broker.store.get("connection", account_id)
     secret_name = config["secret_name"]
-    committed = False
     try:
+        keyring.set_secret(secret_name, secret)
+    except (OSError, RuntimeError) as exc:
         try:
-            keyring.set_secret(secret_name, secret)
+            keyring.delete_secret(secret_name)
         except (OSError, RuntimeError):
-            raise SystemExit(f"Could not save {provider_name} connector secret") from None
+            pass
+        raise SystemExit(f"Could not save {provider_name} connector secret") from exc
+
+    try:
+        broker.store.put_many(
+            [("connection", account_id, config), ("source", account_id, source)]
+        )
+    except sqlite3.Error as exc:
         try:
-            broker.store.put_many(
-                [("connection", account_id, config), ("source", account_id, source)]
-            )
-        except sqlite3.Error:
-            raise SystemExit(f"Could not save {provider_name} configuration") from None
-        committed = True
-    finally:
-        if not committed:
-            try:
-                keyring.delete_secret(secret_name)
-            except (OSError, RuntimeError):
-                raise SystemExit(
-                    f"Could not save {provider_name} configuration or clean up its temporary connector secret"
-                ) from None
+            keyring.delete_secret(secret_name)
+        except (OSError, RuntimeError) as cleanup_exc:
+            raise SystemExit(
+                f"Could not save {provider_name} configuration or clean up its temporary connector secret"
+            ) from cleanup_exc
+        raise SystemExit(f"Could not save {provider_name} configuration") from exc
 
     broker.sources[account_id] = source
     old_secret_name = (previous or {}).get("secret_name")
