@@ -1,7 +1,7 @@
 # Agent Autofill
 
 <p align="center">
-  <strong>Let AI agents log in &amp; read 2FA codes without ever seeing your password or OTP.</strong>
+  <strong>Chrome Autofill for AI agents</strong> &mdash; safely remember &amp; fill logins, forms, and 2FA codes without ever showing your password or OTP to the model.
 </p>
 
 <p align="center">

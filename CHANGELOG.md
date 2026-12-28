@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.8
+
+- Repositioned as "Chrome Autofill for AI agents": new PyPI and README hero with a 10s split-screen demo GIF, a 30s demo video, a standalone `pipx run agent-autofill init` / `uvx agent-autofill demo` quickstart, and a Playwright MCP / OpenCLI setup guide.
+- Added a one-time, interactive-only GitHub Star hint on stderr after the first verified zero-plaintext login or OTP; it never touches stdout or MCP JSON-RPC and never repeats.
+
 ## 0.3.7
 
 - Fixed macOS Keychain `OSStatus -25293` authentication failures and repeated
