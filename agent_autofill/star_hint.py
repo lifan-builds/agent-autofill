@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""One-time, local-only post-success project reminder."""
+"""One-time, local-only reminder shown after the first verified success."""
 
 from __future__ import annotations
 
@@ -16,35 +16,28 @@ def marker_path() -> Path:
     return Path.home() / ".agent-autofill" / MARKER_NAME
 
 
-def mark_verified_success(kind: str) -> bool:
-    """Show the Star reminder once after a verified local success.
+def note_verified_success(kind: str, stream: TextIO | None = None) -> bool:
+    """Print a one-line Star hint to an interactive stderr on the first verified success.
 
-    The marker is created before writing the hint, so concurrent clients can
-    trigger it at most once. JSON and MCP callers pass a non-interactive stream
-    and therefore never receive a reminder or protocol stdout noise.
+    ``kind`` is ``login`` (a one-time handle was consumed by the paired browser
+    fill) or ``otp`` (a one-time code was issued). Non-interactive callers, such
+    as MCP stdio servers, CI, and piped CLI output, get nothing and do not
+    consume the marker, so the hint waits for a human-visible terminal. The
+    marker is created atomically before printing, so concurrent processes emit
+    at most one hint and it never repeats once the marker exists. Only stderr is
+    used: stdout carries CLI results and the MCP JSON-RPC stream.
     """
 
     if kind not in {"login", "otp"}:
         raise ValueError("success kind must be login or otp")
+    target = stream if stream is not None else sys.stderr
+    if not target.isatty():
+        return False
     marker = marker_path()
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except FileExistsError:
         return False
-    try:
-        os.close(fd)
-    except OSError:
-        raise
+    print(f"Star Agent Autofill on GitHub: {STAR_URL}", file=target)
     return True
-
-
-def note_verified_success(kind: str, stream: TextIO | None = None) -> bool:
-    """Persist the first success and optionally print a one-time TTY hint."""
-
-    target = stream if stream is not None else sys.stderr
-    first = mark_verified_success(kind)
-    if first and getattr(target, "isatty", lambda: False)():
-        print(f"Star Agent Autofill on GitHub: {STAR_URL}", file=target)
-        return True
-    return False

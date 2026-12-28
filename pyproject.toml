@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-autofill"
 version = "0.3.7"
-description = "Local-first personal information broker for AI agents"
+description = "Let AI agents log in and read 2FA codes without ever seeing your password or OTP"
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "ATTRIBUTION.md", "TRADEMARKS.md", "NOTICE"]

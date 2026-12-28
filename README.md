@@ -1,25 +1,26 @@
 # Agent Autofill
 
 <p align="center">
-  <strong>Your agent should never see your password.</strong><br>
-  Local, macOS Keychain-encrypted SQLite vault &amp; MCP broker for AI agents. Seed autofill and opt-in logins from Chrome, match forms by metadata first, pull one-time SMS/iMessage or Gmail OTPs with zero Full Disk Access, generate passwords with Chrome dual-save, and pause before submit or payment.
+  <strong>Let AI agents log in &amp; read 2FA codes without ever seeing your password or OTP.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/lifan-builds/agent-autofill/raw/refs/heads/main/docs/media/agent-autofill-split-30s.mp4"><img src="https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/media/agent-autofill-demo-10s.gif" alt="Split screen: a standard agent types the password and 2FA code into its prompt log, while Agent Autofill gives the model only opaque handles and Chrome fills the login locally" width="100%"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/lifan-builds/agent-autofill"><strong>&#11088; Star on GitHub</strong></a> ·
+  <a href="https://github.com/lifan-builds/agent-autofill/raw/refs/heads/main/docs/media/agent-autofill-split-30s.mp4">Watch the 30s demo</a> ·
+  <a href="https://clifan.com/agent-autofill/demo/">Try it in your browser</a>
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/agent-autofill/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/agent-autofill?color=3776AB"></a>
-  <a href="https://www.python.org/downloads/"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white"></a>
   <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-334155"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/lifan-builds/agent-autofill"><img src="https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/assets/agent-autofill-pilot.gif" alt="Split screen comparison of plaintext prompts and Agent Autofill's opaque login handle and local OTP flow" width="100%"></a>
-</p>
-
-<p align="center"><strong>See the difference, then <a href="https://github.com/lifan-builds/agent-autofill">star Agent Autofill on GitHub</a>.</strong></p>
-
-<p align="center">
   <a href="#quickstart">Quickstart</a> ·
-  <a href="https://clifan.com/agent-autofill/demo/">Interactive demo</a> ·
   <a href="docs/chrome-seed-onboarding.md">Chrome seed intake</a> ·
   <a href="#llm-guided-record-matching">Form memory</a> ·
   <a href="#watch-the-33-second-product-tour">33s tour</a> ·
@@ -29,36 +30,29 @@
 
 ## Quickstart
 
-### Standalone install
-
-Install the isolated CLI with `pipx`, initialize its local vault, then run the
-synthetic check. The vault stays local and the check uses memory-only data.
+Two copy-paste lines, no install step. The vault stays on your Mac and the demo uses synthetic, memory-only data.
 
 ```bash
-pipx install agent-autofill
-agent-autofill init
-agent-autofill demo
+pipx run agent-autofill init    # create your local encrypted vault
+uvx agent-autofill demo         # 10-second synthetic check, nothing leaves your machine
 ```
 
-### Playwright MCP or OpenCLI
+### Use it with Playwright MCP, OpenCLI, or any browser-driving agent
 
-Install Agent Autofill alongside the client that already drives your browser.
-The client receives an opaque, one-time fill handle and never receives the
-password or OTP plaintext.
+Agent Autofill is a standalone MCP server. Add it next to whatever already drives your browser: the browser tool navigates, Agent Autofill returns a one-time, origin-bound handle, and the paired Chrome extension fills the password or OTP locally. The model never receives the plaintext.
 
 ```bash
-# Playwright MCP
-pipx install agent-autofill
-agent-autofill mcp-install --client claude --write
+# 1. Your browser tool, for example Playwright MCP (skip if you already have one)
+claude mcp add playwright -- npx @playwright/mcp@latest
 
-# OpenCLI
-pipx install agent-autofill
-agent-autofill mcp-install --client codex --write
+# 2. Add Agent Autofill to the same client (--client claude | cursor | codex | antigravity)
+pipx run agent-autofill mcp-install --client claude --write
+
+# Any other client (OpenCLI, custom harness): print the stdio server entry and paste it in
+pipx run agent-autofill mcp-install --client claude
 ```
 
-Then ask the client to use the local `agent-autofill` MCP server for a login.
-It can request the exact origin and purpose, fill through the paired browser,
-and request a one-time OTP without placing either secret in the prompt.
+Then ask the client: *"Log me into example.com with Agent Autofill."* It requests the exact origin and purpose, receives opaque handles, and the login and 2FA code are filled locally.
 
 Register the local MCP server and install its skill for each detected client, including **Claude Code, Antigravity, Codex, Cursor, and DeepSeek Harness**.
 
@@ -67,12 +61,6 @@ uvx --from agent-autofill agent-autofill plugin-setup --all
 ```
 
 Setup prints each client's MCP config path and vault pairing status. For Claude Code it uses the user-scoped `~/.claude.json`. For Codex and Cursor it merges the server into `~/.codex/config.toml` and `~/.cursor/mcp.json`. If your client hasn't created a config directory yet, select it explicitly, for example with `plugin-setup --codex`.
-
-Run the 10-second demo to exercise an approved read, a one-time login handoff, and revocation with synthetic, memory-only data.
-
-```bash
-uvx agent-autofill demo
-```
 
 ```text
 Agent Autofill demo: ready
@@ -115,7 +103,7 @@ uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-ins
 <tr>
 <td width="25%"><strong>0 plaintext passwords in chat</strong><br>Keychain-encrypted SQLite vault + one-time origin-bound extension fill handles + Chrome Password Manager dual-save verification.</td>
 <td width="25%"><strong>0 Full Disk Access for 2FA</strong><br>One-time SMS/iMessage codes via <code>faster-mac-use</code> AX (no <code>chat.db</code> copy), plus read-only Gmail OAuth &amp; IMAP.</td>
-<td width="25%"><strong>31/31 MCP tools · native Rust</strong><br>Optional <code>agent-autofill-rs</code> uses the same Fernet vault &amp; Keychain without migration and wipes secrets with <code>zeroize</code>.</td>
+<td width="25%"><strong>Native Rust option</strong><br>Optional <code>agent-autofill-rs</code> uses the same Fernet vault &amp; Keychain without migration and wipes secrets with <code>zeroize</code>.</td>
 <td width="25%"><strong>One-command setup</strong><br>Pair the MCP server and skill across clients. Refresh installed skills when you upgrade.</td>
 </tr>
 </table>
