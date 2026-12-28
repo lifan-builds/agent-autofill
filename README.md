@@ -1,18 +1,18 @@
 # Agent Autofill
 
 <p align="center">
-  <strong>Stop pasting passwords, addresses, and 2FA codes into AI chats.</strong><br>
+  <strong>Your agent should never see your password.</strong><br>
   Local, macOS Keychain-encrypted SQLite vault &amp; MCP broker for AI agents. Seed autofill and opt-in logins from Chrome, match forms by metadata first, pull one-time SMS/iMessage or Gmail OTPs with zero Full Disk Access, generate passwords with Chrome dual-save, and pause before submit or payment.
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/agent-autofill/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/agent-autofill?color=3776AB"></a>
-  <a href="https://www.skills.sh/lifan-builds/agent-autofill"><img alt="skills.sh" src="https://skills.sh/b/lifan-builds/agent-autofill"></a>
-  <a href="https://glama.ai/mcp/servers/lifan-builds/agent-autofill"><img alt="lifan-builds/agent-autofill MCP server" src="https://glama.ai/mcp/servers/lifan-builds/agent-autofill/badges/score.svg"></a>
   <a href="https://www.python.org/downloads/"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white"></a>
-  <a href="https://modelcontextprotocol.io/"><img alt="MCP local stdio" src="https://img.shields.io/badge/MCP-31%20tools%20stdio-6E56CF"></a>
-  <img alt="macOS first" src="https://img.shields.io/badge/platform-macOS%20first-111827">
   <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-334155"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/lifan-builds/agent-autofill"><img src="https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/assets/agent-autofill-pilot.gif" alt="Split screen comparison of plaintext prompts and Agent Autofill's opaque login handle and local OTP flow" width="100%"></a>
 </p>
 
 <p align="center">
@@ -26,6 +26,37 @@
 </p>
 
 ## Quickstart
+
+### Standalone install
+
+Install the isolated CLI with `pipx`, initialize its local vault, then run the
+synthetic check. The vault stays local and the check uses memory-only data.
+
+```bash
+pipx install agent-autofill
+agent-autofill init
+agent-autofill demo
+```
+
+### Playwright MCP or OpenCLI
+
+Install Agent Autofill alongside the client that already drives your browser.
+The client receives an opaque, one-time fill handle and never receives the
+password or OTP plaintext.
+
+```bash
+# Playwright MCP
+pipx install agent-autofill
+agent-autofill mcp-install --client claude --write
+
+# OpenCLI
+pipx install agent-autofill
+agent-autofill mcp-install --client codex --write
+```
+
+Then ask the client to use the local `agent-autofill` MCP server for a login.
+It can request the exact origin and purpose, fill through the paired browser,
+and request a one-time OTP without placing either secret in the prompt.
 
 Register the local MCP server and install its skill for each detected client, including **Claude Code, Antigravity, Codex, Cursor, and DeepSeek Harness**.
 

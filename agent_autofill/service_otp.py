@@ -33,6 +33,7 @@ from .service_scope import (
     _registrable_domain,
 )
 from .storage import Store
+from .star_hint import note_verified_success
 
 _OTP_ORIGIN_POLICIES = {"target-origin", "mailbox-read"}
 
@@ -930,7 +931,9 @@ class _OtpMixin:
             },
         )
         if delivery == "fmu":
+            note_verified_success("otp")
             return self.handles.issue(_normalize_origin(target_origin), {"code": code})
+        note_verified_success("otp")
         return {
             "code": code,
             "provenance": {
@@ -1273,7 +1276,9 @@ class _OtpMixin:
             },
         )
         if delivery == "fmu":
+            note_verified_success("otp")
             return self.handles.issue(_normalize_origin(target_origin), {"code": code})
+        note_verified_success("otp")
         return {
             "code": code,
             "provenance": {

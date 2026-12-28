@@ -606,6 +606,9 @@ class _CredentialMixin:
         _credential_scope_allowed(item, target, purpose, trusted_local=self._is_trusted_local(agent_id))
         code = generate_totp(item["totp_uri"])
         self.store.audit(agent_id, "credential.totp", cid, now_iso(), {"target_origin": target})
+        from .star_hint import note_verified_success
+
+        note_verified_success("otp")
         if delivery == "fmu":
             return self.handles.issue(target, {"code": code})
         return {"code": code, "provenance": {"source": "totp"}}
@@ -1351,4 +1354,9 @@ class _CredentialMixin:
         if item.get("dual_save_chrome") is True:
             result["dual_save_chrome"] = True
             result["label"] = credential.get("name", item["credential_id"])
+        # The paired loopback fill has consumed the one-time handle and is the
+        # broker's verified zero-plaintext login boundary.
+        from .star_hint import note_verified_success
+
+        note_verified_success("login")
         return result

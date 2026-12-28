@@ -591,7 +591,6 @@ def _cmd_mcp_install(_parser_obj: argparse.ArgumentParser, args: argparse.Namesp
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Could not merge MCP config: {target_path}") from exc
     print(json.dumps(result, indent=2))
-    _print_tty_star_hint(sys.stderr)
     return 0
 
 
@@ -635,7 +634,6 @@ def _cmd_demo(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) ->
             print(f"Passed: {step['step']}")
         print(demo["scope"])
         _print_next("agent-autofill start")
-        _print_tty_star_hint()
     return 0
 
 
