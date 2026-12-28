@@ -15,6 +15,8 @@
   <a href="https://github.com/lifan-builds/agent-autofill"><img src="https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/assets/agent-autofill-pilot.gif" alt="Split screen comparison of plaintext prompts and Agent Autofill's opaque login handle and local OTP flow" width="100%"></a>
 </p>
 
+<p align="center"><strong>See the difference, then <a href="https://github.com/lifan-builds/agent-autofill">star Agent Autofill on GitHub</a>.</strong></p>
+
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="https://clifan.com/agent-autofill/demo/">Interactive demo</a> ·
