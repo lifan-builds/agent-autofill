@@ -211,8 +211,9 @@ __all__ = [
 
 
 class Broker(_OtpMixin, _FinancialMixin, _CredentialMixin, _ScopeMixin):
-    def __init__(self, store: Store | None = None):
+    def __init__(self, store: Store | None = None, *, emit_star_hint: bool = True):
         self.store = store or Store()
+        self._emit_star_hint = emit_star_hint
         self.handles = Handles()
         self._form_cache = FormCache()
         self.email: dict[str, list[EmailMessage]] = {}

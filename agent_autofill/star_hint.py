@@ -32,13 +32,26 @@ def note_verified_success(kind: str, stream: TextIO | None = None) -> bool:
     if kind not in {"login", "otp"}:
         raise ValueError("success kind must be login or otp")
     target = stream if stream is not None else sys.stderr
-    if not target.isatty():
+    isatty = getattr(target, "isatty", None)
+    if target is None or getattr(target, "closed", False) or not callable(isatty):
+        return False
+    try:
+        if not isatty():
+            return False
+    except (OSError, ValueError):
         return False
     marker = marker_path()
-    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    except FileExistsError:
+        if marker.parent.is_symlink():
+            return False
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if marker.parent.is_symlink():
+            return False
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if os.name != "nt":
+            flags |= os.O_NOFOLLOW
+        os.close(os.open(marker, flags, 0o600))
+        print(f"Star Agent Autofill on GitHub: {STAR_URL}", file=target)
+    except (OSError, ValueError):
         return False
-    print(f"Star Agent Autofill on GitHub: {STAR_URL}", file=target)
     return True

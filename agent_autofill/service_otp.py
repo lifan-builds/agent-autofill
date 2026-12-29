@@ -504,6 +504,7 @@ class _OtpMixin:
     if TYPE_CHECKING:
         handles: Handles
         store: Store
+        _emit_star_hint: bool
         email: dict[str, list[EmailMessage]]
         texts: list[TextMessage]
         email_adapters: dict[str, object]
@@ -930,19 +931,22 @@ class _OtpMixin:
                 "origin_policy": origin_policy,
             },
         )
-        if delivery == "fmu":
+        result = (
+            self.handles.issue(_normalize_origin(target_origin), {"code": code})
+            if delivery == "fmu"
+            else {
+                "code": code,
+                "provenance": {
+                    "source": "email",
+                    "account_id": account_id,
+                    "message_id": m.message_id,
+                    "received_at": m.received_at,
+                },
+            }
+        )
+        if self._emit_star_hint:
             note_verified_success("otp")
-            return self.handles.issue(_normalize_origin(target_origin), {"code": code})
-        note_verified_success("otp")
-        return {
-            "code": code,
-            "provenance": {
-                "source": "email",
-                "account_id": account_id,
-                "message_id": m.message_id,
-                "received_at": m.received_at,
-            },
-        }
+        return result
 
     def request_auth_code_for_recipient(
         self,
@@ -1275,20 +1279,23 @@ class _OtpMixin:
                 "origin_policy": policy,
             },
         )
-        if delivery == "fmu":
+        result = (
+            self.handles.issue(_normalize_origin(target_origin), {"code": code})
+            if delivery == "fmu"
+            else {
+                "code": code,
+                "provenance": {
+                    "source": "messages",
+                    "source_id": resolved_source_id,
+                    "conversation_id": m.conversation_id,
+                    "message_id": m.message_id,
+                    "received_at": m.sent_at,
+                },
+            }
+        )
+        if self._emit_star_hint:
             note_verified_success("otp")
-            return self.handles.issue(_normalize_origin(target_origin), {"code": code})
-        note_verified_success("otp")
-        return {
-            "code": code,
-            "provenance": {
-                "source": "messages",
-                "source_id": resolved_source_id,
-                "conversation_id": m.conversation_id,
-                "message_id": m.message_id,
-                "received_at": m.sent_at,
-            },
-        }
+        return result
 
     def search_messages(self, agent_id, conversation_scope, query, limit=20):
         if not isinstance(conversation_scope, str) or not conversation_scope.strip():

@@ -298,6 +298,4 @@ def run_plugin_setup_args(
         sys.stdout.write(f"- {action}: {path}\n")
     for note in notes:
         sys.stdout.write(f"Note: {note}\n")
-    if not args.dry_run and getattr(sys.stdout, "isatty", lambda: False)():
-        sys.stdout.write("Star on GitHub: https://github.com/lifan-builds/agent-autofill\n")
     return int(registration_failed)

@@ -1546,12 +1546,27 @@ def test_messages_add_and_messages_test_verify_readonly_access(
 
 def test_demo_does_not_emit_star_hint_before_verified_success(monkeypatch, capsys):
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(cli.sys.stderr, "isatty", lambda: False)
     assert cli.main(["demo"]) == 0
-    assert "Star on GitHub:" not in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "Star on GitHub:" not in captured.out
+    assert "Star Agent Autofill" not in captured.out + captured.err
 
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stderr, "isatty", lambda: True)
+    assert cli.main(["demo"]) == 0
+    captured = capsys.readouterr()
+    assert "Star on GitHub:" not in captured.out + captured.err
+    assert "Star Agent Autofill" not in captured.out + captured.err
+    from agent_autofill import star_hint
+
+    assert not star_hint.marker_path().exists()
+
     assert cli.main(["demo", "--json"]) == 0
-    assert "Star on GitHub:" not in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "Star on GitHub:" not in captured.out + captured.err
+    assert "Star Agent Autofill" not in captured.out + captured.err
+    assert not star_hint.marker_path().exists()
 
 
 def test_cli_password_generate_stores_encrypted_credential_without_printing_plaintext(

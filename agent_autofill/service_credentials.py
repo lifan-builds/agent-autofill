@@ -37,6 +37,7 @@ from .service_scope import (
     _scope_purposes,
     _sso_subdomain_rank,
 )
+from .star_hint import note_verified_success
 from .storage import Store
 from .totp import generate_totp, parse_totp
 
@@ -192,6 +193,7 @@ class _CredentialMixin:
     if TYPE_CHECKING:
         handles: Handles
         store: Store
+        _emit_star_hint: bool
 
         def _authorized(
             self, agent_id, operation, resource, origin=None, purpose=None
@@ -606,12 +608,14 @@ class _CredentialMixin:
         _credential_scope_allowed(item, target, purpose, trusted_local=self._is_trusted_local(agent_id))
         code = generate_totp(item["totp_uri"])
         self.store.audit(agent_id, "credential.totp", cid, now_iso(), {"target_origin": target})
-        from .star_hint import note_verified_success
-
-        note_verified_success("otp")
-        if delivery == "fmu":
-            return self.handles.issue(target, {"code": code})
-        return {"code": code, "provenance": {"source": "totp"}}
+        result = (
+            self.handles.issue(target, {"code": code})
+            if delivery == "fmu"
+            else {"code": code, "provenance": {"source": "totp"}}
+        )
+        if self._emit_star_hint:
+            note_verified_success("otp")
+        return result
 
     def request_credential(
         self,
@@ -1356,7 +1360,6 @@ class _CredentialMixin:
             result["label"] = credential.get("name", item["credential_id"])
         # The paired loopback fill has consumed the one-time handle and is the
         # broker's verified zero-plaintext login boundary.
-        from .star_hint import note_verified_success
-
-        note_verified_success("login")
+        if self._emit_star_hint:
+            note_verified_success("login")
         return result

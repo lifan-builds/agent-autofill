@@ -16,11 +16,16 @@ from agent_autofill.plugin_setup import SKILL_NAMES
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_plugin_setup_antigravity_and_dsh_idempotent(tmp_path: Path, capsys) -> None:
+def test_plugin_setup_antigravity_and_dsh_idempotent(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
     rc = cli.main(["plugin-setup", "--antigravity", "--dsh", "--home", str(tmp_path)])
     assert rc == 0
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
+    out = captured.out
     assert "agent-autofill-plugin-setup mode=applied" in out
+    assert "Star on GitHub:" not in out + captured.err
+    assert "Star Agent Autofill" not in out + captured.err
 
     plugin_dir = tmp_path / ".gemini" / "config" / "plugins" / "agent-autofill"
     assert (plugin_dir / "plugin.json").is_file()

@@ -113,12 +113,6 @@ def _print_next(message: str) -> None:
     print(f"Next: {message}")
 
 
-def _print_tty_star_hint(stream: Any = None) -> None:
-    target = sys.stdout if stream is None else stream
-    if getattr(target, "isatty", lambda: False)():
-        print("Star on GitHub: https://github.com/lifan-builds/agent-autofill", file=target)
-
-
 def _print_update_result(result: dict[str, Any]) -> None:
     if result.get("check_only"):
         current = result.get("current_version", "unknown")
@@ -209,7 +203,7 @@ def _demo_snapshot() -> dict[str, object]:
 
     demo_store = Store(":memory:", key=b"d" * 32)
     try:
-        demo_broker = Broker(demo_store)
+        demo_broker = Broker(demo_store, emit_star_hint=False)
         demo_broker.put_profile(
             "display_name",
             "identity",
@@ -1517,7 +1511,6 @@ def _cmd_setup(broker: Broker, args: argparse.Namespace) -> int:
         _print_next(
             f"agent-autofill --db {args.db} status; open `inbox-web` for a visual inventory"
         )
-    _print_tty_star_hint()
     return 0
 
 
