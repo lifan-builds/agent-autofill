@@ -327,10 +327,12 @@ def _store(path: str, keyring: KeyringProvider | None = None) -> Store:
     )
 
 
+def _effective_db_path(path: str) -> Path:
+    return default_database_path(None if path == "agent-autofill.sqlite3" else path)
+
+
 def _broker(path: str) -> Broker:
-    effective_path = default_database_path(
-        None if path == "agent-autofill.sqlite3" else path
-    )
+    effective_path = _effective_db_path(path)
     keyring = KeyringProvider()
     broker = Broker(_store(str(effective_path), keyring))
     setattr(broker, "_keyring_provider", keyring)  # noqa: B010 - CLI-only diagnostic hook
@@ -648,7 +650,7 @@ def _cmd_email_test_thunderbird(_parser_obj: argparse.ArgumentParser, args: argp
 
 
 def _cmd_init(broker: Broker, args: argparse.Namespace) -> int:
-    db_abs = str(Path(args.db).absolute())
+    db_abs = str(_effective_db_path(args.db))
     snapshot = _status_snapshot(broker)
     onboarding = cast(list[dict[str, Any]], snapshot["onboarding"])
     if getattr(args, "json", False):
@@ -1738,14 +1740,15 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     try:
         broker = _broker(args.db)
     except RuntimeError as exc:
+        effective_db = _effective_db_path(args.db)
         if args.command == "init":
-            snapshot = _startup_failure_snapshot(exc, db_path=args.db)
+            snapshot = _startup_failure_snapshot(exc, db_path=effective_db)
             onboarding = cast(list[dict[str, Any]], snapshot["onboarding"])
             if getattr(args, "json", False):
                 print(
                     json.dumps(
                         {
-                            "database": str(Path(args.db).absolute()),
+                            "database": str(effective_db),
                             "status": snapshot["status"],
                             "next_action": snapshot["next_action"],
                             "keychain": snapshot["keychain"],
@@ -1761,7 +1764,7 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
                 _print_onboarding_checklist(onboarding)
             return 1
         if args.command in {"quickstart", "status", "doctor"}:
-            snapshot = _startup_failure_snapshot(exc, db_path=args.db)
+            snapshot = _startup_failure_snapshot(exc, db_path=effective_db)
             _print_status(
                 snapshot,
                 "Agent Autofill doctor" if args.command == "doctor" else "Agent Autofill quickstart",

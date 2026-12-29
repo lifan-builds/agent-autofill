@@ -1661,18 +1661,18 @@ def test_init_and_doctor_show_three_step_mac_onboarding_and_pairing(monkeypatch,
         lambda: {
             "chrome_profiles": 1,
             "chrome_status": "available",
-            "messages_status": "needs-action",
+            "messages_status": "app-not-running",
             "messages_permission_state": "needs_action",
             "messages_probe": {
                 "state": "needs_action",
-                "messages_status": "needs-action",
-                "summary": "Messages.app Accessibility not granted",
-                "next_action": "Open System Settings > Privacy & Security > Accessibility and allow Messages.app access",
+                "messages_status": "app-not-running",
+                "summary": "Accessibility is ready, but Messages.app is not running",
+                "next_action": "Open the Messages app on this Mac and run 'agent-autofill messages-test'",
             },
         },
     )
 
-    # 1. `init` TTY output shows all 3 steps with not-paired status.
+    # 1. `init` TTY output shows all 3 steps with not-paired status and preserves probe diagnosis.
     assert cli.main(["--db", str(db_file), "init"]) == 0
     tty_out = capsys.readouterr().out
     assert "Initialized encrypted broker database at" in tty_out
@@ -1681,7 +1681,9 @@ def test_init_and_doctor_show_three_step_mac_onboarding_and_pairing(monkeypatch,
     assert "2. Chrome Extension Pairing [not-paired]" in tty_out
     assert "3. 2FA Sources [needs-action]" in tty_out
     assert "no Full Disk Access required" in tty_out
+    assert "Open the Messages app on this Mac" in tty_out
     assert "email-add-gmail" in tty_out
+    assert "--client-secrets" in tty_out
 
     # 2. `pair-browser` verifies the pairing handshake cleanly.
     ext_id = "b" * 32
@@ -1694,19 +1696,41 @@ def test_init_and_doctor_show_three_step_mac_onboarding_and_pairing(monkeypatch,
     pair_out = capsys.readouterr().out
     assert "paired and verified for agent 'codex'" in pair_out
 
-    # 3. Connect Gmail + confirm `init --json` and `doctor --json` reflect paired + Gmail connected.
+    # 3. Connect Gmail + realistic probe_messages_ax_status() ready payload ("messages_status": "available").
     broker.store.put("connection", "personal", {"source_id": "personal", "kind": "gmail"})
     broker.add_source("personal", "email", "Personal Gmail")
+    monkeypatch.setattr(
+        status_mod,
+        "_local_source_snapshot",
+        lambda: {
+            "chrome_profiles": 1,
+            "chrome_status": "available",
+            "messages_status": "available",
+            "messages_permission_state": "ready",
+            "messages_probe": {
+                "state": "ready",
+                "messages_status": "available",
+                "summary": "Messages.app and zero-FDA faster-mac-use Accessibility are ready",
+                "next_action": "",
+            },
+        },
+    )
     assert cli.main(["--db", str(db_file), "init", "--json"]) == 0
     init_payload = json.loads(capsys.readouterr().out)
     assert init_payload["onboarding"][1]["state"] == "paired"
     assert init_payload["onboarding"][1]["paired"] is True
-    assert init_payload["onboarding"][2]["sources"]["gmail"] == "connected"
-    assert init_payload["onboarding"][2]["sources"]["full_disk_access_required"] is False
+    assert init_payload["onboarding"][2]["state"] == "ready"
+    assert init_payload["onboarding"][2]["sources"] == {
+        "messages_accessibility": "ready",
+        "gmail": "connected",
+        "full_disk_access_required": False,
+    }
 
     assert cli.main(["--db", str(db_file), "doctor", "--json"]) == 0
     doctor_payload = json.loads(capsys.readouterr().out)
     assert doctor_payload["onboarding"][1]["state"] == "paired"
+    assert doctor_payload["onboarding"][2]["state"] == "ready"
+    assert doctor_payload["onboarding"][2]["sources"]["messages_accessibility"] == "ready"
     assert doctor_payload["onboarding"][2]["sources"]["gmail"] == "connected"
     # Verify verifier hash / pairing secret never leaks into JSON output.
     raw_doctor = json.dumps(doctor_payload)
@@ -1715,6 +1739,46 @@ def test_init_and_doctor_show_three_step_mac_onboarding_and_pairing(monkeypatch,
 
     # Pair helper still works cleanly when invoked directly.
     pair_browser(broker, "codex", "c" * 32, "e" * 64)
+
+
+def test_init_without_explicit_db_reports_default_home_database_path(monkeypatch, capsys, tmp_path):
+    from agent_autofill import status as status_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    expected_db = str((tmp_path / ".agent-autofill.sqlite3").absolute())
+
+    broker = _broker()
+    monkeypatch.setattr(cli, "_broker", lambda _path: broker)
+    monkeypatch.setattr(
+        status_mod,
+        "_local_source_snapshot",
+        lambda: {
+            "chrome_profiles": 0,
+            "chrome_status": "not-found",
+            "messages_status": "unsupported",
+            "messages_permission_state": "unsupported",
+            "messages_probe": {
+                "state": "unsupported",
+                "messages_status": "unsupported",
+                "summary": "Mac Messages 2FA requires macOS",
+                "next_action": "",
+            },
+        },
+    )
+
+    assert cli.main(["init", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["database"] == expected_db
+
+    def fail_open(_path):
+        raise RuntimeError("Login Keychain is locked")
+
+    monkeypatch.setattr(cli, "_broker", fail_open)
+    assert cli.main(["init", "--json"]) == 1
+    failed_payload = json.loads(capsys.readouterr().out)
+    assert failed_payload["database"] == expected_db
 
 
 def test_init_reports_actionable_keychain_fix_on_startup_failure(monkeypatch, capsys, tmp_path):

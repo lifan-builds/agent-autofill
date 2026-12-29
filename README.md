@@ -33,8 +33,8 @@
 Two copy-paste lines, no install step. The vault stays on your Mac and the demo uses synthetic, memory-only data.
 
 ```bash
-pipx run agent-autofill init    # create your local encrypted vault
-uvx agent-autofill demo         # 10-second synthetic check, nothing leaves your machine
+uvx agent-autofill init    # create your local encrypted vault
+uvx agent-autofill demo    # 10-second synthetic check, nothing leaves your machine
 ```
 
 ### Use it with Playwright MCP, OpenCLI, or any browser-driving agent
@@ -45,11 +45,15 @@ Agent Autofill is a standalone MCP server. Add it next to whatever already drive
 # 1. Your browser tool, for example Playwright MCP (skip if you already have one)
 claude mcp add playwright -- npx @playwright/mcp@latest
 
-# 2. Add Agent Autofill to the same client (--client claude | cursor | codex | antigravity)
-pipx run agent-autofill mcp-install --client claude --write
+# 2. Register Agent Autofill with zero-install uvx (--claude | --cursor | --codex | --antigravity)
+uvx --from agent-autofill agent-autofill plugin-setup --claude
+
+# Or install persistently so `agent-autofill-server` is on PATH, then use `mcp-install`:
+pipx install agent-autofill
+agent-autofill mcp-install --client claude --write
 
 # Any other client (OpenCLI, custom harness): print the stdio server entry and paste it in
-pipx run agent-autofill mcp-install --client claude
+agent-autofill mcp-install --client claude
 ```
 
 Then ask the client: *"Log me into example.com with Agent Autofill."* It requests the exact origin and purpose, receives opaque handles, and the login and 2FA code are filled locally.

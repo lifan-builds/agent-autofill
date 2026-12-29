@@ -407,27 +407,36 @@ def _onboarding_steps(
     local_sources: dict[str, Any],
     mail_ready: int = 0,
 ) -> list[dict[str, Any]]:
-    """Return the three concise macOS first-run checks shown by ``init`` and ``doctor``."""
+    """Return the three concise first-run checks shown by ``init`` and ``doctor``."""
 
     gmail_connected, other_mail_connected = _mail_connection_flags(broker)
     if mail_ready > 0 and not gmail_connected:
         other_mail_connected = True
     messages_probe = local_sources.get("messages_probe")
+    probe_state = (
+        str(messages_probe.get("state", ""))
+        if isinstance(messages_probe, dict)
+        else str(local_sources.get("messages_permission_state", ""))
+    )
+    messages_status = (
+        str(messages_probe.get("messages_status", ""))
+        if isinstance(messages_probe, dict)
+        else str(local_sources.get("messages_status", ""))
+    )
     messages_next_action = (
         str(messages_probe.get("next_action", ""))
         if isinstance(messages_probe, dict)
         else ""
     )
-    if "Accessibility" not in messages_next_action:
-        messages_next_action = (
-            "open System Settings > Privacy & Security > Accessibility, allow Messages.app access, "
-            "and run `agent-autofill messages-test`"
-        )
+    messages_ready = probe_state == "ready" or messages_status in {"available", "ready"}
+    messages_unsupported = probe_state == "unsupported" or messages_status == "unsupported"
     return build_mac_onboarding_steps(
         keychain_ready=keychain.get("status") == "ready",
         keychain_next_action=str(keychain.get("next_action", "")),
         browser_pairings=active_browser_pairings(broker) if broker is not None else [],
-        messages_ready=local_sources.get("messages_status") == "ready",
+        messages_ready=messages_ready,
+        messages_status=messages_status,
+        messages_unsupported=messages_unsupported,
         messages_next_action=messages_next_action,
         gmail_connected=gmail_connected,
         other_mail_connected=other_mail_connected,

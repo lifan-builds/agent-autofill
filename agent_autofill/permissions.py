@@ -813,26 +813,37 @@ def build_mac_onboarding_steps(
     keychain_next_action: str = "",
     browser_pairings: list[dict[str, str]] | None = None,
     messages_ready: bool = False,
+    messages_status: str = "",
+    messages_unsupported: bool = False,
     messages_next_action: str = "",
     gmail_connected: bool = False,
     other_mail_connected: bool = False,
     extension_hint: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Build the concise 3-step Mac first-time guided onboarding checklist."""
+    """Build the concise 3-step first-time guided onboarding checklist."""
 
     from .cli_parser import extension_install_hint
 
     pairings = browser_pairings or []
     paired = bool(pairings)
+    is_macos = not messages_unsupported and sys.platform == "darwin"
 
     if keychain_ready:
         vault_state = "ready"
-        vault_action = "Vault is encrypted with the macOS Login Keychain."
+        vault_action = (
+            "Vault is encrypted with the macOS Login Keychain."
+            if is_macos
+            else "Vault is encrypted with the OS credential store."
+        )
     else:
         vault_state = "needs-action"
         vault_action = (
             keychain_next_action.strip()
-            or "Unlock the macOS Login Keychain, then rerun `agent-autofill doctor`."
+            or (
+                "Unlock the macOS Login Keychain, then rerun `agent-autofill doctor`."
+                if is_macos
+                else "Unlock the OS credential store, then rerun `agent-autofill doctor`."
+            )
         )
 
     if paired:
@@ -856,32 +867,65 @@ def build_mac_onboarding_steps(
             "with `agent-autofill pair-browser --agent-id <agent> --extension-id <id>`."
         )
 
-    if messages_ready:
+    status_norm = messages_status.strip().lower()
+    if messages_unsupported or status_norm == "unsupported":
+        messages_state = "unsupported"
+        messages_summary = (
+            "Messages.app Accessibility: macOS only (not required on this OS)."
+        )
+    elif messages_ready:
+        messages_state = "ready"
         messages_summary = (
             "Messages.app Accessibility: granted (no Full Disk Access required)."
         )
     else:
+        messages_state = "needs-action"
         msg_fix = (
             messages_next_action.strip()
-            or "open System Settings > Privacy & Security > Accessibility, allow Messages.app access, and run `agent-autofill messages-test`"
+            or (
+                "open System Settings > Privacy & Security > Accessibility, "
+                "allow faster-mac-use (fmu-ax) or your trusted terminal/IDE host, "
+                "keep Messages.app open, and run `agent-autofill messages-test`"
+            )
         ).rstrip(".")
-        messages_summary = (
-            f"Messages.app Accessibility: not granted (no Full Disk Access required) — {msg_fix}."
-        )
+        if status_norm == "app-not-running":
+            messages_summary = (
+                "Messages.app Accessibility: granted, but Messages.app is not running "
+                f"(no Full Disk Access required) — {msg_fix}."
+            )
+        elif status_norm == "paused":
+            messages_summary = (
+                "Messages.app Accessibility: faster-mac-use is paused "
+                f"(no Full Disk Access required) — {msg_fix}."
+            )
+        elif status_norm == "unavailable":
+            messages_summary = (
+                "Messages.app Accessibility: faster-mac-use helper not running "
+                f"(no Full Disk Access required) — {msg_fix}."
+            )
+        else:
+            messages_summary = (
+                "Messages.app Accessibility: not granted "
+                f"(no Full Disk Access required) — {msg_fix}."
+            )
 
     if gmail_connected:
         gmail_summary = "Gmail: connected."
     elif other_mail_connected:
         gmail_summary = (
             "Gmail: not connected (another read-only mail source is connected; "
-            "run `agent-autofill email-add-gmail <account-id> <email>` to add Gmail)."
+            "run `agent-autofill email-add-gmail <account-id> <email> --client-secrets <path>` to add Gmail)."
         )
     else:
         gmail_summary = (
-            "Gmail: not connected — run `agent-autofill email-add-gmail <account-id> <email>`."
+            "Gmail: not connected — run "
+            "`agent-autofill email-add-gmail <account-id> <email> --client-secrets <path>`."
         )
 
-    two_factor_ready = messages_ready and (gmail_connected or other_mail_connected)
+    mail_ready = gmail_connected or other_mail_connected
+    two_factor_ready = (
+        mail_ready if messages_state == "unsupported" else (messages_ready and mail_ready)
+    )
     return [
         {
             "id": "vault",
@@ -904,7 +948,7 @@ def build_mac_onboarding_steps(
             "title": "2FA Sources",
             "state": "ready" if two_factor_ready else "needs-action",
             "sources": {
-                "messages_accessibility": "ready" if messages_ready else "needs-action",
+                "messages_accessibility": messages_state,
                 "gmail": "connected" if gmail_connected else "not-connected",
                 "full_disk_access_required": False,
             },
@@ -1181,7 +1225,7 @@ def build_setup_tasks_snapshot(
                 "disabled": False,
             },
             "secondary_action": None,
-            "cli_command": "agent-autofill email-add-gmail --account-id personal",
+            "cli_command": "agent-autofill email-add-gmail personal <email> --client-secrets <path>",
             "details": {
                 "configured_count": mail_configured,
                 "ready_count": mail_ready,
@@ -1259,10 +1303,9 @@ def build_setup_tasks_snapshot(
         keychain_next_action=str(keychain.get("next_action", "")),
         browser_pairings=pairings,
         messages_ready=messages_task_state == "ready",
-        messages_next_action=(
-            "open System Settings > Privacy & Security > Accessibility, allow Messages.app access, "
-            "and run `agent-autofill messages-test`"
-        ),
+        messages_status=str(messages.get("messages_status", "")),
+        messages_unsupported=messages_task_state == "unsupported",
+        messages_next_action=str(messages.get("next_action", "")),
         gmail_connected=gmail_connected,
         other_mail_connected=other_mail_connected,
     )

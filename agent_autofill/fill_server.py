@@ -121,7 +121,10 @@ def active_browser_pairings(broker: Broker) -> list[dict[str, str]]:
         raw_expiry = item.get("expires_at")
         if not isinstance(raw_expiry, str):
             continue
-        expiry = datetime.fromisoformat(raw_expiry)
+        try:
+            expiry = datetime.fromisoformat(raw_expiry)
+        except ValueError:
+            continue
         if expiry.tzinfo is None:
             expiry = expiry.replace(tzinfo=UTC)
         if expiry <= now:

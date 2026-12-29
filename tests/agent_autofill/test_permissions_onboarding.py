@@ -586,10 +586,29 @@ def test_mac_three_step_onboarding_is_concise_and_actionable():
         "full_disk_access_required": False,
     }
     assert "no Full Disk Access required" in steps[2]["action"]
-    assert "Accessibility" in steps[2]["action"]
+    assert "granted, but Messages.app is not running" in steps[2]["action"]
+    assert "Open Messages.app" in steps[2]["action"]
     assert "email-add-gmail" in steps[2]["action"]
+    assert "--client-secrets" in steps[2]["action"]
 
-    # When vault, pairing, Messages Accessibility, and Gmail are all ready:
+    # When Accessibility is denied (no next_action override), fallback names faster-mac-use, not Messages.app.
+    denied_snapshot = build_setup_tasks_snapshot(
+        db_path="/tmp/nonexistent-test-vault.sqlite3",
+        keychain_probe={"state": "ready", "summary": "Keychain ready", "next_action": ""},
+        messages_probe={
+            "state": "denied",
+            "messages_status": "accessibility-denied",
+            "summary": "Accessibility denied",
+            "next_action": "",
+        },
+        browser_probe={"state": "ready", "summary": "Chrome detected", "next_action": ""},
+        mcp_probe={"state": "ready"},
+    )
+    denied_action = denied_snapshot["onboarding"][2]["action"]
+    assert "faster-mac-use (fmu-ax)" in denied_action
+    assert "allow Messages.app access" not in denied_action
+
+    # When vault, pairing, Messages Accessibility (real probe payload: messages_status="available"), and Gmail are ready:
     broker = Broker(Store(":memory:", key=b"k" * 32))
     broker.create_agent("codex")
     pair_browser(broker, "codex", "a" * 32, "f" * 64)
@@ -600,7 +619,12 @@ def test_mac_three_step_onboarding_is_concise_and_actionable():
         db_path="/tmp/nonexistent-test-vault.sqlite3",
         broker=broker,
         keychain_probe={"state": "ready", "summary": "Keychain ready", "next_action": ""},
-        messages_probe={"state": "ready", "messages_status": "ready", "summary": "Ready", "next_action": ""},
+        messages_probe={
+            "state": "ready",
+            "messages_status": "available",
+            "summary": "Messages.app and zero-FDA faster-mac-use Accessibility are ready",
+            "next_action": "",
+        },
         browser_probe={"state": "ready", "summary": "Chrome detected", "next_action": ""},
         mcp_probe={"state": "ready"},
     )
@@ -616,13 +640,34 @@ def test_mac_three_step_onboarding_is_concise_and_actionable():
         "full_disk_access_required": False,
     }
 
+    # On non-macOS (Messages unsupported), Gmail alone marks Step 3 ready.
+    non_mac_snapshot = build_setup_tasks_snapshot(
+        db_path="/tmp/nonexistent-test-vault.sqlite3",
+        broker=broker,
+        keychain_probe={"state": "ready", "summary": "Keychain ready", "next_action": ""},
+        messages_probe={
+            "state": "unsupported",
+            "messages_status": "unsupported",
+            "summary": "Mac Messages 2FA requires macOS",
+            "next_action": "",
+        },
+        browser_probe={"state": "ready", "summary": "Chrome detected", "next_action": ""},
+        mcp_probe={"state": "ready"},
+    )
+    assert non_mac_snapshot["onboarding"][2]["state"] == "ready"
+    assert non_mac_snapshot["onboarding"][2]["sources"] == {
+        "messages_accessibility": "unsupported",
+        "gmail": "connected",
+        "full_disk_access_required": False,
+    }
+
     # Revoking the paired agent drops pairing status back to not-paired.
     broker.revoke_agent("codex")
     revoked_snapshot = build_setup_tasks_snapshot(
         db_path="/tmp/nonexistent-test-vault.sqlite3",
         broker=broker,
         keychain_probe={"state": "ready", "summary": "Keychain ready", "next_action": ""},
-        messages_probe={"state": "ready", "messages_status": "ready", "summary": "Ready", "next_action": ""},
+        messages_probe={"state": "ready", "messages_status": "available", "summary": "Ready", "next_action": ""},
         browser_probe={"state": "ready", "summary": "Chrome detected", "next_action": ""},
         mcp_probe={"state": "ready"},
     )
