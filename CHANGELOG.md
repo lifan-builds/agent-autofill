@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- Fixed PyPI README documentation and image links so first-time users reach the hosted guides from the package page.
+
 ## 0.3.8
 
 - Repositioned as "Chrome Autofill for AI agents": new PyPI and README hero with a 10s split-screen demo GIF, a 30s demo video, a standalone `pipx run agent-autofill init` / `uvx agent-autofill demo` quickstart, and a Playwright MCP / OpenCLI setup guide.

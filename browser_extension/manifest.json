@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Agent Autofill",
   "short_name": "Autofill",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "minimum_chrome_version": "106",
   "description": "Fill approved logins from your local Agent Autofill vault on the matching site. You review and submit the form.",
   "homepage_url": "https://clifan.com/agent-autofill/",

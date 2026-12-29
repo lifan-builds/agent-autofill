@@ -16,15 +16,15 @@
 
 <p align="center">
   <a href="https://pypi.org/project/agent-autofill/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/agent-autofill?color=3776AB"></a>
-  <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-334155"></a>
+  <a href="https://github.com/lifan-builds/agent-autofill/blob/main/LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-334155"></a>
 </p>
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
-  <a href="docs/chrome-seed-onboarding.md">Chrome seed intake</a> ·
+  <a href="https://github.com/lifan-builds/agent-autofill/blob/main/docs/chrome-seed-onboarding.md">Chrome seed intake</a> ·
   <a href="#llm-guided-record-matching">Form memory</a> ·
   <a href="#watch-the-33-second-product-tour">33s tour</a> ·
-  <a href="docs/index.md">Docs</a> ·
+  <a href="https://github.com/lifan-builds/agent-autofill/blob/main/docs/index.md">Docs</a> ·
   <a href="https://clifan.com/agent-autofill/">Website</a>
 </p>
 
@@ -109,7 +109,7 @@ uv tool install agent-autofill && agent-autofill start && agent-autofill mcp-ins
 </table>
 
 <p align="center">
-  <img src="docs/assets/agent-autofill-hero.png" alt="A local encrypted information vault connecting a user, an autonomous agent, and secure form data" width="100%">
+  <img src="https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/assets/agent-autofill-hero.png" alt="A local encrypted information vault connecting a user, an autonomous agent, and secure form data" width="100%">
 </p>
 
 > Run `agent-autofill update --check` to check for a release. Run `agent-autofill update` to upgrade and refresh installed plugins and skills. Add `--no-setup` to skip that refresh. Homebrew users can run `brew upgrade agent-autofill`.
@@ -139,10 +139,10 @@ agent-autofill messages-test
 
 ## Watch the 33-second product tour
 
-[![Watch the 33-second Agent Autofill tour](docs/assets/agent-autofill-tour.jpg)](https://github.com/lifan-builds/agent-autofill/blob/main/docs/assets/agent-autofill-tour.mp4)
+[![Watch the 33-second Agent Autofill tour](https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/assets/agent-autofill-tour.jpg)](https://github.com/lifan-builds/agent-autofill/blob/main/docs/assets/agent-autofill-tour.mp4)
 
 **Chrome remembers your details. Your agent can reuse the ones you approve.**
-[Watch or download the MP4](https://github.com/lifan-builds/agent-autofill/raw/refs/heads/main/docs/assets/agent-autofill-tour.mp4), try the [interactive web demo](https://clifan.com/agent-autofill/demo/), or read [what each scene shows](docs/product-tour.md). *(Illustrated tour with synthetic data, AI narration, and original music; not a live browser recording.)*
+[Watch or download the MP4](https://github.com/lifan-builds/agent-autofill/raw/refs/heads/main/docs/assets/agent-autofill-tour.mp4), try the [interactive web demo](https://clifan.com/agent-autofill/demo/), or read [what each scene shows](https://github.com/lifan-builds/agent-autofill/blob/main/docs/product-tour.md). *(Illustrated tour with synthetic data, AI narration, and original music; not a live browser recording.)*
 
 > [!IMPORTANT]
 > Agent Autofill is information-only and local-first. The broker never drives a browser, sends outbound messages, or submits forms. Selected values returned to a cloud agent enter that provider's context; the acting agent must pause for fresh user confirmation immediately before any external submit, and financial information always requires confirmation.
@@ -150,7 +150,7 @@ agent-autofill messages-test
 ## How the pieces fit
 
 <p align="center">
-  <img src="docs/assets/agent-autofill-flow.svg" alt="Agent Autofill information flow from local sources through the encrypted vault to direct or optional extension delivery" width="100%">
+  <img src="https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/assets/agent-autofill-flow.svg" alt="Agent Autofill information flow from local sources through the encrypted vault to direct or optional extension delivery" width="100%">
 </p>
 
 ```text
@@ -181,7 +181,7 @@ No profile value is sent merely to rank candidates, and matching never approves 
 
 ## Three safe agent workflows
 
-Start with the [Agent Autofill skill](.agents/skills/agent-autofill/SKILL.md) (with on-demand references for [form memory](.agents/skills/agent-autofill/references/form-memory.md), [Chrome intake](.agents/skills/agent-autofill/references/chrome-intake.md), and the [Chrome seed onboarding guide](docs/chrome-seed-onboarding.md)).
+Start with the [Agent Autofill skill](https://github.com/lifan-builds/agent-autofill/blob/main/.agents/skills/agent-autofill/SKILL.md) (with on-demand references for [form memory](https://github.com/lifan-builds/agent-autofill/blob/main/.agents/skills/agent-autofill/references/form-memory.md), [Chrome intake](https://github.com/lifan-builds/agent-autofill/blob/main/.agents/skills/agent-autofill/references/chrome-intake.md), and the [Chrome seed onboarding guide](https://github.com/lifan-builds/agent-autofill/blob/main/docs/chrome-seed-onboarding.md)).
 
 | Workflow | What the agent does | User control and boundary |
 | --- | --- | --- |
@@ -223,7 +223,7 @@ agent-autofill --db ~/.agent-autofill.sqlite3 policy form-submission --json
 ## Security model
 
 <p align="center">
-  <img src="docs/assets/security-model.svg" alt="Security model showing local sources entering an encrypted broker, then direct selected fields or an optional one-time extension handle" width="100%">
+  <img src="https://raw.githubusercontent.com/lifan-builds/agent-autofill/main/docs/assets/security-model.svg" alt="Security model showing local sources entering an encrypted broker, then direct selected fields or an optional one-time extension handle" width="100%">
 </p>
 
 - SQLite values are encrypted with a key stored in the OS credential store (macOS Keychain).
@@ -303,7 +303,7 @@ selected task needs attention. Replace `login` with `profile`, `email` or
   Use `--profile full` if your client approves each of the 31 tools by name.
 - Setup and diagnostics share ten permission states. Unattended MCP requests
   fail promptly if macOS requires Keychain interaction. If you see
-  `blocked_os_auth`, [check the exact executable](docs/troubleshooting.md#keychain-is-unavailable)
+  `blocked_os_auth`, [check the exact executable](https://github.com/lifan-builds/agent-autofill/blob/main/docs/troubleshooting.md#keychain-is-unavailable)
   before trying again.
 - Review Chrome rows before importing. Safe Storage allows 60 seconds for
   consent and rejects unsupported v20 passwords. Password changes now check
@@ -311,7 +311,7 @@ selected task needs attention. Replace `login` with `profile`, `email` or
 - Updates are explicit. Run `agent-autofill update --check` to check and
   `agent-autofill update` to upgrade. After a native binary replacement the
   running server finishes its response and exits. Restart it in your MCP client.
-- [Release notes](CHANGELOG.md#034) cover client registration, macOS ad hoc
+- [Release notes](https://github.com/lifan-builds/agent-autofill/blob/main/CHANGELOG.md#034) cover client registration, macOS ad hoc
   signing, cross-platform CI with Rust tests on macOS, automated version
   updates and the Homebrew formula's PyPI checksum.
 
@@ -365,7 +365,7 @@ and reconnect. Keep the existing service and database settings.
 
 ### Native Rust MCP server (`agent-autofill-rs`)
 
-[Build Rust and compare startup locally](rust/README.md#build-and-verify). Launch times vary by command and machine. To use Rust, point your MCP client to the built `agent-autofill-rs` binary with `serve --service <client>`, keeping your existing service name.
+[Build Rust and compare startup locally](https://github.com/lifan-builds/agent-autofill/blob/main/rust/README.md#build-and-verify). Launch times vary by command and machine. To use Rust, point your MCP client to the built `agent-autofill-rs` binary with `serve --service <client>`, keeping your existing service name.
 
 Rust supports all 31 tools, Gmail OAuth, IMAP, Messages and the loopback `fill-server`. It shares the encrypted vault and macOS Keychain with Python. Keep the Python CLI for interactive setup and Chrome intake.
 
@@ -389,20 +389,20 @@ for 60 seconds on the exact origin. Direct delivery returns the requested values
 
 ## Documentation map
 
-Start at the [docs hub](docs/index.md), or jump to a specific guide:
+Start at the [docs hub](https://github.com/lifan-builds/agent-autofill/blob/main/docs/index.md), or jump to a specific guide:
 
 | I want to… | Read |
 | --- | --- |
-| Install and complete my first safe run | [Getting started](docs/getting-started.md) |
-| Seed autofill and optionally saved passwords from Chrome | [Chrome seed onboarding](docs/chrome-seed-onboarding.md) |
-| Understand direct versus extension delivery | [Access modes](docs/access-modes.md) |
-| Find the right command | [CLI cookbook](docs/cli.md) |
-| Recover from Keychain, Chrome, Messages, or bridge issues | [Troubleshooting](docs/troubleshooting.md) |
-| Understand the architecture and MCP surface | [Architecture and operator guide](docs/agent-autofill.md) |
-| Check platform and feature coverage | [Support matrix](docs/support-matrix.md) |
-| Add code safely | [Package guide](agent_autofill/README.md) |
-| Use the optional Chrome extension | [Extension guide](browser_extension/README.md) |
-| Run form-filling scenarios | [Evaluation set](evals/form_filling/README.md) |
+| Install and complete my first safe run | [Getting started](https://github.com/lifan-builds/agent-autofill/blob/main/docs/getting-started.md) |
+| Seed autofill and optionally saved passwords from Chrome | [Chrome seed onboarding](https://github.com/lifan-builds/agent-autofill/blob/main/docs/chrome-seed-onboarding.md) |
+| Understand direct versus extension delivery | [Access modes](https://github.com/lifan-builds/agent-autofill/blob/main/docs/access-modes.md) |
+| Find the right command | [CLI cookbook](https://github.com/lifan-builds/agent-autofill/blob/main/docs/cli.md) |
+| Recover from Keychain, Chrome, Messages, or bridge issues | [Troubleshooting](https://github.com/lifan-builds/agent-autofill/blob/main/docs/troubleshooting.md) |
+| Understand the architecture and MCP surface | [Architecture and operator guide](https://github.com/lifan-builds/agent-autofill/blob/main/docs/agent-autofill.md) |
+| Check platform and feature coverage | [Support matrix](https://github.com/lifan-builds/agent-autofill/blob/main/docs/support-matrix.md) |
+| Add code safely | [Package guide](https://github.com/lifan-builds/agent-autofill/blob/main/agent_autofill/README.md) |
+| Use the optional Chrome extension | [Extension guide](https://github.com/lifan-builds/agent-autofill/blob/main/browser_extension/README.md) |
+| Run form-filling scenarios | [Evaluation set](https://github.com/lifan-builds/agent-autofill/blob/main/evals/form_filling/README.md) |
 
 ## Development
 
@@ -422,7 +422,7 @@ Cross-layer synthetic smoke test (memory-only; never touches Keychain, vault, br
 python3 -m pytest -q tests/agent_autofill/test_workflows_e2e.py
 ```
 
-Read the [support matrix](docs/support-matrix.md) before integrating, and use [SECURITY.md](SECURITY.md) for responsible vulnerability reports. Use synthetic values only in tests, fixtures, screenshots, and documentation.
+Read the [support matrix](https://github.com/lifan-builds/agent-autofill/blob/main/docs/support-matrix.md) before integrating, and use [SECURITY.md](https://github.com/lifan-builds/agent-autofill/blob/main/SECURITY.md) for responsible vulnerability reports. Use synthetic values only in tests, fixtures, screenshots, and documentation.
 
 <p align="center">
   <strong>✦ Remember once. Reuse safely. Keep control. ✦</strong><br>
