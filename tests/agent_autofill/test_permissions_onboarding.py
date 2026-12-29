@@ -573,6 +573,10 @@ def test_mac_three_step_onboarding_is_concise_and_actionable():
     assert "Unlock" in steps[0]["action"]
     assert steps[1]["state"] == "not-paired"
     assert steps[1]["paired"] is False
+    assert (
+        "https://github.com/lifan-builds/agent-autofill/releases/latest/download/"
+        "agent-autofill-chrome-extension.zip"
+    ) in steps[1]["action"]
     assert "chrome://extensions" in steps[1]["action"]
     assert "pair-browser" in steps[1]["action"]
     assert steps[2]["state"] == "needs-action"

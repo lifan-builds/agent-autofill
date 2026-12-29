@@ -11,7 +11,13 @@ from pathlib import Path
 from . import ATTRIBUTION, __version__
 from .form_policy import CONFIRMATION_MODES
 
-# Set to the published listing only once the extension is live.
+# Direct GitHub Releases download for the optional Chrome extension (no git clone needed).
+CHROME_EXTENSION_RELEASE_URL = (
+    "https://github.com/lifan-builds/agent-autofill/releases/latest/download/"
+    "agent-autofill-chrome-extension.zip"
+)
+
+# Optional published Chrome Web Store listing URL if ever enabled.
 CHROME_WEB_STORE_URL: str | None = None
 
 
@@ -19,8 +25,9 @@ def extension_install_hint() -> str:
     if CHROME_WEB_STORE_URL:
         return f"Install Agent Autofill from the Chrome Web Store: {CHROME_WEB_STORE_URL}"
     return (
-        "Open chrome://extensions, enable Developer mode and choose Load unpacked. "
-        "Select browser_extension/ from the Agent Autofill source checkout."
+        f"Download and unzip {CHROME_EXTENSION_RELEASE_URL} "
+        "(or use browser_extension/ from a source checkout), open chrome://extensions, "
+        "enable Developer mode, and choose Load unpacked."
     )
 
 

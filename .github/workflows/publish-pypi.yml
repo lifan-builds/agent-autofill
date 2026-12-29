@@ -45,6 +45,31 @@ jobs:
       - name: Publish distributions with PyPI Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
 
+  extension-asset:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and attach Chrome extension zip to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/package_cws.py
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          cp "dist/agent-autofill-$version.zip" "dist/agent-autofill-chrome-extension.zip"
+          gh release upload "$RELEASE_TAG" "dist/agent-autofill-chrome-extension.zip" --clobber
+
   homebrew:
     needs: publish
     runs-on: ubuntu-latest

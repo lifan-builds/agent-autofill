@@ -213,6 +213,11 @@ agent-autofill --db ~/.agent-autofill.sqlite3 \
 agent-autofill --db ~/.agent-autofill.sqlite3 fill-server
 ```
 
+**Install the optional Chrome extension (no git clone needed):**
+1. Download and unzip [`agent-autofill-chrome-extension.zip`](https://github.com/lifan-builds/agent-autofill/releases/latest/download/agent-autofill-chrome-extension.zip) from the latest GitHub Release.
+2. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the unzipped folder.
+3. Start `agent-autofill fill-server`, open **Pair this browser session** in the popup, and run `agent-autofill pair-browser --agent-id <agent> --extension-id <id>`.
+
 Configure form-submission confirmation (`always` by default; `non-financial` allowed for ordinary forms, while financial forms always require confirmation):
 
 ```bash

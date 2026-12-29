@@ -124,6 +124,7 @@ def test_extension_install_instructions(monkeypatch, capsys, url):
         assert url in hint
         assert "Load unpacked" not in hint
     else:
+        assert cli_parser.CHROME_EXTENSION_RELEASE_URL in hint
         assert "chrome://extensions" in hint and "Load unpacked" in hint
         assert "browser_extension/" in hint
     for command in ("fill-server", "pair-browser"):
