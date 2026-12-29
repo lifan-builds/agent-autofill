@@ -1634,7 +1634,7 @@ impl Broker {
         };
 
         let now = Utc::now();
-        let mut candidates: Vec<(TextMessage, String, DateTime<Utc>)> = Vec::new();
+        let mut candidates: Vec<(TextMessage, SecretOtp, DateTime<Utc>)> = Vec::new();
         let mut stale = false;
         let mut unmatched = false;
 
@@ -1685,7 +1685,7 @@ impl Broker {
                 continue;
             }
             for code in codes {
-                candidates.push((m.clone(), code, received_at));
+                candidates.push((m.clone(), SecretOtp::new(code), received_at));
             }
         }
 
@@ -1755,7 +1755,7 @@ impl Broker {
         )?;
 
         Ok(json!({
-            "code": code,
+            "code": code.expose(),
             "provenance": {
                 "source": "messages",
                 "source_id": resolved_source_id,

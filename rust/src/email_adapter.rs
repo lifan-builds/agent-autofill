@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 use crate::email_mime::{EmailMessage, decode_base64url_strict, parse_rfc822_message};
 use crate::error::BrokerError;
@@ -30,6 +31,8 @@ const KEYCHAIN_PAYLOAD_VERSION: i64 = 1;
 const TOKEN_HTTP_TIMEOUT_SECS: u64 = 30;
 const TOKEN_REFRESH_SKEW_SECS: f64 = 60.0;
 const MAX_GMAIL_RESPONSE_BYTES: usize = 40_000_000;
+const MAX_IMAP_LINE_BYTES: usize = 1_048_576;
+const MAX_XOAUTH2_CONTINUATIONS: usize = 4;
 const GMAIL_FETCH_CONCURRENCY: usize = 4;
 const IMAP_FETCH_BATCH: usize = 10;
 
@@ -38,7 +41,7 @@ static RE_GMAIL_MSG_ID: LazyLock<Regex> =
 static RE_IMAP_UID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[1-9][0-9]{0,9}$").unwrap());
 static RE_IMAP_INTERNALDATE_META: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)[( ]INTERNALDATE(?: +"([^"]* [+-]\d{4})")?"#).unwrap()
+    Regex::new(r#"(?i)[( ]INTERNALDATE\b(?: +"([^"]* [+-]\d{4})")?"#).unwrap()
 });
 static RE_IMAP_NEEDS_QUOTE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[\x00-\x20\x7f(){%*"\\]"#).unwrap());
@@ -116,21 +119,22 @@ impl OtpMail {
             .collect();
         for batch in unseen.chunks(batch_size) {
             for msg in fetch(batch)? {
-                let Some(dt) = received_time(&msg) else {
-                    continue;
-                };
                 let id = msg.message_id.clone();
-                let candidate = (age_seconds(now, dt) <= lookback as f64)
-                    .then(|| OtpEmail::new(msg, Some(dt)))
+                let candidate = received_time(&msg)
+                    .filter(|dt| age_seconds(now, *dt) <= lookback as f64)
+                    .map(|dt| OtpEmail::new(msg, Some(dt)))
                     .filter(|msg| !msg.codes.is_empty());
                 seen.insert(id, candidate);
             }
         }
         // Reapply the current listing and clock. Expunged messages drop out,
-        // future dates can become eligible, and ties keep their original order.
+        // duplicates collapse, future dates can become eligible, and ties keep order.
+        let mut emitted = HashSet::new();
         Ok(ids
             .iter()
-            .filter_map(|id| seen.get(*id)?.as_ref())
+            .copied()
+            .filter(|id| emitted.insert(*id))
+            .filter_map(|id| seen.get(id)?.as_ref())
             .filter(|msg| {
                 msg.timestamp
                     .is_some_and(|dt| (0.0..=lookback as f64).contains(&age_seconds(now, dt)))
@@ -191,7 +195,7 @@ fn default_http_post(
             ureq::Error::Transport(_) => "OAuth token exchange failed: network error".into(),
         })
     })?;
-    let mut raw = Vec::new();
+    let mut raw = Zeroizing::new(Vec::new());
     resp.into_reader()
         .take(1_048_576)
         .read_to_end(&mut raw)
@@ -212,10 +216,8 @@ fn default_http_get(
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), BrokerError> {
     let agent = https_agent(timeout)?;
-    let result = agent
-        .get(url)
-        .set("Authorization", &format!("Bearer {bearer_token}"))
-        .call();
+    let auth_header = Zeroizing::new(format!("Bearer {bearer_token}"));
+    let result = agent.get(url).set("Authorization", &auth_header).call();
     match result {
         Ok(resp) => {
             let status = resp.status();
@@ -355,7 +357,7 @@ impl OAuthTokenProvider {
         })
     }
 
-    fn encode_keychain_secret(&self, refresh_token: &str) -> Vec<u8> {
+    fn encode_keychain_secret(&self, refresh_token: &str) -> Zeroizing<Vec<u8>> {
         let mut payload = Map::new();
         payload.insert("client_id".into(), json!(self.client_id));
         if let Some(ref secret) = self.client_secret {
@@ -364,7 +366,7 @@ impl OAuthTokenProvider {
         payload.insert("provider".into(), json!(self.provider));
         payload.insert("refresh_token".into(), json!(refresh_token));
         payload.insert("version".into(), json!(KEYCHAIN_PAYLOAD_VERSION));
-        serde_json::to_vec(&Value::Object(payload)).unwrap_or_default()
+        Zeroizing::new(serde_json::to_vec(&Value::Object(payload)).unwrap_or_default())
     }
 
     fn persist_refresh_token(&self, refresh_token: &str) -> Result<(), BrokerError> {
@@ -649,6 +651,17 @@ impl GmailEmailAdapter {
     }
 
     fn fetch_batch(&self, batch: &[&str]) -> Result<Vec<EmailMessage>, BrokerError> {
+        match batch {
+            [] => return Ok(Vec::new()),
+            [id] => {
+                return match self.get_inner(id) {
+                    Ok(msg) => Ok(vec![msg]),
+                    Err(GmailGetError::NotFound | GmailGetError::OutOfScope) => Ok(Vec::new()),
+                    Err(GmailGetError::Other(err)) => Err(err),
+                };
+            }
+            _ => {}
+        }
         std::thread::scope(|scope| {
             let jobs: Vec<_> = batch
                 .iter()
@@ -819,19 +832,20 @@ impl EmailAdapter for GmailEmailAdapter {
         let now = Utc::now();
         let after_ts = (now.timestamp() - max_age_seconds - 1).max(0);
         let label = self.ensure_label()?;
-        let mut result = Vec::new();
+        let mut all_ids = Vec::new();
         self.search_pages(&format!("after:{after_ts}"), 100, &label, |ids| {
-            result.extend(mail.collect(
-                MailboxKey::Gmail(self.account_id.clone(), label.clone()),
-                ids,
-                now,
-                max_age_seconds,
-                GMAIL_FETCH_CONCURRENCY,
-                |batch| self.fetch_batch(batch),
-            )?);
+            all_ids.extend(ids.iter().map(|id| (*id).to_owned()));
             Ok(())
         })?;
-        Ok(result)
+        let id_refs: Vec<&str> = all_ids.iter().map(String::as_str).collect();
+        mail.collect(
+            MailboxKey::Gmail(self.account_id.clone(), label),
+            &id_refs,
+            now,
+            max_age_seconds,
+            GMAIL_FETCH_CONCURRENCY,
+            |batch| self.fetch_batch(batch),
+        )
     }
 
     fn recent(&self, max_age_seconds: i64) -> Result<Vec<EmailMessage>, BrokerError> {
@@ -901,12 +915,15 @@ impl<S: Read + Write> ImapSession<S> {
 
     fn read_line_lossy(&mut self) -> Result<String, BrokerError> {
         let mut buf = Vec::new();
-        let n = self
-            .reader
+        let n = (&mut self.reader)
+            .take((MAX_IMAP_LINE_BYTES + 1) as u64)
             .read_until(b'\n', &mut buf)
             .map_err(|_| BrokerError::EmailAdapter("IMAP read failed".into()))?;
         if n == 0 {
             return Err(BrokerError::EmailAdapter("IMAP connection closed".into()));
+        }
+        if buf.len() > MAX_IMAP_LINE_BYTES {
+            return Err(BrokerError::EmailAdapter("IMAP response line too long".into()));
         }
         while matches!(buf.last(), Some(b'\n' | b'\r')) {
             buf.pop();
@@ -922,6 +939,23 @@ impl<S: Read + Write> ImapSession<S> {
             .map_err(|_| BrokerError::EmailAdapter("IMAP write failed".into()))
     }
 
+    fn is_untagged_status_line(line: &str) -> bool {
+        let mut words = line.split_ascii_whitespace();
+        words.next() == Some("*")
+            && words.next().is_some_and(|w| {
+                w.eq_ignore_ascii_case("OK")
+                    || w.eq_ignore_ascii_case("NO")
+                    || w.eq_ignore_ascii_case("BAD")
+                    || w.eq_ignore_ascii_case("BYE")
+                    || w.eq_ignore_ascii_case("PREAUTH")
+            })
+    }
+
+    fn matches_tagged_status(line: &str, prefix: &str) -> bool {
+        line.starts_with(prefix)
+            && matches!(line.as_bytes().get(prefix.len()), None | Some(b' '))
+    }
+
     fn parse_literal_len(line: &str) -> Option<usize> {
         let trimmed = line.trim_end();
         if !trimmed.ends_with('}') {
@@ -929,7 +963,10 @@ impl<S: Read + Write> ImapSession<S> {
         }
         let open = trimmed.rfind('{')?;
         let inside = &trimmed[open + 1..trimmed.len() - 1];
-        inside.trim_end_matches('+').parse::<usize>().ok()
+        if inside.is_empty() || !inside.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        inside.parse::<usize>().ok()
     }
 
     fn observe_uid_validity(&mut self, line: &str) -> Result<(), BrokerError> {
@@ -970,13 +1007,18 @@ impl<S: Read + Write> ImapSession<S> {
         loop {
             let line = self.read_line_lossy()?;
             self.observe_uid_validity(&line)?;
-            if line.starts_with(&ok_prefix) {
+            if Self::matches_tagged_status(&line, &ok_prefix) {
                 return Ok(true);
             }
-            if line.starts_with(&no_prefix) || line.starts_with(&bad_prefix) {
+            if Self::matches_tagged_status(&line, &no_prefix)
+                || Self::matches_tagged_status(&line, &bad_prefix)
+            {
                 return Ok(false);
             }
-            if let Some(lit_len) = Self::parse_literal_len(&line) {
+            // RFC 3501 resp-text on untagged status lines cannot carry literals.
+            if !Self::is_untagged_status_line(&line)
+                && let Some(lit_len) = Self::parse_literal_len(&line)
+            {
                 if lit_len > MAX_GMAIL_RESPONSE_BYTES {
                     return Err(BrokerError::EmailAdapter("IMAP message too large".into()));
                 }
@@ -1011,37 +1053,56 @@ impl<S: Read + Write> ImapSession<S> {
     }
 
     fn authenticate_xoauth2(&mut self, username: &str, token: &str) -> Result<(), BrokerError> {
-        let auth_raw = format!("user={username}\x01auth=Bearer {token}\x01\x01");
-        let encoded = STANDARD.encode(auth_raw.as_bytes());
+        if username.contains(['\r', '\n', '\0', '\x01'])
+            || token.contains(['\r', '\n', '\0', '\x01'])
+        {
+            return Err(BrokerError::EmailAuth("IMAP authentication failed".into()));
+        }
+        let auth_raw = Zeroizing::new(format!("user={username}\x01auth=Bearer {token}\x01\x01"));
+        let encoded = Zeroizing::new(STANDARD.encode(auth_raw.as_bytes()));
         let tag = self.next_tag();
-        self.write_all_flush(format!("{tag} AUTHENTICATE XOAUTH2 {encoded}\r\n").as_bytes())?;
+        let line = Zeroizing::new(format!("{tag} AUTHENTICATE XOAUTH2 {}\r\n", encoded.as_str()));
+        self.write_all_flush(line.as_bytes())?;
         let ok_prefix = format!("{tag} OK");
         let no_prefix = format!("{tag} NO");
         let bad_prefix = format!("{tag} BAD");
+        let mut continuations = 0usize;
         loop {
             let line = self.read_line_lossy()?;
             if line.starts_with('+') {
+                continuations += 1;
+                if continuations > MAX_XOAUTH2_CONTINUATIONS {
+                    return Err(BrokerError::EmailAuth("IMAP authentication failed".into()));
+                }
                 // Server sent challenge/error continuation; reply empty line to finish auth.
                 self.write_all_flush(b"\r\n")?;
                 continue;
             }
-            if line.starts_with(&ok_prefix) {
+            if Self::matches_tagged_status(&line, &ok_prefix) {
                 return Ok(());
             }
-            if line.starts_with(&no_prefix) || line.starts_with(&bad_prefix) {
+            if Self::matches_tagged_status(&line, &no_prefix)
+                || Self::matches_tagged_status(&line, &bad_prefix)
+            {
                 return Err(BrokerError::EmailAuth("IMAP authentication failed".into()));
             }
         }
     }
 
     fn login(&mut self, username: &str, password: &str) -> Result<(), BrokerError> {
-        let cmd = format!(
-            "LOGIN {} {}",
+        if username.contains(['\r', '\n', '\0']) || password.contains(['\r', '\n', '\0']) {
+            return Err(BrokerError::EmailAuth("IMAP authentication failed".into()));
+        }
+        let tag = self.next_tag();
+        let wire = Zeroizing::new(format!(
+            "{tag} LOGIN {} {}\r\n",
             imap_quote(username),
             imap_quote(password)
-        );
+        ));
+        self.write_all_flush(wire.as_bytes())
+            .map_err(|_| BrokerError::EmailAuth("IMAP authentication failed".into()))?;
         let ok = self
-            .command(&cmd, |_| Ok(()))
+            .read_tagged_response(&tag, |_| Ok(()))
             .map_err(|_| BrokerError::EmailAuth("IMAP authentication failed".into()))?;
         if !ok {
             return Err(BrokerError::EmailAuth("IMAP authentication failed".into()));
@@ -1097,15 +1158,14 @@ impl<S: Read + Write> ImapSession<S> {
     }
 
     fn read_search_response(&mut self, tag: &str) -> Result<Vec<String>, BrokerError> {
-        let mut uids = Vec::new();
+        let mut numeric_uids = Vec::new();
         let ok = self.read_tagged_response(tag, |item| {
             let mut words = item.line.split_ascii_whitespace();
             if words.next() == Some("*")
                 && words.next().is_some_and(|w| w.eq_ignore_ascii_case("SEARCH"))
             {
                 for uid in words {
-                    validate_uid(uid)?;
-                    uids.push(uid.to_owned());
+                    numeric_uids.push(parse_uid(uid)?);
                 }
             }
             Ok(())
@@ -1113,7 +1173,9 @@ impl<S: Read + Write> ImapSession<S> {
         if !ok {
             return Err(BrokerError::EmailAdapter("IMAP search failed".into()));
         }
-        Ok(uids)
+        numeric_uids.sort_unstable();
+        numeric_uids.dedup();
+        Ok(numeric_uids.into_iter().map(|n| n.to_string()).collect())
     }
 
     fn recent_uids(&mut self, max_age_seconds: i64) -> Result<Vec<String>, BrokerError> {
@@ -1173,6 +1235,9 @@ impl<S: Read + Write> ImapSession<S> {
         uids: &[&str],
         account_id: &str,
     ) -> Result<Vec<EmailMessage>, BrokerError> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
         let cmd = format!("UID FETCH {} (UID INTERNALDATE RFC822)", uids.join(","));
         // Servers can reorder replies or omit expunged messages. Decode each literal
         // immediately so a batch never buffers multiple full attachments.
@@ -1208,14 +1273,16 @@ impl<S: Read + Write> ImapSession<S> {
                 return Err(invalid());
             }
             if !raw.is_empty() {
-                let date = RE_IMAP_INTERNALDATE_META
+                // If the server returned INTERNALDATE (even as NIL/unparseable),
+                // never fall back to the sender-controlled Date header.
+                let internal_date = RE_IMAP_INTERNALDATE_META
                     .captures(&meta)
-                    .and_then(|c| c.get(1));
+                    .map(|c| c.get(1).map_or("", |m| m.as_str()));
                 ordered[index] = Some(parse_rfc822_message(
                     &raw,
                     uid,
                     account_id,
-                    date.map(|m| m.as_str()),
+                    internal_date,
                 ));
             }
             Ok(())
@@ -1236,11 +1303,16 @@ fn imap_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn validate_uid(uid: &str) -> Result<(), BrokerError> {
-    if !RE_IMAP_UID.is_match(uid) || uid.parse::<u32>().is_err() {
+fn parse_uid(uid: &str) -> Result<u32, BrokerError> {
+    if !RE_IMAP_UID.is_match(uid) {
         return Err(BrokerError::EmailAdapter("Invalid IMAP message UID".into()));
     }
-    Ok(())
+    uid.parse::<u32>()
+        .map_err(|_| BrokerError::EmailAdapter("Invalid IMAP message UID".into()))
+}
+
+fn validate_uid(uid: &str) -> Result<(), BrokerError> {
+    parse_uid(uid).map(|_| ())
 }
 
 impl ImapEmailAdapter {
@@ -1291,11 +1363,17 @@ impl ImapEmailAdapter {
         &self,
         mut read: impl FnMut(&mut Imaps) -> Result<T, BrokerError>,
     ) -> Result<T, BrokerError> {
-        let cached = self.idle.lock().unwrap().take();
+        let cached = self
+            .idle
+            .lock()
+            .map_err(|_| BrokerError::EmailAdapter("IMAP session lock poisoned".into()))?
+            .take();
         let mut session = if let Some(mut session) = cached {
             // Servers can close an idle IMAPS connection. Only retry read-only operations.
             if let Ok(result) = read(&mut session) {
-                *self.idle.lock().unwrap() = Some(session);
+                if let Ok(mut guard) = self.idle.lock() {
+                    *guard = Some(session);
+                }
                 return Ok(result);
             }
             self.connect()?
@@ -1303,7 +1381,9 @@ impl ImapEmailAdapter {
             self.connect()?
         };
         let result = read(&mut session)?;
-        *self.idle.lock().unwrap() = Some(session);
+        if let Ok(mut guard) = self.idle.lock() {
+            *guard = Some(session);
+        }
         Ok(result)
     }
 

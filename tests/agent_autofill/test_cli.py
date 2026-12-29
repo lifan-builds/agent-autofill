@@ -495,7 +495,7 @@ def test_save_imap_set_secret_failure_keeps_original_error_when_cleanup_fails():
             raise CredentialStoreError(OSError(-25308, "macOS Keychain is locked"))
 
     keyring = LockedKeyring()
-    with pytest.raises(SystemExit, match="Could not save IMAP connector secret"):
+    with pytest.raises(SystemExit, match="Could not save IMAP connector secret") as exc:
         cli_connectors._save_imap_configuration(
             _broker(),
             "personal",
@@ -508,7 +508,31 @@ def test_save_imap_set_secret_failure_keeps_original_error_when_cleanup_fails():
             b"secret-value",
             keyring,
         )
+    assert exc.value.__cause__ is None
     assert keyring.delete_calls == ["imap:v1:abc"]
+
+
+def test_saved_imap_decode_error_suppresses_secret_bearing_cause():
+    broker = _broker()
+    broker.store.put(
+        "connection",
+        "personal",
+        {
+            "source_id": "personal",
+            "kind": "imap",
+            "auth_kind": "password",
+            "host": "imap.example.test",
+            "username": "user@example.test",
+            "port": 993,
+            "mailbox": "INBOX",
+            "secret_name": "imap:v1:bad",
+        },
+    )
+    keyring = MemoryKeyring()
+    keyring.set_secret("imap:v1:bad", b"\xffsecret-password-bytes")
+    with pytest.raises(SystemExit, match="Saved IMAP connector configuration is invalid") as exc:
+        cli_connectors._test_saved_imap(broker, "personal", keyring)
+    assert exc.value.__cause__ is None
 
 
 def test_configure_imap_checks_before_persisting_and_uses_versioned_key(monkeypatch):

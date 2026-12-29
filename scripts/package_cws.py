@@ -61,7 +61,7 @@ def build_package(source: Path, dist: Path) -> Path:
     )
 
     output = dist / f"agent-autofill-{manifest['version']}.zip"
-    output.parent.mkdir(exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output, "w") as archive:
         for name, data in sorted(files.items()):
             # ZipInfo defaults to 1980-01-01 and stores bytes without zlib variance.

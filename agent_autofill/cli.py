@@ -27,31 +27,8 @@ from .chrome import (
     sync_chrome_payment_cards,
 )
 from .cli_cards import (
-    _configure_payment_card as _configure_payment_card,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_cards import (
-    _edit_payment_card_metadata as _edit_payment_card_metadata,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_cards import (
-    _payment_card_digits as _payment_card_digits,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_cards import (
-    _payment_card_expiration as _payment_card_expiration,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_cards import (
-    _reject_raw_card_metadata as _reject_raw_card_metadata,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_grants import (
-    _SETUP_GRANT_EXPIRES_IN as _SETUP_GRANT_EXPIRES_IN,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_grants import (
-    _SITE_DELIVERY_OPERATIONS as _SITE_DELIVERY_OPERATIONS,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_grants import (
-    _SITE_OPERATION_DELIVERIES as _SITE_OPERATION_DELIVERIES,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_grants import (
-    _UNSET as _UNSET,  # noqa: PLC0414 - legacy re-export
+    _configure_payment_card,
+    _edit_payment_card_metadata,
 )
 from .cli_grants import (
     _configure_setup_grants as _configure_setup_grants,  # noqa: PLC0414 - legacy re-export
@@ -63,19 +40,14 @@ from .cli_grants import (
     _setup_grant_proposal as _setup_grant_proposal,  # noqa: PLC0414 - legacy re-export
 )
 from .cli_grants import (
-    _setup_parse_selection as _setup_parse_selection,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_grants import (
-    _setup_validate_agent as _setup_validate_agent,  # noqa: PLC0414 - legacy re-export
-)
-from .cli_parser import (
-    _MarkExplicitAction as _MarkExplicitAction,  # noqa: PLC0414 - legacy re-export
+    _setup_parse_selection,
+    _setup_validate_agent,
 )
 from .cli_parser import (
     _parser as _parser,  # noqa: PLC0414 - legacy re-export
 )
-from .cli_parser import main as main
 from .cli_parser import extension_install_hint
+from .cli_parser import main as main
 from .form_policy import (
     get_form_submission_policy,
     set_form_submission_policy,

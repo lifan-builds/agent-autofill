@@ -82,25 +82,25 @@ def _save_imap_configuration(
     secret_name = config["secret_name"]
     try:
         keyring.set_secret(secret_name, secret)
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError):
         try:
             keyring.delete_secret(secret_name)
         except (OSError, RuntimeError):
             pass
-        raise SystemExit(f"Could not save {provider_name} connector secret") from exc
+        raise SystemExit(f"Could not save {provider_name} connector secret") from None
 
     try:
         broker.store.put_many(
             [("connection", account_id, config), ("source", account_id, source)]
         )
-    except sqlite3.Error as exc:
+    except sqlite3.Error:
         try:
             keyring.delete_secret(secret_name)
-        except (OSError, RuntimeError) as cleanup_exc:
+        except (OSError, RuntimeError):
             raise SystemExit(
                 f"Could not save {provider_name} configuration or clean up its temporary connector secret"
-            ) from cleanup_exc
-        raise SystemExit(f"Could not save {provider_name} configuration") from exc
+            ) from None
+        raise SystemExit(f"Could not save {provider_name} configuration") from None
 
     broker.sources[account_id] = source
     old_secret_name = (previous or {}).get("secret_name")
@@ -189,8 +189,8 @@ def _oauth_keychain_secret(provider: object) -> bytes:
         # provider supplies its own serializer.
         canonical = oauth_provider_from_keychain_secret(value)
         return canonical.to_keychain_secret()
-    except GoogleOAuthError as exc:
-        raise SystemExit("OAuth provider returned invalid refresh state") from exc
+    except GoogleOAuthError:
+        raise SystemExit("OAuth provider returned invalid refresh state") from None
 
 
 def _load_saved_google_oauth_client(
@@ -319,12 +319,12 @@ def _configure_gmail(
                     file=sys.stderr,
                 )
                 oauth_provider = authorize_google_desktop(client, login_hint=username)
-        except GoogleOAuthConfigurationError as exc:
-            raise SystemExit("Google OAuth client configuration is invalid") from exc
-        except GoogleOAuthAuthorizationError as exc:
-            raise SystemExit("Google authorization failed") from exc
-        except GoogleOAuthTokenError as exc:
-            raise SystemExit("Google OAuth token exchange failed") from exc
+        except GoogleOAuthConfigurationError:
+            raise SystemExit("Google OAuth client configuration is invalid") from None
+        except GoogleOAuthAuthorizationError:
+            raise SystemExit("Google authorization failed") from None
+        except GoogleOAuthTokenError:
+            raise SystemExit("Google OAuth token exchange failed") from None
         except Exception:  # noqa: BLE001 - redact injected authorization errors
             raise SystemExit("Google OAuth setup failed") from None
 
@@ -441,14 +441,14 @@ def _test_saved_imap(broker: Broker, account_id: str, keyring: KeyringProvider) 
         adapter = _build_saved_email_adapter(
             config.get("source_id", account_id), config, secret, keyring
         )
-    except GoogleOAuthConfigurationError as exc:
-        raise SystemExit("Saved Google OAuth state is invalid") from exc
-    except GoogleOAuthTokenError as exc:
-        raise SystemExit("Saved Google OAuth token refresh failed") from exc
-    except GoogleOAuthError as exc:
-        raise SystemExit("Saved Google OAuth state is invalid") from exc
-    except (KeyError, UnicodeDecodeError, TypeError, ValueError) as exc:
-        raise SystemExit("Saved IMAP connector configuration is invalid") from exc
+    except GoogleOAuthConfigurationError:
+        raise SystemExit("Saved Google OAuth state is invalid") from None
+    except GoogleOAuthTokenError:
+        raise SystemExit("Saved Google OAuth token refresh failed") from None
+    except GoogleOAuthError:
+        raise SystemExit("Saved Google OAuth state is invalid") from None
+    except (KeyError, UnicodeDecodeError, TypeError, ValueError):
+        raise SystemExit("Saved IMAP connector configuration is invalid") from None
     try:
         adapter.check_connection()
     except IMAPAdapterError as exc:

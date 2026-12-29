@@ -2,9 +2,8 @@
 // Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 
 use super::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::collections::VecDeque;
-use std::thread;
-use std::time::Instant;
 
 fn gmail(
     ids: Vec<usize>,
@@ -57,15 +56,14 @@ pub(super) fn gmail_with_list(
 fn empty_message() -> (u16, Value) {
     (
         200,
-        json!({"raw": STANDARD.encode(b"\r\n"), "labelIds":["INBOX"], "internalDate":0}),
+        json!({"raw": URL_SAFE_NO_PAD.encode(b"\r\n"), "labelIds":["INBOX"], "internalDate":0}),
     )
 }
 
 struct Mailbox {
     reply: VecDeque<u8>,
     commands: Vec<String>,
-    delay: Duration,
-    scripted: Option<&'static str>,
+    scripted: Option<String>,
 }
 
 impl Read for Mailbox {
@@ -77,17 +75,19 @@ impl Read for Mailbox {
 impl Write for Mailbox {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let cmd = std::str::from_utf8(buf).unwrap();
+        if let Some(response) = self.scripted.take() {
+            self.commands.push(cmd.trim_end().to_owned());
+            self.reply.extend(response.bytes());
+            return Ok(buf.len());
+        }
         let mut words = cmd.split_whitespace();
-        let tag = words.next().unwrap();
+        let Some(tag) = words.next() else {
+            return Ok(buf.len());
+        };
         assert_eq!(words.next(), Some("UID"));
         assert_eq!(words.next(), Some("FETCH"));
         let set = words.next().unwrap();
         self.commands.push(set.to_owned());
-        if let Some(response) = self.scripted.take() {
-            self.reply.extend(response.bytes());
-            return Ok(buf.len());
-        }
-        thread::sleep(self.delay);
         for (index, uid) in set.split(',').rev().enumerate() {
             write!(
                 self.reply,
@@ -104,11 +104,10 @@ impl Write for Mailbox {
     }
 }
 
-fn imap(delay: Duration) -> ImapSession<Mailbox> {
+fn imap() -> ImapSession<Mailbox> {
     ImapSession::new(Mailbox {
         reply: b"* OK\r\n".to_vec().into(),
         commands: Vec::new(),
-        delay,
         scripted: None,
     })
     .unwrap()
@@ -116,7 +115,7 @@ fn imap(delay: Duration) -> ImapSession<Mailbox> {
 
 #[test]
 fn imap_chunks_newest_first_and_restores_order() {
-    let mut session = imap(Duration::ZERO);
+    let mut session = imap();
     let uids: Vec<_> = (1..=14).map(|n| n.to_string()).collect();
     let rows = session.fetch_latest(&uids, 12, "").unwrap();
     assert_eq!(
@@ -132,13 +131,13 @@ fn imap_chunks_newest_first_and_restores_order() {
 
 #[test]
 fn imap_accepts_trailing_uid_and_skips_missing_messages_and_flag_updates() {
-    let mut session = imap(Duration::ZERO);
+    let mut session = imap();
     session.reader.get_mut().scripted = Some(concat!(
         "* 1 FETCH (UID 7 FLAGS ())\r\n",
         "* 2 FETCH (RFC822 {2}\r\n\r\n uid 8 INTERNALDATE \"01-Jan-2000 00:00:00 +0000\")\r\n",
         "* 3 FETCH (UID 9 RFC822 {0}\r\n)\r\n",
         "A0001 OK\r\n",
-    ));
+    ).into());
     let rows = session.uid_fetch(&["9", "8", "7"], "").unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].message_id, "8");
@@ -164,8 +163,8 @@ fn imap_fails_on_missing_ambiguous_or_unrequested_uid_and_command_errors() {
         "A0001 BAD\r\n",
         "* 1 FETCH (UID 4 RFC822 {2}\r\n",
     ] {
-        let mut session = imap(Duration::ZERO);
-        session.reader.get_mut().scripted = Some(response);
+        let mut session = imap();
+        session.reader.get_mut().scripted = Some(response.into());
         assert!(matches!(
             session.uid_fetch(&["4", "5"], ""),
             Err(BrokerError::EmailAdapter(_))
@@ -174,9 +173,9 @@ fn imap_fails_on_missing_ambiguous_or_unrequested_uid_and_command_errors() {
 }
 
 #[test]
-fn imap_rejects_invalid_search_uids_before_fetch() {
+fn imap_rejects_invalid_search_uids_and_dedups_unsorted_uids() {
     for uid in ["0", "1:*", "4294967296"] {
-        let mut session = imap(Duration::ZERO);
+        let mut session = imap();
         write!(
             session.reader.get_mut().reply,
             "* SEARCH 1 {uid}\r\nA0001 OK\r\n"
@@ -184,6 +183,13 @@ fn imap_rejects_invalid_search_uids_before_fetch() {
         .unwrap();
         assert!(session.read_search_response("A0001").is_err());
     }
+    let mut session = imap();
+    write!(
+        session.reader.get_mut().reply,
+        "* SEARCH 10 2 10 1\r\nA0001 OK\r\n"
+    )
+    .unwrap();
+    assert_eq!(session.read_search_response("A0001").unwrap(), ["1", "2", "10"]);
 }
 
 #[test]
@@ -244,31 +250,55 @@ fn gmail_returns_first_hard_error_in_order_and_stops_before_next_batch() {
 }
 
 #[test]
-#[ignore = "manual timing: cargo test --lib batch_latency -- --ignored --nocapture"]
-fn batch_latency() {
-    const DELAY: Duration = Duration::from_millis(25);
-    let mut session = imap(DELAY);
-    let uids: Vec<_> = (1..=20).map(|id| id.to_string()).collect();
-    let adapter = gmail((1..=20).rev().collect(), |_| {
-        thread::sleep(DELAY);
-        empty_message()
-    });
-    for run in 0..6 {
-        let before = session.reader.get_ref().commands.len();
-        let start = Instant::now();
-        let rows = session.fetch_latest(&uids, 20, "").unwrap();
-        let elapsed = start.elapsed();
-        assert!(rows.iter().map(|m| &m.message_id).eq(uids.iter().rev()));
-        let commands = session.reader.get_ref().commands.len() - before;
-        println!(
-            "run={run} imap_us={} commands={commands}",
-            elapsed.as_micros()
-        );
+fn imap_hardens_internaldate_nil_untagged_braces_auth_injection_and_line_limits() {
+    // 1. Empty uid_fetch sends no command.
+    let mut session = imap();
+    assert!(session.uid_fetch(&[], "acct").unwrap().is_empty());
+    assert!(session.reader.get_ref().commands.is_empty());
 
-        let start = Instant::now();
-        let rows = adapter.search("", 20).unwrap();
-        let elapsed = start.elapsed();
-        assert!(rows.iter().map(|m| &m.message_id).eq(uids.iter().rev()));
-        println!("run={run} gmail_us={}", elapsed.as_micros());
-    }
+    // 2. INTERNALDATE NIL never falls back to a spoofable Date header.
+    let forged = "Date: Tue, 29 Dec 2026 10:00:00 +0000\r\nFrom: a@b.test\r\n\r\nCode 123456";
+    session.reader.get_mut().scripted = Some(format!(
+        "* OK [ALERT] maintenance window {{30}}\r\n* 1 FETCH (UID 4 INTERNALDATE NIL RFC822 {{{}}}\r\n{forged})\r\nA0001 OK\r\n",
+        forged.len()
+    ));
+    let rows = session.uid_fetch(&["4"], "acct").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].received_at, None);
+
+    // 3. Reject CR/LF/NUL/SOH injection in LOGIN and XOAUTH2, and bound XOAUTH2 continuations.
+    assert!(matches!(
+        session.login("user\r\nLOGOUT", "pass"),
+        Err(BrokerError::EmailAuth(_))
+    ));
+    assert!(matches!(
+        session.login("user", "pass\n"),
+        Err(BrokerError::EmailAuth(_))
+    ));
+    assert!(matches!(
+        session.authenticate_xoauth2("user\x01evil", "tok"),
+        Err(BrokerError::EmailAuth(_))
+    ));
+    assert!(matches!(
+        session.authenticate_xoauth2("user", "tok\r\n"),
+        Err(BrokerError::EmailAuth(_))
+    ));
+    let mut looping = imap();
+    looping.reader.get_mut().scripted = Some("+ a\r\n+ b\r\n+ c\r\n+ d\r\n+ e\r\n".into());
+    assert!(matches!(
+        looping.authenticate_xoauth2("user", "tok"),
+        Err(BrokerError::EmailAuth(_))
+    ));
+
+    // 4. Reject oversized IMAP response lines to prevent unbounded allocation.
+    let mut oversized = imap();
+    oversized
+        .reader
+        .get_mut()
+        .reply
+        .extend(std::iter::repeat_n(b'A', MAX_IMAP_LINE_BYTES + 2));
+    assert!(matches!(
+        oversized.read_line_lossy(),
+        Err(BrokerError::EmailAdapter(_))
+    ));
 }

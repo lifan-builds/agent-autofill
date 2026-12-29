@@ -2291,7 +2291,8 @@ impl Broker {
             None => String::new(),
         };
 
-        let mut ranked: HashMap<_, ((u8, u8, String, String), Value)> = HashMap::new();
+        type RankedCredential = ((u8, u8, String, String), Value);
+        let mut ranked: HashMap<_, RankedCredential> = HashMap::new();
         for (key, raw_item) in self.store.list_entries("credential")? {
             if pinned.as_ref().is_some_and(|id| *id != key) {
                 continue;

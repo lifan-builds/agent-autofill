@@ -3,9 +3,8 @@
 
 use super::batch_tests::gmail_with_list;
 use super::*;
-use crate::otp::{poll_with, select_email_auth_code};
+use crate::otp::select_email_auth_code;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
@@ -107,130 +106,141 @@ fn imap(validity: &str, uids: Vec<usize>) -> ImapSession<ImapWire> {
 
 const EPOCH: &str = "* OK [UIDVALIDITY 7] valid\r\n";
 
-// Virtual transport costs: 10 ms per list and 20 ms per sequential FETCH
-// or parallel Gmail GET wave. Delivery is fixed on the same absolute clock.
-// Run with cargo test --lib otp_replay -- --nocapture.
-fn replay(
-    delivery_ms: usize,
-    mut read: impl FnMut(bool) -> (Vec<OtpEmail>, usize, usize),
-) -> (usize, usize, usize) {
-    let clock = Cell::new(0);
-    let mut rounds = 0;
-    let mut downloads = 0;
-    let mut overhead = 0;
-    let result = poll_with(
-        15,
-        || (clock.get() / 1000) as u64,
-        |delay| clock.set(clock.get() + delay as usize * 1000),
-        || {
-            rounds += 1;
-            let (rows, bodies, waves) = read(clock.get() >= delivery_ms);
-            downloads += bodies;
-            let cost = 10 + 20 * waves;
-            overhead += cost;
-            clock.set(clock.get() + cost);
-            select_email_auth_code(rows, "", Some(TARGET), 300, &[])?
-                .ok_or_else(|| BrokerError::auth_code("otp_not_found", "missing", "retry"))
-        },
-    )
-    .unwrap();
-    assert!(result.1.expose() == "123456");
-    assert_eq!(clock.get(), delivery_ms + overhead);
-    (rounds, downloads, overhead)
-}
+#[test]
+fn otp_poll_fetches_each_message_once_across_rounds() {
+    // IMAP: 12 existing messages fetched on round 1; round 2 fetches 0; round 3 fetches only UID 13.
+    let mut session = imap(EPOCH, (1..=12).collect());
+    let mut imap_mail = OtpMail::default();
+    assert!(session.recent_for_otp("", "INBOX", 900, &mut imap_mail).unwrap().is_empty());
+    assert_eq!(session.reader.get_ref().downloads.len(), 12);
+    assert!(session.recent_for_otp("", "INBOX", 900, &mut imap_mail).unwrap().is_empty());
+    assert_eq!(session.reader.get_ref().downloads.len(), 12);
+    session.reader.get_mut().uids.push(13);
+    session.reader.get_mut().delivered = Some(13);
+    let rows = session.recent_for_otp("", "INBOX", 900, &mut imap_mail).unwrap();
+    let (msg, code) = select_email_auth_code(rows, "", Some(TARGET), 300, &[]).unwrap().unwrap();
+    assert_eq!(msg.message_id, "13");
+    assert_eq!(code.expose(), "123456");
+    assert_eq!(session.reader.get_ref().downloads.len(), 13);
+    assert_eq!(session.reader.get_ref().searches, 3);
 
-fn replay_imap(delivery_ms: usize, incremental: bool) -> (usize, usize, usize) {
-    let mut session = imap(EPOCH, (1..=100).collect());
-    let mut mail = OtpMail::default();
-    let stats = replay(delivery_ms, |delivered| {
-        let wire = session.reader.get_mut();
-        if delivered {
-            wire.uids.push(101);
-            wire.delivered = Some(101);
-        }
-        let before = (wire.downloads.len(), wire.batches);
-        let rows = if incremental {
-            session.recent_for_otp("", "INBOX", 900, &mut mail).unwrap()
-        } else {
-            session
-                .recent("", 900)
-                .unwrap()
-                .into_iter()
-                .map(OtpEmail::from)
-                .collect()
-        };
-        let wire = session.reader.get_ref();
-        (
-            rows,
-            wire.downloads.len() - before.0,
-            wire.batches - before.1,
-        )
-    });
-    assert_eq!(session.reader.get_ref().searches, stats.0);
-    stats
-}
-
-fn replay_gmail(delivery_ms: usize, incremental: bool) -> (usize, usize, usize) {
+    // Gmail: 6 existing messages fetched on round 1; round 2 fetches 0; round 3 fetches only ID 7.
     let arrived = Arc::new(AtomicBool::new(false));
-    let lists = Arc::new(AtomicUsize::new(0));
     let downloads = Arc::new(AtomicUsize::new(0));
     let adapter = gmail_with_list(
         {
             let arrived = arrived.clone();
-            let lists = lists.clone();
-            move || {
-                lists.fetch_add(1, SeqCst);
-                (1..=if arrived.load(SeqCst) { 9 } else { 8 })
-                    .rev()
-                    .collect()
-            }
+            move || (1..=if arrived.load(SeqCst) { 7 } else { 6 }).rev().collect()
         },
         {
             let downloads = downloads.clone();
             move |id| {
                 downloads.fetch_add(1, SeqCst);
                 gmail_message(
-                    if id == 9 { CODE_MAIL } else { "\r\nnotice" },
+                    if id == 7 { CODE_MAIL } else { "\r\nnotice" },
                     Utc::now() - ChronoDuration::seconds(1),
                 )
             }
         },
     );
-    let mut mail = OtpMail::default();
-    let stats = replay(delivery_ms, |delivered| {
-        arrived.store(delivered, SeqCst);
-        let rows = if incremental {
-            adapter.recent_for_otp(900, &mut mail).unwrap()
-        } else {
-            adapter
-                .recent(900)
-                .unwrap()
-                .into_iter()
-                .map(OtpEmail::from)
-                .collect()
-        };
-        let count = downloads.swap(0, SeqCst);
-        (rows, count, count.div_ceil(GMAIL_FETCH_CONCURRENCY))
-    });
-    assert_eq!(lists.load(SeqCst), stats.0);
-    stats
+    let mut gmail_mail = OtpMail::default();
+    assert!(adapter.recent_for_otp(900, &mut gmail_mail).unwrap().is_empty());
+    assert_eq!(downloads.load(SeqCst), 6);
+    assert!(adapter.recent_for_otp(900, &mut gmail_mail).unwrap().is_empty());
+    assert_eq!(downloads.load(SeqCst), 6);
+    arrived.store(true, SeqCst);
+    let rows = adapter.recent_for_otp(900, &mut gmail_mail).unwrap();
+    let (msg, code) = select_email_auth_code(rows, "", Some(TARGET), 300, &[]).unwrap().unwrap();
+    assert_eq!(msg.message_id, "7");
+    assert_eq!(code.expose(), "123456");
+    assert_eq!(downloads.load(SeqCst), 7);
 }
 
 #[test]
-fn otp_replay() {
-    for (rounds, delivery) in [(5, 7000), (6, 11000), (4, 4000)] {
-        let imap_before = replay_imap(delivery, false);
-        let imap_after = replay_imap(delivery, true);
-        let gmail_before = replay_gmail(delivery, false);
-        let gmail_after = replay_gmail(delivery, true);
-        println!(
-            "delivery_ms={delivery} (rounds, bodies, overhead_ms) IMAP {imap_before:?} -> {imap_after:?} Gmail {gmail_before:?} -> {gmail_after:?}"
-        );
-        assert_eq!(imap_before, (rounds, 100 * rounds, 210 * rounds));
-        assert_eq!(imap_after, (rounds, 101, 220 + 10 * rounds));
-        assert_eq!(gmail_before, (rounds, 8 * rounds + 1, 50 * rounds + 20));
-        assert_eq!(gmail_after, (rounds, 9, 60 + 10 * rounds));
+fn duplicate_ids_across_pages_and_dateless_messages_are_handled_cleanly() {
+    let now = Utc::now() - ChronoDuration::seconds(2);
+    let provider = Arc::new(OAuthTokenProvider {
+        provider: String::new(),
+        client_id: String::new(),
+        client_secret: None,
+        token_endpoint: String::new(),
+        state: Mutex::new(OAuthTokenState {
+            refresh_token: SecretString::new(String::new()),
+            access_token: Some(SecretString::new(String::new())),
+            expires_at: f64::INFINITY,
+            pending_refresh_token: None,
+            pending_access_token: None,
+            pending_expires_at: 0.0,
+        }),
+        on_refresh: None,
+        http_post: Arc::new(|_, _, _| unreachable!()),
+    });
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let fetches_cb = fetches.clone();
+    let mut adapter = GmailEmailAdapter::with_transport(
+        String::new(),
+        String::new(),
+        provider,
+        "INBOX".into(),
+        String::new(),
+        Arc::new(move |url, _, _| {
+            let (path, query) = url.split_once('?').unwrap();
+            let value = if path == "messages" {
+                if query.contains("pageToken=p2") {
+                    // Page 2 repeats id "2" due to mailbox shift mid-pagination.
+                    json!({"messages": [{"id": "2"}, {"id": "3"}]})
+                } else {
+                    json!({"messages": [{"id": "1"}, {"id": "2"}], "nextPageToken": "p2"})
+                }
+            } else {
+                fetches_cb.fetch_add(1, SeqCst);
+                let id = path.strip_prefix("messages/").unwrap();
+                gmail_message(
+                    if id == "2" { CODE_MAIL } else { "\r\nnotice" },
+                    now,
+                )
+                .1
+            };
+            Ok((200, serde_json::to_vec(&value).unwrap()))
+        }),
+    );
+    *adapter.label_id.get_mut().unwrap() = Some("INBOX".into());
+
+    let mut mail = OtpMail::default();
+    let rows = adapter.recent_for_otp(900, &mut mail).unwrap();
+    assert_eq!(rows.len(), 1);
+    let (winner, code) = select_email_auth_code(rows, "", Some(TARGET), 300, &[]).unwrap().unwrap();
+    assert_eq!(winner.message_id, "2");
+    assert_eq!(code.expose(), "123456");
+    assert_eq!(fetches.load(SeqCst), 3);
+
+    // Dateless messages must be cached as non-candidates rather than re-fetched every poll.
+    let mut dateless_fetches = 0usize;
+    let mut dateless_mail = OtpMail::default();
+    for _ in 0..3 {
+        let rows = dateless_mail
+            .collect(
+                MailboxKey::Gmail("a".into(), "INBOX".into()),
+                &["nodate", "nodate"],
+                Utc::now(),
+                900,
+                4,
+                |batch| {
+                    dateless_fetches += batch.len();
+                    Ok(vec![EmailMessage {
+                        message_id: "nodate".into(),
+                        account_id: "a".into(),
+                        sender: "auth@example.test".into(),
+                        subject: "Login".into(),
+                        body: "Your code is 123456".into(),
+                        received_at: None,
+                    }])
+                },
+            )
+            .unwrap();
+        assert!(rows.is_empty());
     }
+    assert_eq!(dateless_fetches, 1);
 }
 
 #[test]
