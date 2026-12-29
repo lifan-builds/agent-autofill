@@ -807,6 +807,112 @@ def probe_browser_import(profile_dir: str | Path | None = None) -> dict[str, Any
     }
 
 
+def build_mac_onboarding_steps(
+    *,
+    keychain_ready: bool,
+    keychain_next_action: str = "",
+    browser_pairings: list[dict[str, str]] | None = None,
+    messages_ready: bool = False,
+    messages_next_action: str = "",
+    gmail_connected: bool = False,
+    other_mail_connected: bool = False,
+    extension_hint: str | None = None,
+) -> list[dict[str, Any]]:
+    """Build the concise 3-step Mac first-time guided onboarding checklist."""
+
+    from .cli_parser import extension_install_hint
+
+    pairings = browser_pairings or []
+    paired = bool(pairings)
+
+    if keychain_ready:
+        vault_state = "ready"
+        vault_action = "Vault is encrypted with the macOS Login Keychain."
+    else:
+        vault_state = "needs-action"
+        vault_action = (
+            keychain_next_action.strip()
+            or "Unlock the macOS Login Keychain, then rerun `agent-autofill doctor`."
+        )
+
+    if paired:
+        first = pairings[0]
+        if len(pairings) == 1:
+            pairing_action = (
+                f"Paired and verified for agent '{first['agent_id']}' "
+                f"(expires {first['expires_at']})."
+            )
+        else:
+            pairing_action = (
+                f"Paired and verified ({len(pairings)} active sessions, "
+                f"including agent '{first['agent_id']}')."
+            )
+        pairing_state = "paired"
+    else:
+        install_hint = (extension_hint or extension_install_hint()).rstrip(".")
+        pairing_state = "not-paired"
+        pairing_action = (
+            f"{install_hint}; start `agent-autofill fill-server`, then pair from the popup "
+            "with `agent-autofill pair-browser --agent-id <agent> --extension-id <id>`."
+        )
+
+    if messages_ready:
+        messages_summary = (
+            "Messages.app Accessibility: granted (no Full Disk Access required)."
+        )
+    else:
+        msg_fix = (
+            messages_next_action.strip()
+            or "open System Settings > Privacy & Security > Accessibility, allow Messages.app access, and run `agent-autofill messages-test`"
+        ).rstrip(".")
+        messages_summary = (
+            f"Messages.app Accessibility: not granted (no Full Disk Access required) — {msg_fix}."
+        )
+
+    if gmail_connected:
+        gmail_summary = "Gmail: connected."
+    elif other_mail_connected:
+        gmail_summary = (
+            "Gmail: not connected (another read-only mail source is connected; "
+            "run `agent-autofill email-add-gmail <account-id> <email>` to add Gmail)."
+        )
+    else:
+        gmail_summary = (
+            "Gmail: not connected — run `agent-autofill email-add-gmail <account-id> <email>`."
+        )
+
+    two_factor_ready = messages_ready and (gmail_connected or other_mail_connected)
+    return [
+        {
+            "id": "vault",
+            "step": "1",
+            "title": "Local Keychain Vault",
+            "state": vault_state,
+            "action": vault_action,
+        },
+        {
+            "id": "browser",
+            "step": "2",
+            "title": "Chrome Extension Pairing",
+            "state": pairing_state,
+            "paired": paired,
+            "action": pairing_action,
+        },
+        {
+            "id": "two_factor",
+            "step": "3",
+            "title": "2FA Sources",
+            "state": "ready" if two_factor_ready else "needs-action",
+            "sources": {
+                "messages_accessibility": "ready" if messages_ready else "needs-action",
+                "gmail": "connected" if gmail_connected else "not-connected",
+                "full_disk_access_required": False,
+            },
+            "action": f"{messages_summary} {gmail_summary}",
+        },
+    ]
+
+
 def build_setup_tasks_snapshot(
     *,
     db_path: str | Path | None = None,
@@ -1128,6 +1234,39 @@ def build_setup_tasks_snapshot(
         "skipped": sum(t["skipped"] for t in tasks),
     }
 
+    gmail_connected = False
+    other_mail_connected = False
+    pairings: list[dict[str, str]] = []
+    if broker is not None:
+        from .fill_server import active_browser_pairings
+
+        pairings = active_browser_pairings(broker)
+        unavailable_mail: set[str] = getattr(broker, "unavailable_email_sources", set())
+        for source in getattr(broker, "sources", {}).values():
+            if source.get("kind") != "email":
+                continue
+            source_key = str(source.get("source_id", ""))
+            if source_key in unavailable_mail:
+                continue
+            conn = broker.store.get("connection", source_key)
+            if isinstance(conn, dict) and conn.get("kind") == "gmail":
+                gmail_connected = True
+            else:
+                other_mail_connected = True
+
+    onboarding = build_mac_onboarding_steps(
+        keychain_ready=keychain_effective_state == "ready",
+        keychain_next_action=str(keychain.get("next_action", "")),
+        browser_pairings=pairings,
+        messages_ready=messages_task_state == "ready",
+        messages_next_action=(
+            "open System Settings > Privacy & Security > Accessibility, allow Messages.app access, "
+            "and run `agent-autofill messages-test`"
+        ),
+        gmail_connected=gmail_connected,
+        other_mail_connected=other_mail_connected,
+    )
+
     return {
         "protocol_version": 1,
         "states": list(PERMISSION_STATES),
@@ -1138,4 +1277,5 @@ def build_setup_tasks_snapshot(
         "active_executable": mcp.get("active_resolved_executable", ""),
         "tasks": tasks,
         "explicitly_excluded": EXPLICITLY_EXCLUDED_PERMISSIONS,
+        "onboarding": onboarding,
     }

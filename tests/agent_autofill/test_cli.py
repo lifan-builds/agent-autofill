@@ -1645,3 +1645,93 @@ def test_top_level_help_lists_credentials_subcommand(capsys):
     assert "list saved credential metadata without secrets" in help_text
     assert "revoke-agent" in help_text
     assert "revoke an MCP agent identity and its active grants" in help_text
+
+
+def test_init_and_doctor_show_three_step_mac_onboarding_and_pairing(monkeypatch, capsys, tmp_path):
+    from agent_autofill import status as status_mod
+    from agent_autofill.fill_server import pair_browser
+
+    broker = _broker()
+    broker.create_agent("codex")
+    db_file = tmp_path / "vault.sqlite3"
+    monkeypatch.setattr(cli, "_broker", lambda _path: broker)
+    monkeypatch.setattr(
+        status_mod,
+        "_local_source_snapshot",
+        lambda: {
+            "chrome_profiles": 1,
+            "chrome_status": "available",
+            "messages_status": "needs-action",
+            "messages_permission_state": "needs_action",
+            "messages_probe": {
+                "state": "needs_action",
+                "messages_status": "needs-action",
+                "summary": "Messages.app Accessibility not granted",
+                "next_action": "Open System Settings > Privacy & Security > Accessibility and allow Messages.app access",
+            },
+        },
+    )
+
+    # 1. `init` TTY output shows all 3 steps with not-paired status.
+    assert cli.main(["--db", str(db_file), "init"]) == 0
+    tty_out = capsys.readouterr().out
+    assert "Initialized encrypted broker database at" in tty_out
+    assert "3-step Mac setup checklist:" in tty_out
+    assert "1. Local Keychain Vault" in tty_out
+    assert "2. Chrome Extension Pairing [not-paired]" in tty_out
+    assert "3. 2FA Sources [needs-action]" in tty_out
+    assert "no Full Disk Access required" in tty_out
+    assert "email-add-gmail" in tty_out
+
+    # 2. `pair-browser` verifies the pairing handshake cleanly.
+    ext_id = "b" * 32
+    code = "a" * 64
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt: code)
+    assert (
+        cli.main(["--db", str(db_file), "pair-browser", "--agent-id", "codex", "--extension-id", ext_id])
+        == 0
+    )
+    pair_out = capsys.readouterr().out
+    assert "paired and verified for agent 'codex'" in pair_out
+
+    # 3. Connect Gmail + confirm `init --json` and `doctor --json` reflect paired + Gmail connected.
+    broker.store.put("connection", "personal", {"source_id": "personal", "kind": "gmail"})
+    broker.add_source("personal", "email", "Personal Gmail")
+    assert cli.main(["--db", str(db_file), "init", "--json"]) == 0
+    init_payload = json.loads(capsys.readouterr().out)
+    assert init_payload["onboarding"][1]["state"] == "paired"
+    assert init_payload["onboarding"][1]["paired"] is True
+    assert init_payload["onboarding"][2]["sources"]["gmail"] == "connected"
+    assert init_payload["onboarding"][2]["sources"]["full_disk_access_required"] is False
+
+    assert cli.main(["--db", str(db_file), "doctor", "--json"]) == 0
+    doctor_payload = json.loads(capsys.readouterr().out)
+    assert doctor_payload["onboarding"][1]["state"] == "paired"
+    assert doctor_payload["onboarding"][2]["sources"]["gmail"] == "connected"
+    # Verify verifier hash / pairing secret never leaks into JSON output.
+    raw_doctor = json.dumps(doctor_payload)
+    assert code not in raw_doctor
+    assert ext_id not in raw_doctor
+
+    # Pair helper still works cleanly when invoked directly.
+    pair_browser(broker, "codex", "c" * 32, "e" * 64)
+
+
+def test_init_reports_actionable_keychain_fix_on_startup_failure(monkeypatch, capsys, tmp_path):
+    def fail_open(_path):
+        raise RuntimeError("Login Keychain is locked")
+
+    monkeypatch.setattr(cli, "_broker", fail_open)
+    db_file = tmp_path / "locked.sqlite3"
+
+    assert cli.main(["--db", str(db_file), "init"]) == 1
+    out = capsys.readouterr().out
+    assert "Agent Autofill init: needs-attention" in out
+    assert "Fix:" in out
+    assert "1. Local Keychain Vault [needs-action]" in out
+
+    assert cli.main(["--db", str(db_file), "init", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "needs-attention"
+    assert payload["onboarding"][0]["state"] == "needs-action"
+    assert "Unlock" in payload["onboarding"][0]["action"]

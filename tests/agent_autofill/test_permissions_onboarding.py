@@ -538,6 +538,94 @@ def test_af_t7_explicit_exclusions_and_no_default_fda_apple_mail_contacts():
     assert messages_task["details"]["advanced_fda"]["collapsed_by_default"] is True
 
 
+def test_mac_three_step_onboarding_is_concise_and_actionable():
+    from agent_autofill.fill_server import pair_browser
+    from agent_autofill.service import Broker
+    from agent_autofill.storage import Store
+
+    snapshot = build_setup_tasks_snapshot(
+        db_path="/tmp/nonexistent-test-vault.sqlite3",
+        keychain_probe={
+            "state": "needs_action",
+            "summary": "Login Keychain is locked",
+            "next_action": "Unlock the login Keychain and rerun `agent-autofill doctor`",
+        },
+        messages_probe={
+            "state": "needs_action",
+            "messages_status": "app-not-running",
+            "summary": "Messages.app is not running",
+            "next_action": "Open Messages.app",
+        },
+        browser_probe={
+            "state": "needs_action",
+            "summary": "Chrome profile not found",
+            "next_action": "Install Chrome",
+        },
+        mcp_probe={"state": "ready"},
+    )
+    steps = snapshot["onboarding"]
+    assert [(step["step"], step["title"]) for step in steps] == [
+        ("1", "Local Keychain Vault"),
+        ("2", "Chrome Extension Pairing"),
+        ("3", "2FA Sources"),
+    ]
+    assert steps[0]["state"] == "needs-action"
+    assert "Unlock" in steps[0]["action"]
+    assert steps[1]["state"] == "not-paired"
+    assert steps[1]["paired"] is False
+    assert "chrome://extensions" in steps[1]["action"]
+    assert "pair-browser" in steps[1]["action"]
+    assert steps[2]["state"] == "needs-action"
+    assert steps[2]["sources"] == {
+        "messages_accessibility": "needs-action",
+        "gmail": "not-connected",
+        "full_disk_access_required": False,
+    }
+    assert "no Full Disk Access required" in steps[2]["action"]
+    assert "Accessibility" in steps[2]["action"]
+    assert "email-add-gmail" in steps[2]["action"]
+
+    # When vault, pairing, Messages Accessibility, and Gmail are all ready:
+    broker = Broker(Store(":memory:", key=b"k" * 32))
+    broker.create_agent("codex")
+    pair_browser(broker, "codex", "a" * 32, "f" * 64)
+    broker.store.put("connection", "personal", {"source_id": "personal", "kind": "gmail"})
+    broker.add_source("personal", "email", "Personal Gmail")
+
+    ready_snapshot = build_setup_tasks_snapshot(
+        db_path="/tmp/nonexistent-test-vault.sqlite3",
+        broker=broker,
+        keychain_probe={"state": "ready", "summary": "Keychain ready", "next_action": ""},
+        messages_probe={"state": "ready", "messages_status": "ready", "summary": "Ready", "next_action": ""},
+        browser_probe={"state": "ready", "summary": "Chrome detected", "next_action": ""},
+        mcp_probe={"state": "ready"},
+    )
+    ready_steps = ready_snapshot["onboarding"]
+    assert ready_steps[0]["state"] == "ready"
+    assert ready_steps[1]["state"] == "paired"
+    assert ready_steps[1]["paired"] is True
+    assert "codex" in ready_steps[1]["action"]
+    assert ready_steps[2]["state"] == "ready"
+    assert ready_steps[2]["sources"] == {
+        "messages_accessibility": "ready",
+        "gmail": "connected",
+        "full_disk_access_required": False,
+    }
+
+    # Revoking the paired agent drops pairing status back to not-paired.
+    broker.revoke_agent("codex")
+    revoked_snapshot = build_setup_tasks_snapshot(
+        db_path="/tmp/nonexistent-test-vault.sqlite3",
+        broker=broker,
+        keychain_probe={"state": "ready", "summary": "Keychain ready", "next_action": ""},
+        messages_probe={"state": "ready", "messages_status": "ready", "summary": "Ready", "next_action": ""},
+        browser_probe={"state": "ready", "summary": "Chrome detected", "next_action": ""},
+        mcp_probe={"state": "ready"},
+    )
+    assert revoked_snapshot["onboarding"][1]["state"] == "not-paired"
+    assert revoked_snapshot["onboarding"][1]["paired"] is False
+
+
 # ---------------------------------------------------------------------------
 # /setup HTTP route, CSRF, state machine, Light/Dark, blocked_os_auth guard
 # ---------------------------------------------------------------------------

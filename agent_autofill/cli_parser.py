@@ -82,7 +82,8 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
         title="commands",
         metavar="{start,status,demo,data,access,...}",
     )
-    sub.add_parser("init", help="create/open the encrypted local database")
+    init_cmd = sub.add_parser("init", help="create/open the encrypted local database and show 3-step setup")
+    init_cmd.add_argument("--json", action="store_true", help="print machine-readable JSON")
     profile = sub.add_parser("profile", help="manage local profile fields")
     ps = profile.add_subparsers(dest="profile_command", required=True)
     setp = ps.add_parser("set")

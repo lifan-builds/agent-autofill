@@ -85,6 +85,34 @@ def test_cws_rejects_wrong_size_icon_before_writing_archive(extension, tmp_path)
     assert not (tmp_path / "dist").exists()
 
 
+def test_cws_store_screenshot_and_docs_are_ready_for_listing():
+    screenshot = SOURCE.parent / "docs" / "cws-assets" / "store-screenshot-01.png"
+    assert screenshot.is_file()
+    data = screenshot.read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    assert data.endswith(b"IEND\xaeB\x60\x82")
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    assert (width, height) == (1280, 800)
+
+    icon128 = (SOURCE / "icons" / "128.png").read_bytes()
+    assert icon128.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    assert (int.from_bytes(icon128[16:20], "big"), int.from_bytes(icon128[20:24], "big")) == (128, 128)
+
+    privacy = (SOURCE.parent / "docs" / "chrome-web-store-privacy.md").read_text(encoding="utf-8")
+    assert "zero-plaintext" in privacy.lower()
+    assert "127.0.0.1:8766" in privacy
+    assert "no remote" in privacy.lower() or "zero remote" in privacy.lower()
+
+    listing = (SOURCE.parent / "docs" / "chrome-web-store-listing.md").read_text(encoding="utf-8")
+    manifest = json.loads((SOURCE / "manifest.json").read_bytes())
+    assert manifest["description"] in listing
+    for perm in manifest["permissions"]:
+        assert perm in listing
+    assert "Single purpose" in listing
+    assert "store-screenshot-01.png" in listing
+
+
 @pytest.mark.parametrize("url", [None, "https://chromewebstore.google.com/detail/" + "a" * 32])
 def test_extension_install_instructions(monkeypatch, capsys, url):
     monkeypatch.setattr(cli_parser, "CHROME_WEB_STORE_URL", url)

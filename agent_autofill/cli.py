@@ -83,6 +83,7 @@ from .form_policy import (
 from .local import default_database_path
 from .service import Broker
 from .status import (
+    _print_onboarding_checklist,
     _print_status,
     _safe_email_match_metadata,
     _startup_failure_snapshot,
@@ -589,15 +590,20 @@ def _cmd_mcp_install(_parser_obj: argparse.ArgumentParser, args: argparse.Namesp
 
 
 def _cmd_pair_browser(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    from .fill_server import pair_browser
+    from .fill_server import pair_browser, verify_browser_pairing
 
     print("This extension session may discover approved login requests for this agent for eight hours.")
     code = getpass.getpass("Pairing code from the extension (not echoed): ")
     try:
-        pair_browser(_broker(args.db), args.agent_id, args.extension_id, code)
+        broker = _broker(args.db)
+        pair_browser(broker, args.agent_id, args.extension_id, code)
+        verified = verify_browser_pairing(broker, args.extension_id, code)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    print("Browser session paired. Refresh requests in the extension.")
+    print(
+        f"Browser session paired and verified for agent '{verified['agent_id']}' "
+        f"(expires {verified['expires_at']}). Refresh requests in the extension."
+    )
     return 0
 
 
@@ -641,8 +647,26 @@ def _cmd_email_test_thunderbird(_parser_obj: argparse.ArgumentParser, args: argp
     return 0
 
 
-def _cmd_init(_broker_obj: Broker, args: argparse.Namespace) -> int:
-    print(f"Initialized encrypted broker database at {Path(args.db).absolute()}")
+def _cmd_init(broker: Broker, args: argparse.Namespace) -> int:
+    db_abs = str(Path(args.db).absolute())
+    snapshot = _status_snapshot(broker)
+    onboarding = cast(list[dict[str, Any]], snapshot["onboarding"])
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "database": db_abs,
+                    "status": snapshot["status"],
+                    "next_action": snapshot["next_action"],
+                    "onboarding": onboarding,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    print(f"Initialized encrypted broker database at {db_abs}")
+    _print_onboarding_checklist(onboarding)
     return 0
 
 
@@ -1714,6 +1738,28 @@ def _dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     try:
         broker = _broker(args.db)
     except RuntimeError as exc:
+        if args.command == "init":
+            snapshot = _startup_failure_snapshot(exc, db_path=args.db)
+            onboarding = cast(list[dict[str, Any]], snapshot["onboarding"])
+            if getattr(args, "json", False):
+                print(
+                    json.dumps(
+                        {
+                            "database": str(Path(args.db).absolute()),
+                            "status": snapshot["status"],
+                            "next_action": snapshot["next_action"],
+                            "keychain": snapshot["keychain"],
+                            "onboarding": onboarding,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+            else:
+                print(f"Agent Autofill init: {snapshot['status']}")
+                _print_fix(str(snapshot["next_action"]))
+                _print_onboarding_checklist(onboarding)
+            return 1
         if args.command in {"quickstart", "status", "doctor"}:
             snapshot = _startup_failure_snapshot(exc, db_path=args.db)
             _print_status(

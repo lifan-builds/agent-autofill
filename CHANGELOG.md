@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.10
+
+- Prepared Chrome Web Store submission readiness: verified reproducible MV3 archive (`scripts/package_cws.py`), 128x128 icon + crisp 1280x800 extension UI store screenshot (`docs/cws-assets/store-screenshot-01.png`), public privacy policy (`docs/chrome-web-store-privacy.md`), and CWS listing metadata/permission justifications (`docs/chrome-web-store-listing.md`).
+- Added the concise 3-step Mac first-time guided onboarding checklist to `agent-autofill init` (with `--json` support and actionable Keychain failure guidance) and `agent-autofill doctor`:
+  1. Local Keychain Vault verification/creation with single actionable unlock/fix guidance.
+  2. Chrome Extension Pairing status (`paired` vs `not-paired`), 1-step load/pair guidance, and handshake verification in `agent-autofill pair-browser`.
+  3. 2FA Sources readiness reporting for zero-FDA Messages.app Accessibility and Gmail connection status with exact macOS System Settings / CLI next steps.
+
 ## 0.3.9
 
 - Fixed PyPI README documentation and image links so first-time users reach the hosted guides from the package page.

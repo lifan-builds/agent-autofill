@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from . import __version__
 from .chrome import ChromeImportError, default_profile
+from .fill_server import active_browser_pairings
 from .form_policy import get_form_submission_policy
 from .messages_adapter import (
     MacMessagesAdapter,
@@ -25,6 +26,7 @@ from .permissions import (
     EXPLICITLY_EXCLUDED_PERMISSIONS,
     PERMISSION_STATES,
     TOUCH_ID_NOTE,
+    build_mac_onboarding_steps,
     classify_keychain_error,
     inspect_mcp_clients,
     probe_browser_import,
@@ -272,6 +274,11 @@ def _startup_failure_snapshot(
             "mcp_clients": mcp_clients,
             "explicitly_excluded": EXPLICITLY_EXCLUDED_PERMISSIONS,
         },
+        "onboarding": _onboarding_steps(
+            None,
+            keychain=keychain_payload,
+            local_sources={"messages_status": "unknown"},
+        ),
     }
 
 
@@ -367,6 +374,72 @@ def _source_statuses(broker: Broker) -> list[dict[str, str]]:
             }
         )
     return statuses
+
+
+def _mail_connection_flags(broker: Broker | None) -> tuple[bool, bool]:
+    """Return ``(gmail_connected, other_mail_connected)`` from metadata only."""
+
+    if broker is None:
+        return False, False
+    unavailable: set[str] = getattr(broker, "unavailable_email_sources", set())
+    email_adapters = getattr(broker, "email_adapters", {})
+    gmail_connected = False
+    other_connected = False
+    for source in broker.sources.values():
+        if source.get("kind") != "email":
+            continue
+        source_id = source.get("source_id")
+        source_key = str(source_id) if source_id is not None else ""
+        if source_key in unavailable:
+            continue
+        conn = broker.store.get("connection", source_key)
+        if isinstance(conn, dict) and conn.get("kind") == "gmail":
+            gmail_connected = True
+        elif isinstance(conn, dict) or source_key in email_adapters:
+            other_connected = True
+    return gmail_connected, other_connected
+
+
+def _onboarding_steps(
+    broker: Broker | None,
+    *,
+    keychain: dict[str, Any],
+    local_sources: dict[str, Any],
+    mail_ready: int = 0,
+) -> list[dict[str, Any]]:
+    """Return the three concise macOS first-run checks shown by ``init`` and ``doctor``."""
+
+    gmail_connected, other_mail_connected = _mail_connection_flags(broker)
+    if mail_ready > 0 and not gmail_connected:
+        other_mail_connected = True
+    messages_probe = local_sources.get("messages_probe")
+    messages_next_action = (
+        str(messages_probe.get("next_action", ""))
+        if isinstance(messages_probe, dict)
+        else ""
+    )
+    if "Accessibility" not in messages_next_action:
+        messages_next_action = (
+            "open System Settings > Privacy & Security > Accessibility, allow Messages.app access, "
+            "and run `agent-autofill messages-test`"
+        )
+    return build_mac_onboarding_steps(
+        keychain_ready=keychain.get("status") == "ready",
+        keychain_next_action=str(keychain.get("next_action", "")),
+        browser_pairings=active_browser_pairings(broker) if broker is not None else [],
+        messages_ready=local_sources.get("messages_status") == "ready",
+        messages_next_action=messages_next_action,
+        gmail_connected=gmail_connected,
+        other_mail_connected=other_mail_connected,
+    )
+
+
+def _print_onboarding_checklist(steps: list[dict[str, Any]]) -> None:
+    """Render the 3-step Mac guided onboarding checklist for TTY output."""
+
+    print("3-step Mac setup checklist:")
+    for step in steps:
+        print(f"  {step['step']}. {step['title']} [{step['state']}] — {step['action']}")
 
 
 def _safe_email_match_metadata(matches: object) -> list[dict[str, object]]:
@@ -511,6 +584,12 @@ def _status_snapshot(
     status = "needs-attention" if attention else "ready"
     email_items = [item for item in source_statuses if item["kind"] == "email"]
     mail_ready_count = sum(item["status"] == "ready" for item in email_items)
+    onboarding = _onboarding_steps(
+        broker,
+        keychain=keychain,
+        local_sources=local_sources,
+        mail_ready=mail_ready_count,
+    )
     keychain_perm_state = str(keychain.get("permission_state", "unknown"))
     if keychain_perm_state == "ready" and mcp_clients["state"] == "host_mismatch":
         keychain_perm_state = "host_mismatch"
@@ -596,6 +675,7 @@ def _status_snapshot(
         "attention": attention,
         "local_sources": local_sources,
         "permissions": permissions_block,
+        "onboarding": onboarding,
     }
 
 
@@ -621,6 +701,9 @@ def _print_status(
     if isinstance(update, dict):
         print(f"Check for updates with {update['check_command']}")
     print(f"Next action: {snapshot['next_action']}")
+    onboarding = snapshot.get("onboarding")
+    if isinstance(onboarding, list):
+        _print_onboarding_checklist(onboarding)
     print("Summary is metadata-only; stored values and secrets are omitted.")
     broker = cast(dict[str, Any], snapshot["broker"])
     keychain = cast(dict[str, Any], snapshot["keychain"])

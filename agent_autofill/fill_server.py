@@ -94,6 +94,48 @@ def pair_browser(broker: Broker, agent_id: str, extension_id: str, token: str) -
     })
 
 
+def verify_browser_pairing(broker: Broker, extension_id: str, token: str) -> dict[str, str]:
+    """Verify a stored browser-pairing handshake and return safe metadata."""
+    payload = json.dumps({"pairing_token": token}).encode("utf-8")
+    try:
+        _, agent_id, _ = _verify_paired_request(
+            broker, payload, f"chrome-extension://{extension_id}"
+        )
+    except _RequestError as exc:
+        raise ValueError(str(exc.body.get("error", "Browser pairing verification failed"))) from None
+    pairing = broker.store.get("browser-pairing", extension_id)
+    assert isinstance(pairing, dict)
+    return {"agent_id": agent_id, "expires_at": str(pairing["expires_at"])}
+
+
+def active_browser_pairings(broker: Broker) -> list[dict[str, str]]:
+    """Return metadata for active, unexpired browser pairings bound to active agents."""
+    now = datetime.now(UTC)
+    active: list[dict[str, str]] = []
+    for row in broker.store.db.execute(
+        "select key from kv where namespace='browser-pairing'"
+    ).fetchall():
+        item = broker.store.get("browser-pairing", row["key"])
+        if not isinstance(item, dict) or not item.get("verifier"):
+            continue
+        raw_expiry = item.get("expires_at")
+        if not isinstance(raw_expiry, str):
+            continue
+        expiry = datetime.fromisoformat(raw_expiry)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=UTC)
+        if expiry <= now:
+            continue
+        agent_id = item.get("agent_id")
+        if not isinstance(agent_id, str):
+            continue
+        identity = broker.store.get("agent", agent_id)
+        if not identity or identity.get("revoked"):
+            continue
+        active.append({"agent_id": agent_id, "expires_at": raw_expiry})
+    return active
+
+
 def pending_payload(broker: Broker, payload: bytes, origin: str | None) -> tuple[int, dict]:
     """Return matching approved handoffs only to an explicitly paired extension."""
     try:
