@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 284 56" width="284" height="56" role="img" aria-label="Agent Autofill">
+  <rect x="4" y="6" width="44" height="44" rx="10" fill="#13232f" stroke="#2d5a52" stroke-width="1.5"/>
+  <path d="M20 24v-3.5a6 6 0 0 1 12 0V24" fill="none" stroke="#80ebce" stroke-width="2.2" stroke-linecap="round"/>
+  <rect x="16" y="24" width="20" height="15" rx="3.5" fill="none" stroke="#80ebce" stroke-width="2.2"/>
+  <circle cx="26" cy="30.5" r="2.2" fill="#80ebce"/>
+  <path d="M26 32.7V35.5" stroke="#80ebce" stroke-width="2" stroke-linecap="round"/>
+  <text x="60" y="38" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="30" font-weight="700" letter-spacing="-0.8"><tspan fill="#e6edf3">Agent</tspan><tspan fill="#80ebce"> Autofill</tspan></text>
+</svg>

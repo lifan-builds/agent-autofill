@@ -1,14 +1,42 @@
 # Agent Autofill
 
-> Local-first personal data vault and MCP broker for AI agents on macOS with origin-bound credential handoff.
+> Chrome Autofill for AI agents: local-first encrypted personal vault and MCP broker (Python + optional Rust) with zero-plaintext, origin-bound credential handoff and zero-Full-Disk-Access macOS Messages 2FA.
 
-## Links
-- GitHub: https://github.com/lifan-builds/agent-autofill
-- Showcase: https://clifan.com/agent-autofill/
-- Interactive Walkthrough Demo: https://clifan.com/agent-autofill/demo/ (supports `?step=1`..`?step=6`)
-- License: Apache-2.0
+## Quickstart & Setup
+- Register MCP server + skill across detected clients (Claude Code, Antigravity, Codex, Cursor, DeepSeek Harness):
+  `uvx --from agent-autofill agent-autofill plugin-setup --all`
+- Initialize local encrypted vault & run 10s memory-only synthetic check:
+  `uvx agent-autofill init && uvx agent-autofill demo`
+- Persistent CLI install: `uv tool install agent-autofill` (or `pipx install agent-autofill`), then `agent-autofill mcp-install --client <claude|codex|cursor|antigravity> --write`.
+- Native Rust server (`agent-autofill-rs`): shares the same Keychain + Fernet SQLite vault without migration (`agent-autofill-rs serve --service <client>`).
 
-## Key Capabilities
-- Stores profile fields, credentials, and financial records locally with encryption; never sends vault values to cloud backends.
-- Exposes value-free inventory and metadata previews to AI agents via MCP, requiring explicit human consent before origin-bound delivery.
-- Supports Chrome profile import, email/Messages verification code retrieval, and per-grant revocation.
+## Security & Architecture Invariants
+- **Information-only & local-first**: Broker never drives browsers, sends outbound messages, or submits forms.
+- **Zero-plaintext boundary**: Passwords, full card numbers, CVVs, mailbox tokens, message bodies, and OTPs never appear in logs, metadata listings, or audits.
+- **Opaque-handle delivery**: `delivery="extension"` or `delivery="fmu"` issues a 60-second, single-use, origin-bound handle resolved locally on `127.0.0.1` so plaintext never enters LLM prompts.
+- **Storage**: Fernet-encrypted SQLite vault with keys and connector secrets stored in the OS credential store (macOS Keychain).
+- **Zero-FDA 2FA**: Reads incoming SMS/iMessage codes via `faster-mac-use` (`fmu-ax`) Accessibility snapshots of `Messages.app` without Full Disk Access or `chat.db` copies, plus read-only Gmail OAuth, IMAP, and TOTP.
+- **Human submission gate**: Acting agents must pause for fresh confirmation before external submits; financial forms always require confirmation.
+
+## Core MCP Surface (`io.github.lifan-builds/agent-autofill`)
+- Default profile exposes 13 core tools + `autofill_tools` router (`list` / `describe` / `call`) for all 31 operations; pass `--profile full` for all 31 tools directly.
+- Key tools: `get_task_context`, `list_sources`, `match_form_fields`, `record_form_mapping_feedback`, `list_credentials` / `match_credentials`, `request_credential`, `generate_and_store_password`, `request_profile_fields`, `request_otp`, `request_auth_code`, `request_messages_auth_code`, `write_records`.
+
+## Primary Links & Docs
+- Repository: https://github.com/lifan-builds/agent-autofill
+- README (EN): https://github.com/lifan-builds/agent-autofill/blob/main/README.md
+- README (ZH): https://github.com/lifan-builds/agent-autofill/blob/main/README_CN.md
+- Agent Skill: https://github.com/lifan-builds/agent-autofill/blob/main/.agents/skills/agent-autofill/SKILL.md
+- Docs Hub: https://github.com/lifan-builds/agent-autofill/blob/main/docs/index.md
+- Architecture & Operator Guide: https://github.com/lifan-builds/agent-autofill/blob/main/docs/agent-autofill.md
+- CLI Cookbook: https://github.com/lifan-builds/agent-autofill/blob/main/docs/cli.md
+- Chrome Seed Onboarding: https://github.com/lifan-builds/agent-autofill/blob/main/docs/chrome-seed-onboarding.md
+- Access Modes: https://github.com/lifan-builds/agent-autofill/blob/main/docs/access-modes.md
+- Troubleshooting: https://github.com/lifan-builds/agent-autofill/blob/main/docs/troubleshooting.md
+- Interactive Walkthrough Demo: https://clifan.com/agent-autofill/demo/
+- Website: https://clifan.com/agent-autofill/
+
+## License & Attribution
+- Core engine, CLI, Python/Rust MCP servers, and Chrome extension: `AGPL-3.0-only` with Section 7 attribution in `ATTRIBUTION.md`.
+- Agent Skill docs (`.agents/skills/agent-autofill/` and `agent_autofill/bundle/skills/agent-autofill/`): `MIT`.
+- Required attribution for copies/derivatives: `Based on Agent Autofill by lifan-builds (https://github.com/lifan-builds/agent-autofill)`
