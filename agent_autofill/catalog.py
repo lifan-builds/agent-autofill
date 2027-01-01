@@ -559,6 +559,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional configured Messages source ID; defaults to the single configured Mac Messages source.",
                 },
+                "challenge_started_at": {
+                    "type": "string",
+                    "description": "UTC timestamp ending in Z when the current SMS was requested. Reject older codes even within max_age_seconds. Requires precise message timestamps, unavailable from sidebar previews.",
+                },
                 "target_origin": {"type": "string"},
                 "purpose": {"type": "string"},
                 "max_age_seconds": {
@@ -789,7 +793,7 @@ _CORE = {
     "request_auth_code": "Email code by sender domain. Explicit mailbox-read skips matching.",
     "request_auth_code_for_recipient": "Match code by recipient and origin.",
     "match_email_sources": "Resolve recipient.",
-    "request_messages_auth_code": "SMS/iMessage code. Explicit messages-read skips origin matching.",
+    "request_messages_auth_code": "SMS. challenge_started_at uses UTC Z. messages-read skips origin matching.",
     "report_issue": "Draft or submit a redacted GitHub issue after user confirmation.",
 }
 

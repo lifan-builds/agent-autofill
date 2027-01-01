@@ -29,6 +29,7 @@ pub enum BrokerError {
         reason: String,
         message: String,
         next_action: String,
+        retryable: bool,
     },
 
     #[error("{message}")]
@@ -81,8 +82,10 @@ impl BrokerError {
         message: impl Into<String>,
         next_action: impl Into<String>,
     ) -> Self {
+        let reason = reason.into();
         Self::AuthCode {
-            reason: reason.into(),
+            retryable: reason == "otp_not_found",
+            reason,
             message: message.into(),
             next_action: next_action.into(),
         }

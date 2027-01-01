@@ -795,8 +795,8 @@ def test_core_budget_and_full_compatibility(monkeypatch, capsys):
     # Pin o200k_base measurements to exact frames so offline CI needs no tokenizer download.
     # Remeasure via len(tiktoken.get_encoding("o200k_base").encode(wire(reply).decode())).
     measured = {
-        "a0b901683a5c877c29758b39f01569ea631c30ce49eec3eddd0a79793a589099": 2020,
-        "fe0d2a119803f239b9a0b5570da9017b48a5c148a07528d32429240702ecb394": 5324,
+        "edd69d27edc0862de1cedc2c1e928939d967274f6078d4f779c515d1d6e810ba": 2032,
+        "71e32b0524ab4c1484361ffb9fc941c52b9de20f98e0d81a1678d16613809481": 5366,
     }
     assert measured[hashlib.sha256(wire(core)).hexdigest()] <= (
         0.38 * measured[hashlib.sha256(wire(full)).hexdigest()]

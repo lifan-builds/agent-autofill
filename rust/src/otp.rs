@@ -742,7 +742,7 @@ pub(crate) fn poll_with<T>(
     let mut elapsed = 0;
     for step in [1, 2, 4, 7, 11, 16, 22, 29, 30] {
         let result = attempt();
-        if !matches!(&result,Err(BrokerError::AuthCode{reason,..}) if reason=="otp_not_found") {
+        if !matches!(&result, Err(BrokerError::AuthCode { retryable: true, .. })) {
             return result;
         }
         let used = elapsed.max(clock());
@@ -890,7 +890,7 @@ impl Broker {
             for channel in &selected {
                 crate::telemetry::otp_attempt(channel);
                 let result = if *channel == "messages" {
-                    self.messages_once(agent, args)
+                    self.messages_once(agent, args, None)
                 } else {
                     self.email_once(agent, args, &mut mail)
                 };
@@ -1222,7 +1222,7 @@ impl Broker {
                 };
                 forwarded.insert("origin_policy".into(), mapped);
             }
-            return self.messages_once(agent_id, &forwarded);
+            return self.messages_once(agent_id, &forwarded, None);
         }
 
         let origin_policy = normalize_otp_origin_policy(params.get("origin_policy"))?;
@@ -1540,13 +1540,27 @@ impl Broker {
         params: &Map<String, Value>,
     ) -> Result<Value, BrokerError> {
         let delivery = crate::handles::Delivery::parse(params)?;
-        delivery.finish(self, self.poll(params, || self.messages_once(agent_id, params))?)
+        let started = match params.get("challenge_started_at") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                raw.as_str()
+                    .filter(|s| s.ends_with('Z'))
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .ok_or_else(|| BrokerError::Invalid(
+                        "challenge_started_at must be a UTC timestamp ending in Z".into(),
+                    ))?
+                    .with_timezone(&Utc),
+            ),
+        };
+        let result = self.poll(params, || self.messages_once(agent_id, params, started))?;
+        delivery.finish(self, result)
     }
 
     fn messages_once(
         &self,
         agent_id: &str,
         params: &Map<String, Value>,
+        started: Option<DateTime<Utc>>,
     ) -> Result<Value, BrokerError> {
         let policy = normalize_messages_otp_origin_policy(params.get("origin_policy"))?;
         let max_age_seconds = parse_max_age_seconds(params.get("max_age_seconds"))?;
@@ -1680,7 +1694,15 @@ impl Broker {
                     continue;
                 }
             }
-            if age > max_age_seconds as f64 {
+            // The sidebar can stamp a relative "Now" with the observation time.
+            if started.is_some() && m.message_id.starts_with("ax:") {
+                return Err(BrokerError::auth_code(
+                    "otp_timestamp_unavailable",
+                    "Messages sidebar timestamps cannot establish challenge freshness",
+                    "Use a configured source with precise message timestamps",
+                ));
+            }
+            if age > max_age_seconds as f64 || started.is_some_and(|t| received_at < t) {
                 stale = true;
                 continue;
             }
@@ -1691,11 +1713,12 @@ impl Broker {
 
         if candidates.is_empty() {
             if stale {
-                return Err(BrokerError::auth_code(
-                    "otp_stale",
-                    "Only expired authentication codes were found in Messages",
-                    "Request a new SMS code on the website, then retry",
-                ));
+                return Err(BrokerError::AuthCode {
+                    reason: "otp_stale".into(),
+                    message: "Only expired or pre-challenge codes were found in Messages".into(),
+                    next_action: "Check the current challenge and Messages delivery before retrying".into(),
+                    retryable: true,
+                });
             }
             if unmatched {
                 return Err(BrokerError::auth_code(
@@ -1909,6 +1932,52 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::{messages_otp_matches_target, otp_sender_matches, poll_with, BrokerError};
+
+    #[test]
+    fn stale_sms_waits_for_fresh_match() {
+        use crate::{broker::Broker, messages_adapter::TextMessage, storage::Store};
+        use chrono::{Duration, Utc};
+        use serde_json::json;
+
+        let mut broker = Broker::new(Store::open_in_memory(None).unwrap()).unwrap();
+        let agent = "service:fixture";
+        broker.create_agent(agent).unwrap();
+        broker.enable_trusted_local(agent).unwrap();
+        let text = |id: &str, age| TextMessage {
+            message_id: id.into(),
+            conversation_id: "thread".into(),
+            sender: "Care".into(),
+            body: format!("Care verification code is {}", "71".repeat(3)),
+            sent_at: Some((Utc::now() - Duration::seconds(age)).to_rfc3339()),
+        };
+        let args = json!({"target_origin":"https://care.test","purpose":"login",
+                          "wait_seconds":0,"max_age_seconds":105});
+        let request = |b: &Broker| b.request_messages_auth_code(agent, args.as_object().unwrap());
+        for delay in [21, 3] {
+            let seconds = std::cell::Cell::new(0);
+            let result = poll_with(
+                20,
+                || seconds.get(),
+                |t| seconds.set(seconds.get() + t),
+                || {
+                    let mut rows = vec![text("expired", 120)];
+                    if seconds.get() >= delay {
+                        rows.push(text("fresh", 0));
+                    }
+                    broker.set_memory_texts(rows);
+                    request(&broker)
+                },
+            );
+            if delay > 20 {
+                assert!(matches!(result, Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_stale"));
+                assert_eq!(seconds.get(), 20);
+            } else {
+                assert_eq!(result.unwrap()["provenance"]["message_id"], "fresh");
+                assert_eq!(seconds.get(), 4);
+                assert!(matches!(request(&broker), Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"));
+            }
+        }
+    }
 
     #[test]
     fn polling_uses_one_deadline_and_stops_on_terminal_results() {

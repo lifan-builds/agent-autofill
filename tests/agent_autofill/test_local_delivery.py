@@ -3,6 +3,8 @@
 import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
@@ -166,6 +168,67 @@ def test_adaptive_poll(monkeypatch, channel, delay):
     assert inbox.reads == [
         t for t in [0, 1, 2, 4, 7, 11, 16, 22, 29, 30] if t <= inbox.seconds
     ]
+
+
+@pytest.mark.parametrize("tool", ["request_messages_auth_code", "request_otp"])
+@pytest.mark.parametrize("delay", [3, 21])
+def test_stale_sms_waits_for_fresh_match(monkeypatch, tool, delay):
+    b = vault().broker
+    inbox = Inbox(b, {"channel": "sms", "delay": delay})
+    old = replace(inbox.message, message_id="old",
+                  sent_at=(inbox.start - timedelta(seconds=400)).isoformat())
+    recent = inbox.recent
+    monkeypatch.setattr(inbox, "recent", lambda *a, **kw: [old, *recent(*a, **kw)])
+    monkeypatch.setattr(service_otp, "datetime", inbox)
+    monkeypatch.setattr(service_otp, "sleep", inbox.sleep)
+    monkeypatch.setattr(service_otp, "monotonic", lambda: inbox.seconds)
+    args = {"target_origin": ORIGIN, "purpose": "login", "wait_seconds": 20}
+    if tool == "request_messages_auth_code":
+        args["max_age_seconds"] = 105
+    request = getattr(b, tool)
+    if delay > 20:
+        with pytest.raises(AuthCodeError) as err:
+            request(AGENT, **args)
+        assert err.value.reason == "otp_stale"
+        assert inbox.reads == [0, 1, 2, 4, 7, 11, 16, 20]
+        assert b.store.count("otp-consumed") == 0
+    else:
+        result = request(AGENT, **args)
+        assert result["provenance"]["message_id"] == "one"
+        assert inbox.reads == [0, 1, 2, 4]
+        with pytest.raises(AuthCodeError) as err:
+            request(AGENT, **args)
+        assert err.value.reason == "otp_consumed"
+        assert inbox.seconds == 4
+        assert b.store.count("otp-consumed") == 1
+
+
+def test_sms_challenge_start_is_independent_of_message_age(monkeypatch):
+    b = vault().broker
+    inbox = Inbox(b, {"channel": "sms"})
+    monkeypatch.setattr(service_otp, "datetime", inbox)
+    start = inbox.start.isoformat().replace("+00:00", "Z")
+    args = dict(target_origin=ORIGIN, purpose="login", wait_seconds=0,
+                max_age_seconds=105, challenge_started_at=start, delivery="fmu")
+    fresh = inbox.message
+    for row, reason in [
+        (replace(fresh, sent_at=(inbox.start - timedelta(seconds=1)).isoformat()), "otp_stale"),
+        (replace(fresh, sender="Other", body=f"Other verification code is {CODE}"), "otp_service_mismatch"),
+        (replace(fresh, message_id="ax:relative"), "otp_timestamp_unavailable"),
+        (replace(fresh, sent_at=(inbox.start + timedelta(seconds=60)).isoformat()), "otp_not_found"),
+    ]:
+        inbox.message = row
+        with pytest.raises(AuthCodeError) as err:
+            b.request_messages_auth_code(AGENT, **args)
+        assert err.value.reason == reason
+    assert b.store.count("otp-consumed") == 0
+    inbox.message = fresh
+    for invalid in ["invalid", "2026-01-01T00:00:00", 1]:
+        with pytest.raises(BrokerError, match="challenge_started_at"):
+            b.request_messages_auth_code(AGENT, **{**args, "challenge_started_at": invalid})
+    handle = b.request_messages_auth_code(AGENT, **args)
+    assert set(handle) == {"handle", "fields", "expires_in"}
+    assert b.handles.redeem(handle["handle"], ORIGIN, ORIGIN)["code"] == CODE
 
 
 def test_unrelated_sms_does_not_hide_the_matching_mailbox(monkeypatch):

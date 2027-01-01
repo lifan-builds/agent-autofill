@@ -118,6 +118,7 @@ def measure(operation: str, arguments: dict) -> Iterator[None]:
         if isinstance(error, AuthCodeError) and error.reason in (
             "otp_not_found",
             "otp_stale",
+            "otp_timestamp_unavailable",
             "otp_service_mismatch",
             "otp_ambiguous",
             "otp_consumed",

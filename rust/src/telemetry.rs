@@ -91,6 +91,7 @@ pub fn measure<T>(
                 reason.as_str(),
                 "otp_not_found"
                     | "otp_stale"
+                    | "otp_timestamp_unavailable"
                     | "otp_service_mismatch"
                     | "otp_ambiguous"
                     | "otp_consumed"

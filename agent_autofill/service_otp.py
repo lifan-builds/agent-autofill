@@ -802,6 +802,7 @@ class _OtpMixin:
         if not sms and not mail:
             raise BrokerError("No unique OTP source. Specify recipient or credential.")
         for _ in _poll(wait_seconds):
+            stale_sms = None
             mismatch = None
             missing = False
             for channel in dict.fromkeys(channels):
@@ -821,14 +822,19 @@ class _OtpMixin:
                             agent_id, mail[0], target, purpose, wait_seconds=0, delivery=delivery,
                         )
                 except AuthCodeError as exc:
+                    if channel == "messages" and exc.reason == "otp_stale":
+                        stale_sms = exc
+                        break
                     if exc.reason == "otp_not_found":
                         missing = True
                     elif exc.reason == "otp_service_mismatch":
                         mismatch = exc
                     else:
                         raise
-            if mismatch and not missing:
+            if mismatch and not missing and not stale_sms:
                 raise mismatch
+        if stale_sms:
+            raise stale_sms
         raise AuthCodeError("otp_not_found", "No recent code found", "Check delivery on the site")
 
     def request_auth_code(
@@ -1111,11 +1117,18 @@ class _OtpMixin:
         sender: str | None = None,
         wait_seconds: int = 15,
         delivery: str = "direct",
+        challenge_started_at: str | None = None,
     ) -> dict[str, Any]:
         """Return one recent 2FA code from local macOS Messages without exposing text bodies."""
 
         validate_delivery(delivery, target_origin, purpose)
         policy = _normalize_messages_otp_origin_policy(origin_policy)
+        started = None
+        if challenge_started_at is not None:
+            if isinstance(challenge_started_at, str) and challenge_started_at.endswith("Z"):
+                started = _message_received_at(challenge_started_at)
+            if started is None:
+                raise BrokerError("challenge_started_at must be a UTC timestamp ending in Z")
         try:
             max_age_seconds = int(max_age_seconds)
         except (TypeError, ValueError):
@@ -1219,27 +1232,33 @@ class _OtpMixin:
                     if not extra or not _messages_otp_matches_target(m.sender, m.body, normalized_target or "", extra):
                         unmatched = unmatched or age <= max_age_seconds
                         continue
-                if age > max_age_seconds:
+                if started is not None and m.message_id.startswith("ax:"):
+                    # The sidebar can stamp a relative "Now" with the observation time.
+                    raise AuthCodeError(
+                        "otp_timestamp_unavailable",
+                        "Messages sidebar timestamps cannot establish challenge freshness",
+                        "Use a configured source with precise message timestamps",
+                    )
+                if age > max_age_seconds or (started is not None and received_at < started):
                     stale = True
                     continue
                 candidates.extend((m, c, received_at) for c in codes)
 
-            if not candidates:
-                if stale:
-                    raise AuthCodeError(
-                        "otp_stale",
-                        "Only expired authentication codes were found in Messages",
-                        "Request a new SMS code on the website, then retry",
-                    )
-                if unmatched:
-                    raise AuthCodeError(
-                        "otp_service_mismatch",
-                        "No recent Messages code matched the target service",
-                        "Verify the SMS sender or retry with explicit origin_policy='messages-read' or a sender filter if the service sends generic texts",
-                    )
-            else:
+            if candidates:
                 break
+            if unmatched and not stale:
+                raise AuthCodeError(
+                    "otp_service_mismatch",
+                    "No recent Messages code matched the target service",
+                    "Verify the SMS sender or retry with explicit origin_policy='messages-read' or a sender filter if the service sends generic texts",
+                )
         else:
+            if stale:
+                raise AuthCodeError(
+                    "otp_stale",
+                    "Only expired or pre-challenge codes were found in Messages",
+                    "Check the current challenge and Messages delivery before retrying",
+                )
             raise AuthCodeError(
                 "otp_not_found",
                 "No authentication code was found in recent Messages",

@@ -554,6 +554,52 @@ fn adversarial_otp_corpus_matches_python_100_percent() {
 }
 
 #[test]
+fn sms_challenge_start_is_independent_of_message_age() {
+    let broker = Broker::new(Store::open_in_memory(None).unwrap()).unwrap();
+    let agent = "service:fixture";
+    let token = broker.create_agent(agent).unwrap();
+    broker.enable_trusted_local(agent).unwrap();
+    let start = Utc::now() - Duration::seconds(5);
+    let mut target = ServerTarget::direct(broker, Some((agent.into(), token.expose().into())));
+    let mut request = json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"request_messages_auth_code","arguments":{
+            "target_origin":"https://care.test","purpose":"login","delivery":"fmu",
+            "wait_seconds":0,"max_age_seconds":105,
+            "challenge_started_at":start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }}
+    });
+    for (id, brand, offset, reason) in [
+        ("old", "Care", -1, "otp_stale"),
+        ("foreign", "Other", 1, "otp_service_mismatch"),
+        ("ax:relative", "Care", 1, "otp_timestamp_unavailable"),
+        ("future", "Care", 60, "otp_not_found"),
+        ("fresh", "Care", 1, ""),
+    ] {
+        let ServerTarget::Direct { broker, .. } = &mut target else { unreachable!() };
+        broker.set_memory_texts(vec![TextMessage {
+            message_id: id.into(),
+            conversation_id: "thread".into(),
+            sender: brand.into(),
+            body: format!("{brand} verification code is {}", "71".repeat(3)),
+            sent_at: Some((start + Duration::seconds(offset)).to_rfc3339()),
+        }]);
+        let reply = rpc(&mut target, request.clone());
+        if !reason.is_empty() {
+            assert_eq!(reply["error"]["reason"], reason);
+            continue;
+        }
+        let envelope: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["fields"], json!(["code"]));
+        assert!(envelope.get("code").is_none());
+        assert_eq!(rpc(&mut target, request.clone())["error"]["reason"], "otp_consumed");
+    }
+    request["params"]["arguments"]["challenge_started_at"] = json!("invalid");
+    assert_eq!(rpc(&mut target, request)["error"]["type"], "BrokerError");
+}
+
+#[test]
 fn email_and_messages_mcp_tools_end_to_end_including_fmu_socket_and_chat_db() {
     let dir = tempfile::tempdir().unwrap();
 
