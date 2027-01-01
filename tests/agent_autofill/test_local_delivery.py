@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 lifan-builds. Agent Autofill; Section 7 attribution terms in ATTRIBUTION.md.
 import base64
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from agent_autofill import cli_parser, handles, service_otp, totp
+from agent_autofill.messages_adapter import parse_ax_messages_snapshot
 from agent_autofill.service import AuthCodeError, Broker, BrokerError
 from agent_autofill.storage import Store
 from evals.autofill.probes import (
@@ -229,6 +231,137 @@ def test_sms_challenge_start_is_independent_of_message_age(monkeypatch):
     handle = b.request_messages_auth_code(AGENT, **args)
     assert set(handle) == {"handle", "fields", "expires_in"}
     assert b.handles.redeem(handle["handle"], ORIGIN, ORIGIN)["code"] == CODE
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_ax_relabel_cannot_reissue_sms(legacy):
+    b = vault().broker
+    b.add_source("messages", "messages", "Fixture")
+    now = datetime.now().astimezone()
+
+    def rows(label, pair="71"):
+        body = f"Care verification code is {pair * 3}"
+        return parse_ax_messages_snapshot(
+            f'@a2 statictext "Care, Unread, {body}, {label}"', now=now
+        )
+
+    b.texts = rows("Now")
+    args = dict(target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu")
+    if legacy:
+        old = hashlib.sha256(
+            f"Care\0Now\0Care verification code is {'71' * 3}".encode()
+        ).hexdigest()[:20]
+        key = hashlib.sha256(f"messages\0messages\0ax:{old}".encode()).hexdigest()
+        b.store.put("otp-consumed", key, {"used_at": now.isoformat()})
+    else:
+        b.request_messages_auth_code(AGENT, **args)
+    for clock in [now.strftime("%H:%M"), "Just now", "Now"]:
+        b.texts = rows(clock)
+        with pytest.raises(AuthCodeError) as err:
+            b.request_messages_auth_code(AGENT, **args)
+        assert err.value.reason == "otp_consumed"
+    b.texts = rows("Now", "72")
+    assert "handle" in b.request_messages_auth_code(AGENT, **args)
+
+
+def test_sms_rejects_future_challenge_start():
+    b = vault().broker
+    Inbox(b, {"channel": "sms"})
+    future = (
+        (datetime.now(UTC) + timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    )
+    with pytest.raises(BrokerError, match="challenge_started_at"):
+        b.request_messages_auth_code(
+            AGENT,
+            target_origin=ORIGIN,
+            purpose="login",
+            wait_seconds=0,
+            challenge_started_at=future,
+        )
+
+
+def test_sms_challenge_requires_time_and_selected_thread(monkeypatch):
+    b = vault().broker
+    inbox = Inbox(b, {"channel": "sms"})
+    monkeypatch.setattr(service_otp, "datetime", inbox)
+    monkeypatch.setattr(service_otp, "sleep", inbox.sleep)
+    monkeypatch.setattr(service_otp, "monotonic", lambda: inbox.seconds)
+    args = dict(
+        target_origin=ORIGIN,
+        purpose="login",
+        sender="Care",
+        conversation_scope="thread",
+        max_age_seconds=105,
+        challenge_started_at=inbox.start.isoformat().replace("+00:00", "Z"),
+    )
+    old = replace(
+        inbox.message,
+        message_id="old",
+        sent_at=(inbox.start - timedelta(microseconds=1)).isoformat(),
+    )
+    foreign = replace(inbox.message, message_id="other", conversation_id="elsewhere")
+    snapshots = iter([[], [foreign, old], [old, foreign], [old, inbox.message]])
+    monkeypatch.setattr(inbox, "recent", lambda *a, **kw: next(snapshots))
+    result = b.request_messages_auth_code(AGENT, wait_seconds=4, **args)
+    assert inbox.seconds == 4
+    assert result["provenance"]["message_id"] == "one"
+    assert b.store.count("otp-consumed") == 1
+
+
+def test_stale_sms_does_not_hide_authorized_email(monkeypatch):
+    b = vault().broker
+    Inbox(b, {"channel": "sms", "age": 400})
+    mail = Inbox(b, {"channel": "email"})
+    monkeypatch.setattr(service_otp, "datetime", mail)
+    with pytest.raises(AuthCodeError) as err:
+        b.request_otp(AGENT, ORIGIN, "login", channels=["messages"], wait_seconds=0)
+    assert err.value.reason == "otp_stale" and not mail.reads
+    result = b.request_otp(
+        AGENT, ORIGIN, "login", channels=["messages", "email"], wait_seconds=0
+    )
+    assert result["provenance"]["source"] == "email"
+
+
+def test_sms_handle_connection_failure_and_lost_ack(monkeypatch, tmp_path):
+    b = vault().broker
+    inbox = Inbox(b, {"channel": "sms"})
+    monkeypatch.setattr(service_otp, "datetime", inbox)
+    b.handles.shared = True
+    args = dict(target_origin=ORIGIN, purpose="login", delivery="fmu", wait_seconds=0)
+    attempts = []
+
+    class Peer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def settimeout(self, seconds):
+            pass
+
+        def connect(self, path):
+            if not attempts:
+                raise PermissionError
+
+        def sendall(self, data):
+            attempts.append("sent")
+            raise ConnectionResetError
+
+    monkeypatch.setattr(handles.socket, "socket", lambda *args: Peer())
+    monkeypatch.setattr(handles.socket, "AF_UNIX", 1, raising=False)
+    monkeypatch.setattr(handles.Path, "home", lambda: tmp_path)
+    with pytest.raises(BrokerError):
+        b.request_messages_auth_code(AGENT, **args)
+    assert b.store.count("otp-consumed") == 0 and not attempts
+    attempts.append("connected")
+    monkeypatch.setattr(handles, "_connect_local", lambda peer: None)
+    for reason in ("otp_delivery_uncertain", "otp_consumed"):
+        with pytest.raises(AuthCodeError) as err:
+            b.request_messages_auth_code(AGENT, **args)
+        assert err.value.reason == reason
+    assert attempts == ["connected", "sent"]
+    assert b.store.count("otp-consumed") == 1
 
 
 def test_unrelated_sms_does_not_hide_the_matching_mailbox(monkeypatch):

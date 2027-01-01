@@ -595,8 +595,14 @@ fn sms_challenge_start_is_independent_of_message_age() {
         assert!(envelope.get("code").is_none());
         assert_eq!(rpc(&mut target, request.clone())["error"]["reason"], "otp_consumed");
     }
-    request["params"]["arguments"]["challenge_started_at"] = json!("invalid");
-    assert_eq!(rpc(&mut target, request)["error"]["type"], "BrokerError");
+    for invalid in [
+        "invalid".to_owned(),
+        "2026-01-01T00:00:00.0000001Z".to_owned(),
+        (Utc::now() + Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    ] {
+        request["params"]["arguments"]["challenge_started_at"] = json!(invalid);
+        assert_eq!(rpc(&mut target, request.clone())["error"]["type"], "BrokerError");
+    }
 }
 
 #[test]

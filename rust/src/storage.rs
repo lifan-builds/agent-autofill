@@ -3,6 +3,8 @@
 
 //! Wire-compatible encrypted SQLite store matching Python `agent_autofill/storage.py`.
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -203,6 +205,7 @@ pub struct Store {
     // Atomic updates call get() while holding the connection lock.
     conn: Arc<ReentrantMutex<Connection>>,
     cipher: Arc<FernetCipher>,
+    ax_index_key: SecretBytes,
     db_path: Option<PathBuf>,
     identity: Option<(u64, u64)>,
 }
@@ -331,6 +334,9 @@ impl Store {
         };
 
         let cipher = FernetCipher::from_raw_key(key.expose());
+        let raw = crate::secrets::SecretKey::from_raw_padded(key.expose());
+        let mut mac = Hmac::<Sha256>::new_from_slice(raw.expose()).unwrap();
+        mac.update(b"agent-autofill/ax-replay/v1");
         if let Some(ref val) = meta_row {
             let _ = cipher.decrypt(val)?;
         }
@@ -349,6 +355,7 @@ impl Store {
             identity,
             conn: Arc::new(ReentrantMutex::new(conn)),
             cipher: Arc::new(cipher),
+            ax_index_key: SecretBytes::from_slice(&mac.finalize().into_bytes()),
             db_path,
         };
 
@@ -364,6 +371,16 @@ impl Store {
 
         store.purge_legacy_otp_markers()?;
         Ok(store)
+    }
+
+    /// Bind identical previews across display label changes without a public code hash.
+    pub(crate) fn ax_replay_key(&self, source: &str, sender: &str, body: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.ax_index_key.expose()).unwrap();
+        for field in [source, sender, body] {
+            mac.update(&(field.len() as u64).to_be_bytes());
+            mac.update(field.as_bytes());
+        }
+        hex::encode(mac.finalize().into_bytes())
     }
 
     pub fn db_path(&self) -> Option<&Path> {

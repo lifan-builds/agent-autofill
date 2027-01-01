@@ -14,6 +14,13 @@ from agent_autofill.messages_adapter import (
 )
 
 
+def test_integer_apple_time_never_rounds_up_across_challenge_start():
+    ns = 800_000_000_000_000_000
+    start = datetime.fromisoformat(MacMessagesAdapter._date(ns))
+    assert start - datetime.fromisoformat(MacMessagesAdapter._date(ns - 1)) == timedelta(microseconds=1)
+    assert start == datetime.fromisoformat(MacMessagesAdapter._date(ns + 1))
+
+
 @pytest.mark.parametrize(("candidate", "wanted", "matches"), [
     ("alice12345@example.com", "other12345@example.net", False),
     ("Alice12345", "12345", False),

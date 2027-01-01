@@ -43,23 +43,54 @@ impl Delivery {
     }
 
     pub(crate) fn finish(
-        self,
+        &self,
+        broker: &crate::broker::Broker,
+        payload: Value,
+    ) -> Result<Value, BrokerError> {
+        self.finish_with_claim(broker, payload, || Ok(()))
+    }
+
+    pub(crate) fn finish_with_claim(
+        &self,
         broker: &crate::broker::Broker,
         mut payload: Value,
+        claim: impl FnOnce() -> Result<(), BrokerError>,
     ) -> Result<Value, BrokerError> {
         let Self::Fmu(origin) = self else {
+            claim()?;
             return Ok(payload);
         };
         let fields = payload
             .as_object_mut()
             .ok_or_else(|| BrokerError::Invalid("missing fields".into()))?;
-        fields.remove("provenance");
+        let sms = fields
+            .remove("provenance")
+            .is_some_and(|v| v["source"] == "messages");
         if broker.forward_handles {
-            let result = crate::daemon::forward(&origin, fields);
+            let result = (|| {
+                let peer = crate::daemon::ensure()
+                    .map_err(|_| BrokerError::Storage("local broker unavailable".into()))?;
+                claim()?;
+                crate::daemon::forward(peer, origin, fields).map_err(|_| {
+                    if sms {
+                        BrokerError::auth_code(
+                            "otp_delivery_uncertain",
+                            "The local broker did not confirm delivery. This code remains consumed",
+                            "Check the current verification state before requesting another code",
+                        )
+                    } else {
+                        BrokerError::Storage("local broker unavailable".into())
+                    }
+                })
+            })();
             wipe(fields);
-            return result.map_err(|_| BrokerError::Storage("local broker unavailable".into()));
+            return result;
         }
-        issue(&origin, fields)
+        if let Err(error) = claim() {
+            wipe(fields);
+            return Err(error);
+        }
+        issue(origin, fields)
     }
 }
 

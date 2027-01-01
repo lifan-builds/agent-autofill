@@ -367,6 +367,18 @@ pub fn parse_ax_timestamp(token: &str, now_local: DateTime<Local>) -> Option<Dat
     None
 }
 
+// Snapshot locators retain their historical wire format. They are not replay keys.
+pub(crate) fn ax_row_id(sender: &str, label: &str, body: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(sender);
+    hasher.update([0]);
+    hasher.update(label);
+    hasher.update([0]);
+    hasher.update(body);
+    let digest = hex::encode(hasher.finalize());
+    format!("ax:{}", &digest[..20])
+}
+
 fn parse_ax_sidebar_row(text: &str, now_local: DateTime<Local>) -> Option<TextMessage> {
     let (prefix, ts_token) = text.rsplit_once(", ")?;
     let sent_utc = parse_ax_timestamp(ts_token, now_local)?;
@@ -395,11 +407,8 @@ fn parse_ax_sidebar_row(text: &str, now_local: DateTime<Local>) -> Option<TextMe
     if sender.is_empty() || body.is_empty() {
         return None;
     }
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{sender}\0{}\0{body}", ts_token.trim()).as_bytes());
-    let digest = hex::encode(hasher.finalize());
     Some(TextMessage {
-        message_id: format!("ax:{}", &digest[..20]),
+        message_id: ax_row_id(&sender, ts_token.trim(), &body),
         conversation_id: format!("ax:{sender}"),
         sender,
         body,
@@ -485,7 +494,19 @@ pub fn extract_attributed_text(raw: &[u8]) -> String {
         .join(" ")
 }
 
-fn apple_date_to_iso(raw: f64) -> Option<String> {
+fn apple_date_to_iso(value: ValueRef<'_>) -> Option<String> {
+    let raw = match value {
+        // Never round the last nanosecond before a challenge up to its start.
+        ValueRef::Integer(ns) if ns.unsigned_abs() >= APPLE_NANO_THRESHOLD_I64 as u64 => {
+            let secs = APPLE_EPOCH_UNIX_SECS + ns.div_euclid(1_000_000_000);
+            let dt = DateTime::from_timestamp(secs, ns.rem_euclid(1_000_000_000) as u32)?;
+            return Some(dt.format("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string());
+        }
+        ValueRef::Integer(i) => i as f64,
+        ValueRef::Real(f) => f,
+        ValueRef::Text(t) => std::str::from_utf8(t).ok()?.parse().ok()?,
+        _ => return None,
+    };
     if !raw.is_finite() {
         return None;
     }
@@ -849,12 +870,7 @@ impl MacMessagesAdapter {
             _ => None,
         };
         let sender: Option<String> = row.get(3)?;
-        let date_val: Option<f64> = match row.get_ref(4)? {
-            ValueRef::Integer(i) => Some(i as f64),
-            ValueRef::Real(f) => Some(f),
-            ValueRef::Text(t) => std::str::from_utf8(t).ok().and_then(|s| s.parse().ok()),
-            _ => None,
-        };
+        let sent_at = apple_date_to_iso(row.get_ref(4)?);
         let guid: Option<String> = row.get(5)?;
         let chat_id: Option<i64> = row.get(6)?;
         let chat_identifier: Option<String> = row.get(7)?;
@@ -900,7 +916,7 @@ impl MacMessagesAdapter {
             conversation_id,
             sender: resolved_sender,
             body,
-            sent_at: date_val.and_then(apple_date_to_iso),
+            sent_at,
         })
     }
 
@@ -1258,6 +1274,16 @@ impl MessageAdapter for MacMessagesAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_apple_time_never_rounds_up_across_challenge_start() {
+        let ns = 800_000_000_000_000_000_i64;
+        let timestamp = |n| {
+            DateTime::parse_from_rfc3339(&apple_date_to_iso(ValueRef::Integer(n)).unwrap()).unwrap()
+        };
+        assert_eq!(timestamp(ns) - timestamp(ns - 1), Duration::microseconds(1));
+        assert_eq!(timestamp(ns), timestamp(ns + 1));
+    }
 
     #[test]
     fn parses_ax_snapshot_with_flags_and_tapback_detection() {

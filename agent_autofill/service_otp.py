@@ -16,7 +16,7 @@ from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from .messages_adapter import _sender_matches_filter, is_tapback_reaction_body
+from .messages_adapter import _ax_row_id, _sender_matches_filter, is_tapback_reaction_body
 from .handles import Handles, validate_delivery
 from .models import EmailMessage, Grant, TextMessage, now_iso
 from .telemetry import otp_attempt, otp_retry
@@ -824,7 +824,7 @@ class _OtpMixin:
                 except AuthCodeError as exc:
                     if channel == "messages" and exc.reason == "otp_stale":
                         stale_sms = exc
-                        break
+                        continue
                     if exc.reason == "otp_not_found":
                         missing = True
                     elif exc.reason == "otp_service_mismatch":
@@ -1125,10 +1125,13 @@ class _OtpMixin:
         policy = _normalize_messages_otp_origin_policy(origin_policy)
         started = None
         if challenge_started_at is not None:
-            if isinstance(challenge_started_at, str) and challenge_started_at.endswith("Z"):
+            if isinstance(challenge_started_at, str) and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z",
+                challenge_started_at,
+            ):
                 started = _message_received_at(challenge_started_at)
-            if started is None:
-                raise BrokerError("challenge_started_at must be a UTC timestamp ending in Z")
+            if started is None or started > datetime.now(UTC):
+                raise BrokerError("challenge_started_at must be a non-future UTC timestamp ending in Z")
         try:
             max_age_seconds = int(max_age_seconds)
         except (TypeError, ValueError):
@@ -1216,7 +1219,7 @@ class _OtpMixin:
                 if received_at is None:
                     continue
                 age = (now - received_at).total_seconds()
-                if age < -5 or age > 3600:
+                if age < (0 if started is not None else -5) or age > 3600:
                     continue
                 codes = _extract_auth_codes(m.body)
                 if not codes:
@@ -1274,34 +1277,48 @@ class _OtpMixin:
                 "Complete verification manually, narrow with sender/conversation_scope, or request one new code",
             )
         m, code, _ = newest[0]
-        used_key = hashlib.sha256(
-            f"messages\0{resolved_source_id}\0{m.message_id}".encode()
-        ).hexdigest()
-        if not self.store.put_if_absent(
-            "otp-consumed", used_key, {"used_at": now_iso()}
-        ):
-            raise AuthCodeError(
-                "otp_consumed",
-                "Authentication code already consumed",
-                "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
+
+        def legacy_key(message_id: str) -> str:
+            return hashlib.sha256(f"messages\0{resolved_source_id}\0{message_id}".encode()).hexdigest()
+
+        used_key = legacy_key(m.message_id)
+        prior = None
+        if m.message_id.startswith("ax:"):
+            # Older clients keyed consumption by the current locator, including its label.
+            prior = self.store.get("otp-consumed", used_key)
+            for label in ("Now", "Just now", "Just Now", "now", "just now"):
+                if prior is not None:
+                    break
+                prior = self.store.get("otp-consumed", legacy_key(_ax_row_id(m.sender, label, m.body)))
+            used_key = self.store.ax_replay_key(resolved_source_id, m.sender, m.body)
+
+        def claim() -> None:
+            claimed = self.store.put_if_absent("otp-consumed", used_key, prior or {"used_at": now_iso()})
+            if prior is not None or not claimed:
+                raise AuthCodeError(
+                    "otp_consumed",
+                    "Authentication code already consumed",
+                    "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
+                )
+            self.store.audit(
+                agent_id,
+                "messages.otp",
+                resolved_source_id,
+                now_iso(),
+                {
+                    "conversation_id": m.conversation_id,
+                    "message_id": m.message_id,
+                    "target_origin": normalized_target,
+                    "purpose": normalized_purpose,
+                    "origin_policy": policy,
+                },
             )
-        self.store.audit(
-            agent_id,
-            "messages.otp",
-            resolved_source_id,
-            now_iso(),
-            {
-                "conversation_id": m.conversation_id,
-                "message_id": m.message_id,
-                "target_origin": normalized_target,
-                "purpose": normalized_purpose,
-                "origin_policy": policy,
-            },
-        )
-        result = (
-            self.handles.issue(_normalize_origin(target_origin), {"code": code})
-            if delivery == "fmu"
-            else {
+
+        if delivery == "fmu":
+            result = self.handles.issue(_normalize_origin(target_origin), {"code": code}, claim=claim)
+        else:
+            claim()
+            result = {
                 "code": code,
                 "provenance": {
                     "source": "messages",
@@ -1311,7 +1328,6 @@ class _OtpMixin:
                     "received_at": m.sent_at,
                 },
             }
-        )
         if self._emit_star_hint:
             note_verified_success("otp")
         return result

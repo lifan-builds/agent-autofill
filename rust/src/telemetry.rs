@@ -92,6 +92,7 @@ pub fn measure<T>(
                 "otp_not_found"
                     | "otp_stale"
                     | "otp_timestamp_unavailable"
+                    | "otp_delivery_uncertain"
                     | "otp_service_mismatch"
                     | "otp_ambiguous"
                     | "otp_consumed"

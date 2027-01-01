@@ -39,6 +39,43 @@ fn run_python(script: &str, args: &[&str]) -> String {
 }
 
 #[test]
+fn python_ax_claim_blocks_rust_after_relabel_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fixture.db");
+    run_python(
+        r#"
+import sys
+from agent_autofill.storage import Store
+from agent_autofill.service import Broker
+from agent_autofill.messages_adapter import parse_ax_messages_snapshot
+b = Broker(Store(sys.argv[1], key=b"x"*32))
+b.create_agent("service:fixture")
+b.enable_trusted_local("service:fixture")
+b.add_source("messages", "messages", "Fixture")
+b.texts = parse_ax_messages_snapshot('@a1 statictext "Care, Care verification code is ' + "71"*3 + ', Now"')
+b.request_messages_auth_code("service:fixture", target_origin="https://care.test",
+                             purpose="login", wait_seconds=0, delivery="fmu")
+"#,
+        &[db.to_str().unwrap()],
+    );
+    let mut b = Broker::new(Store::open_with_key(&db, &[b'x'; 32]).unwrap()).unwrap();
+    b.enable_trusted_local("service:fixture").unwrap();
+    let snapshot = format!(
+        "@a3 statictext \"Care, Pinned, Care verification code is {}, Just now\"",
+        "71".repeat(3)
+    );
+    b.set_memory_texts(
+        agent_autofill_rs::messages_adapter::parse_ax_messages_snapshot(&snapshot, None),
+    );
+    let args = json!({"target_origin":"https://care.test","purpose":"login","wait_seconds":0});
+    assert!(matches!(
+        b.request_messages_auth_code("service:fixture", args.as_object().unwrap()),
+        Err(agent_autofill_rs::error::BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
+    ));
+    assert_eq!(b.store().count("otp-consumed").unwrap(), 1);
+}
+
+#[test]
 fn python_created_vault_is_fully_readable_and_queryable_in_rust() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("py_to_rs.sqlite3");

@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -15,10 +16,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .service_scope import BrokerError, _normal_text, _normalize_origin
+from .service_scope import AuthCodeError, BrokerError, _normal_text, _normalize_origin
 
 
 def validate_delivery(delivery: str, target: str | None, purpose: str | None) -> None:
@@ -46,37 +48,52 @@ def _verify_peer(peer: socket.socket) -> None:
         raise BrokerError("local peer rejected")
 
 
-def _issue_local(origin: str, values: dict[str, Any]) -> dict[str, Any]:
+def _connect_local(peer: socket.socket) -> None:
     path = Path.home() / ".local/state/agent-autofill/broker.sock"
+    peer.settimeout(3)
     try:
-        with socket.socket(socket.AF_UNIX) as peer:
-            peer.settimeout(3)
-            try:
-                peer.connect(str(path))
-            except (FileNotFoundError, ConnectionRefusedError):
-                binary = Path.home() / ".local/bin/agent-autofill-rs"
-                subprocess.run(
-                    [
-                        str(binary) if binary.exists() else "agent-autofill-rs",
-                        "daemon",
-                        "ensure",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
-                    timeout=5,
-                )
-                peer.connect(str(path))
-            meta = path.lstat()
-            if (
-                not stat.S_ISSOCK(meta.st_mode)
-                or meta.st_mode & 0o077
-                or meta.st_uid != os.geteuid()
-            ):
-                raise BrokerError("invalid broker socket")
-            _verify_peer(peer)
-            data = json.dumps({"target_origin": origin, "values": values}).encode()
+        peer.connect(str(path))
+    except (FileNotFoundError, ConnectionRefusedError):
+        binary = Path.home() / ".local/bin/agent-autofill-rs"
+        subprocess.run(
+            [
+                str(binary) if binary.exists() else "agent-autofill-rs",
+                "daemon",
+                "ensure",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=5,
+        )
+        peer.connect(str(path))
+    meta = path.lstat()
+    if (
+        not stat.S_ISSOCK(meta.st_mode)
+        or meta.st_mode & 0o077
+        or meta.st_uid != os.geteuid()
+    ):
+        raise BrokerError("invalid broker socket")
+    _verify_peer(peer)
+
+
+def _issue_local(
+    origin: str, values: dict[str, Any], claim: Callable[[], None] | None
+) -> dict[str, Any]:
+    try:
+        peer = socket.socket(socket.AF_UNIX)
+    except OSError:
+        raise BrokerError("local broker unavailable") from None
+    with peer:
+        try:
+            _connect_local(peer)
+        except (OSError, subprocess.SubprocessError):
+            raise BrokerError("local broker unavailable") from None
+        data = json.dumps({"target_origin": origin, "values": values}).encode()
+        if claim:
+            claim()
+        try:
             peer.sendall(
                 f"POST /v1/issue-local HTTP/1.1\r\nContent-Length: {len(data)}\r\n\r\n".encode()
                 + data
@@ -85,19 +102,17 @@ def _issue_local(origin: str, values: dict[str, Any]) -> dict[str, Any]:
             response.begin()
             if response.status == 200:
                 result = json.loads(response.read())
-                return {
-                    "handle": result["handle"],
-                    "fields": list(values),
-                    "expires_in": 60,
-                }
-    except (
-        OSError,
-        http.client.HTTPException,
-        subprocess.SubprocessError,
-        ValueError,
-        KeyError,
-    ):
-        pass
+                handle = result["handle"]
+                if isinstance(handle, str) and re.fullmatch(r"afh_v1_[0-9a-f]{64}", handle):
+                    return {"handle": handle, "fields": list(values), "expires_in": 60}
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+            pass
+    if claim:
+        raise AuthCodeError(
+            "otp_delivery_uncertain",
+            "The local broker did not confirm delivery. This code remains consumed",
+            "Check the current verification state before requesting another code",
+        )
     raise BrokerError("local broker unavailable")
 
 
@@ -109,10 +124,14 @@ class Handles:
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[str, float, bytearray]] = {}
 
-    def issue(self, target: str, values: dict[str, Any]) -> dict[str, Any]:
+    def issue(
+        self, target: str, values: dict[str, Any], *, claim: Callable[[], None] | None = None
+    ) -> dict[str, Any]:
         origin = _normalize_origin(target)
         if self.shared:
-            return _issue_local(origin, values)
+            return _issue_local(origin, values, claim)
+        if claim:
+            claim()
         handle = "afh_v1_" + secrets.token_urlsafe(32)
         with self._lock:
             now = time.monotonic()

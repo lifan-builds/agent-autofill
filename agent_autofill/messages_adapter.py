@@ -414,6 +414,12 @@ def _parse_ax_timestamp(token: str, now_local: datetime) -> datetime | None:
     return None
 
 
+def _ax_row_id(sender: str, label: str, body: str) -> str:
+    # Snapshot locators retain their historical wire format. They are not replay keys.
+    digest = hashlib.sha256(f"{sender}\0{label}\0{body}".encode()).hexdigest()[:20]
+    return f"ax:{digest}"
+
+
 def _parse_ax_sidebar_row(text: str, now_local: datetime) -> TextMessage | None:
     """Parse one macOS Messages AX sidebar statictext into a TextMessage."""
 
@@ -445,9 +451,8 @@ def _parse_ax_sidebar_row(text: str, now_local: datetime) -> TextMessage | None:
 
     if not sender or not body:
         return None
-    digest = hashlib.sha256(f"{sender}\0{ts_token.strip()}\0{body}".encode()).hexdigest()[:20]
     return TextMessage(
-        message_id=f"ax:{digest}",
+        message_id=_ax_row_id(sender, ts_token.strip(), body),
         conversation_id=f"ax:{sender}",
         sender=sender,
         body=body,
@@ -790,8 +795,11 @@ class MacMessagesAdapter:
         if isinstance(raw, bool):
             return None
         try:
+            if isinstance(raw, int) and abs(raw) >= _APPLE_NANO_THRESHOLD:
+                # Never round the last nanosecond before a challenge up to its start.
+                return (_APPLE_EPOCH + timedelta(microseconds=raw // 1000)).isoformat()
             value = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if not math.isfinite(value):
             return None

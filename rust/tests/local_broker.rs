@@ -163,6 +163,42 @@ fn handles_cover_all_sources_and_never_enter_the_audit() {
     }
 }
 
+#[test]
+fn stale_sms_does_not_hide_authorized_email() {
+    let mut b = Broker::new(Store::open_in_memory(None).unwrap()).unwrap();
+    b.create_agent(SERVICE).unwrap();
+    b.enable_trusted_local(SERVICE).unwrap();
+    b.add_source("mail", "email", "Fixture").unwrap();
+    let now = chrono::Utc::now();
+    b.set_memory_texts(vec![TextMessage {
+        message_id: "old".into(),
+        conversation_id: "thread".into(),
+        sender: "Care".into(),
+        body: format!("Care verification code is {}", "71".repeat(3)),
+        sent_at: Some((now - chrono::Duration::seconds(400)).to_rfc3339()),
+    }]);
+    b.set_memory_emails(
+        "mail",
+        vec![EmailMessage {
+            message_id: "fresh".into(),
+            account_id: "mail".into(),
+            sender: "notice@care.test".into(),
+            subject: "Verification".into(),
+            body: format!("Your code is {}", "72".repeat(3)),
+            received_at: Some(now.to_rfc3339()),
+        }],
+    );
+    let request = |channels: Value| {
+        let args =
+            json!({"target_origin":SITE,"purpose":"login","wait_seconds":0,"channels":channels});
+        b.request_otp(SERVICE, args.as_object().unwrap())
+    };
+    assert!(matches!(request(json!(["messages"])),
+        Err(agent_autofill_rs::error::BrokerError::AuthCode { reason, .. }) if reason == "otp_stale"));
+    let delivered = request(json!(["messages", "email"])).unwrap();
+    assert_eq!(delivered["provenance"]["source"], "email");
+}
+
 #[derive(Default)]
 struct CountingKeychain(MemoryKeychain, AtomicUsize);
 impl KeychainBackend for CountingKeychain {

@@ -5,6 +5,7 @@ import binascii
 import ctypes
 import errno
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -1347,7 +1348,9 @@ class Store:
                     raise ValueError("existing database key unavailable")
                 key = secrets.token_bytes(32)
 
-            self.cipher = Fernet(base64.urlsafe_b64encode(key[:32].ljust(32, b"0")))
+            raw_key = key[:32].ljust(32, b"0")
+            self.cipher = Fernet(base64.urlsafe_b64encode(raw_key))
+            self._ax_index_key = hmac.digest(raw_key, b"agent-autofill/ax-replay/v1", "sha256")
             if meta_row is not None:
                 self._decrypt(meta_row["value"])
             if kv_row is not None:
@@ -1368,6 +1371,15 @@ class Store:
         except Exception:
             self.db.close()
             raise
+
+    def ax_replay_key(self, source: str, sender: str, body: str) -> str:
+        """Bind identical previews across display label changes without a public code hash."""
+        mac = hmac.new(self._ax_index_key, digestmod="sha256")
+        for field in (source, sender, body):
+            data = field.encode()
+            mac.update(len(data).to_bytes(8, "big"))
+            mac.update(data)
+        return mac.hexdigest()
 
     def revision(self) -> tuple[int, ...]:
         """Count local writes and commits from other connections, including WAL mode."""

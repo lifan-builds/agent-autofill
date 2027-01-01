@@ -83,7 +83,7 @@ fn connect() -> io::Result<Option<UnixStream>> {
     }
 }
 
-fn ensure() -> io::Result<UnixStream> {
+pub(crate) fn ensure() -> io::Result<UnixStream> {
     if let Some(stream) = connect()? {
         return Ok(stream);
     }
@@ -213,13 +213,16 @@ fn serve_session(
     }
 }
 
-pub(crate) fn forward(origin: &str, fields: &serde_json::Map<String, Value>) -> io::Result<Value> {
+pub(crate) fn forward(
+    mut stream: UnixStream,
+    origin: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> io::Result<Value> {
     #[derive(serde::Serialize)]
     struct Issue<'a> {
         target_origin: &'a str,
         values: &'a serde_json::Map<String, Value>,
     }
-    let mut stream = ensure()?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
     let body = Zeroizing::new(serde_json::to_vec(&Issue {
         target_origin: origin,
@@ -233,9 +236,17 @@ pub(crate) fn forward(origin: &str, fields: &serde_json::Map<String, Value>) -> 
     stream.write_all(&body)?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
-    let (_, data) = response.split_once("\r\n\r\n").ok_or_else(invalid)?;
+    let (header, data) = response.split_once("\r\n\r\n").ok_or_else(invalid)?;
+    if !header.starts_with("HTTP/1.1 200 ") {
+        return Err(invalid());
+    }
     let result: Value = serde_json::from_str(data).map_err(|_| invalid())?;
-    let handle = result["handle"].as_str().ok_or_else(invalid)?;
+    let handle = result["handle"]
+        .as_str()
+        .filter(|h| h.strip_prefix("afh_v1_").is_some_and(|id| {
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }))
+        .ok_or_else(invalid)?;
     Ok(json!({"handle":handle, "fields":fields.keys().collect::<Vec<_>>(), "expires_in":60}))
 }
 
