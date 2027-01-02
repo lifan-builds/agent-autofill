@@ -754,9 +754,7 @@ class MacMessagesAdapter:
 
     def _run_db_query(self, query_fn):
         for attempt in range(3):
-            db, resolved, before = self._open_readonly_checked(
-                allow_immutable=(attempt < 2)
-            )
+            db, resolved, before = self._open_readonly_checked()
             try:
                 result = query_fn(db)
             except (PermissionError, sqlite3.Error, OSError) as exc:
@@ -771,7 +769,7 @@ class MacMessagesAdapter:
             db.close()
             if before is None or not sqlite_immutable_snapshot_stale(resolved, before):
                 return result
-        return result
+        raise _translate_db_error(sqlite3.OperationalError("database snapshot changed repeatedly"))
 
     def _db_check_connection(self) -> dict[str, str]:
         self._run_db_query(lambda db: db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone())
@@ -1000,8 +998,8 @@ class MacMessagesAdapter:
                 f"(m.date >= ? OR (m.date >= ? AND m.date < {_APPLE_NANO_THRESHOLD}))"
             ]
             args: list[str | int] = [cutoff_ns, cutoff_sec]
-            if "is_from_me" in msg_cols:
-                clauses.append("(m.is_from_me = 0 OR m.is_from_me IS NULL)")
+            clauses.append("m.is_from_me = 0" if "is_from_me" in msg_cols else "0")
+            clauses.append("typeof(m.date) = 'integer'")
             if "associated_message_type" in msg_cols:
                 clauses.append(
                     "(m.associated_message_type = 0 OR m.associated_message_type IS NULL)"

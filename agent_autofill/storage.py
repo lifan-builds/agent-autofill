@@ -168,13 +168,13 @@ def _acquire_lock_file(filename: str):
         os.close(fd)
 
 
-def _prepare_private_sqlite_file(db_path: Path) -> None:
+def _prepare_private_sqlite_file(db_path: Path, *, exclusive: bool) -> None:
     """Pre-create or validate a user-owned 0600 SQLite file before sqlite3.connect."""
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     fd = _open_private_regular_file(
         db_path,
-        os.O_RDWR | os.O_CREAT,
+        os.O_RDWR | os.O_CREAT | (os.O_EXCL if exclusive else 0),
         mode=0o600,
         non_regular_msg="database path must be a regular file",
         owner_label="database file",
@@ -1305,48 +1305,31 @@ def sqlite_immutable_snapshot_stale(path: Path, before: tuple[int, int, int]) ->
 
 
 def open_sqlite_readonly(
-    path: Path, *, timeout: float = 10.0, allow_immutable: bool = True, _retries: int = 2
+    path: Path, *, timeout: float = 10.0, allow_immutable: bool = True
 ) -> tuple[sqlite3.Connection, tuple[int, int, int] | None]:
     """Open SQLite read-only without creating -wal/-shm sidecars on closed WAL files.
 
     Active WAL databases (where -wal or -shm already exists) open with plain mode=ro
     so committed uncheckpointed WAL frames remain visible.
     """
-    use_immutable = allow_immutable and _is_closed_wal_sqlite(path)
-    before = _sqlite_file_fingerprint(path) if use_immutable else None
-    uri = f"{path.as_uri()}?mode=ro&immutable=1" if use_immutable else f"{path.as_uri()}?mode=ro"
-    db: sqlite3.Connection | None = None
-    try:
-        db = sqlite3.connect(uri, uri=True, timeout=timeout)
-        db.execute("pragma query_only=on")
-    except sqlite3.Error:
-        if db is not None:
-            db.close()
-        if before is not None and sqlite_immutable_snapshot_stale(path, before):
-            if _retries > 0:
-                return open_sqlite_readonly(
-                    path, timeout=timeout, allow_immutable=True, _retries=_retries - 1
-                )
-            return open_sqlite_readonly(
-                path, timeout=timeout, allow_immutable=False, _retries=0
-            )
-        raise
-    except Exception:
-        if db is not None:
-            db.close()
-        raise
-    if before is not None and sqlite_immutable_snapshot_stale(path, before):
+    for _ in range(3):
+        immutable = allow_immutable and _is_closed_wal_sqlite(path)
+        before = _sqlite_file_fingerprint(path) if immutable else None
+        uri = f"{path.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
+        db = None
+        try:
+            db = sqlite3.connect(uri, uri=True, timeout=timeout)
+            db.execute("pragma query_only=on")
+        except sqlite3.Error:
+            if db is not None:
+                db.close()
+            if before is not None and sqlite_immutable_snapshot_stale(path, before):
+                continue
+            raise
+        if before is None or not sqlite_immutable_snapshot_stale(path, before):
+            return db, before
         db.close()
-        if _retries > 0:
-            # Reevaluate WAL state so a checkpointed closed DB stays sidecar-free
-            # while an active WAL DB switches to plain mode=ro.
-            return open_sqlite_readonly(
-                path, timeout=timeout, allow_immutable=True, _retries=_retries - 1
-            )
-        return open_sqlite_readonly(
-            path, timeout=timeout, allow_immutable=False, _retries=0
-        )
-    return db, before
+    raise sqlite3.OperationalError("database snapshot changed repeatedly")
 
 
 _KEY_CHECK_V2_PREFIX = "v2:"
@@ -1365,12 +1348,18 @@ class Store:
         key: bytes | None = None,
         key_provider: KeyProvider | None = None,
         key_name: str = "default",
+        *,
+        create_stable_ax_only: bool = False,
     ):
         db_path = (
             ":memory:" if str(path) == ":memory:" else str(Path(path).expanduser())
         )
         if db_path != ":memory:":
-            _prepare_private_sqlite_file(Path(db_path))
+            if create_stable_ax_only and any(
+                os.path.lexists(f"{db_path}{suffix}") for suffix in ("-wal", "-shm", "-journal")
+            ):
+                raise FileExistsError("isolated store requires a fresh path")
+            _prepare_private_sqlite_file(Path(db_path), exclusive=create_stable_ax_only)
             for suffix in ("-wal", "-shm"):
                 _tighten_existing_private_file(Path(f"{db_path}{suffix}"))
         self._path = Path(db_path).absolute() if db_path != ":memory:" else None
@@ -1384,10 +1373,15 @@ class Store:
                 for suffix in ("-wal", "-shm"):
                     _tighten_existing_private_file(Path(f"{db_path}{suffix}"))
             self.db.row_factory = sqlite3.Row
-            self.db.executescript("""
-            create table if not exists kv (namespace text, key text, value text not null, primary key(namespace,key));
-            create table if not exists audit (id integer primary key, agent_id text, operation text, resource text, created_at text, metadata text);
-            create table if not exists store_meta (key text primary key, value text not null);
+            # A racing legacy opener must either win schema creation (we abort)
+            # or observe the v2 key check in the same commit as the schema.
+            create = "create table" if create_stable_ax_only else "create table if not exists"
+            begin = "begin immediate;" if create_stable_ax_only else ""
+            self.db.executescript(f"""
+            {begin}
+            {create} kv (namespace text, key text, value text not null, primary key(namespace,key));
+            {create} audit (id integer primary key, agent_id text, operation text, resource text, created_at text, metadata text);
+            {create} store_meta (key text primary key, value text not null);
             """)
 
             meta_row = self.db.execute(
@@ -1441,9 +1435,13 @@ class Store:
             if encrypted_audit_row is not None:
                 self._decrypt(encrypted_audit_row["metadata"])
             if meta_row is None:
+                check = (
+                    _KEY_CHECK_V2_PREFIX + self._seal({"version": 2, "stable_ax_only": True})
+                    if create_stable_ax_only else self._seal({"version": 1})
+                )
                 self.db.execute(
                     "insert or ignore into store_meta(key, value) values ('key_check', ?)",
-                    (self._seal({"version": 1}),),
+                    (check,),
                 )
                 self.db.commit()
             # Older releases used the plaintext OTP in the ``otp-used`` key.  The
@@ -1631,14 +1629,9 @@ class Store:
         return present
 
     def enable_stable_ax_only(self) -> None:
-        """Isolate this store from pre-0.3.10 readers so AX replay protection is exclusive."""
-        sealed = _KEY_CHECK_V2_PREFIX + self._seal({"version": 2, "stable_ax_only": True})
-        with self.db:
-            self.db.execute("begin immediate")
-            self.db.execute(
-                "insert or replace into store_meta(key, value) values ('key_check', ?)",
-                (sealed,),
-            )
+        """Existing legacy readers cannot be fenced by changing a key check in place."""
+        if not self.supports_stable_ax_replay():
+            raise ValueError("use create_stable_ax_only=True with a fresh store path")
 
     def supports_stable_ax_replay(self) -> bool:
         """Return True only when pre-0.3.10 readers cannot open this store."""

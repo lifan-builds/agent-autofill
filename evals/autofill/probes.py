@@ -73,7 +73,7 @@ class Inbox:
     def __init__(self, broker, case):
         self.seconds = 0
         self.reads = []
-        self.start = datetime(2026, 1, 1, tzinfo=UTC)
+        self.start = datetime(2026, 1, 1, microsecond=123456, tzinfo=UTC)
         self.delay = case.get("delay", 0)
         self.host = case.get("host", "care.test")
         stamp = (self.start + timedelta(seconds=self.delay - case.get("age", 0))).isoformat()

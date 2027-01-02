@@ -167,6 +167,113 @@ def test_messages_adapter_recent_filters_outbound_reactions_and_old_messages(tmp
     assert [m.message_id for m in scoped] == ["1"]
 
 
+def test_sms_issuance_requires_precise_incoming_database_row(tmp_path):
+    from agent_autofill.messages_preflight import _timing
+    from agent_autofill.service import AuthCodeError, Broker
+    from agent_autofill.storage import Store
+
+    path = tmp_path / "chat.db"
+    db = _create_full_messages_db(path)
+    db.executescript("""
+        insert into handle values(1,'Care');
+        insert into chat values(1,'thread','','Care');
+        insert into chat_message_join values(1,1);
+    """)
+    seconds = int((datetime.now(UTC) - _APPLE_EPOCH).total_seconds()) - 1
+    precise = seconds * 10**9 + 500_000_000
+    db.execute("insert into message values(1,?,null,1,?,0,0)", ("Care code is " + "71"*3, precise))
+    adapter = MacMessagesAdapter(path, backend="db")
+    broker = Broker(Store())
+    broker.register_message_adapter("messages", adapter, "Fixture")
+    agent = "service:fixture"
+    broker.create_agent(agent)
+    broker.enable_trusted_local(agent)
+
+    def issue():
+        return broker.request_messages_auth_code(
+            agent, target_origin="https://care.test", purpose="login", sender="Care",
+            conversation_scope="thread", wait_seconds=0, delivery="fmu",
+        )
+
+    for direction, stamp, status in [
+        (None, precise, "scope_unverified"),
+        (1, precise, "scope_unverified"),
+        (0, seconds, "precision_unverified"),
+        (0, seconds * 10**9, "precision_unverified"),
+        (0, precise + 60 * 10**9, "precision_unverified"),
+        (0, precise - 400 * 10**9, "timestamp_stale"),
+    ]:
+        db.execute("update message set is_from_me=?, date=?", (direction, stamp))
+        db.commit()
+        assert _timing(adapter, "Care", "thread", 300) == status
+        with pytest.raises(AuthCodeError):
+            issue()
+    db.execute("update message set date=?", (precise,))
+    db.execute("alter table message rename column is_from_me to unknown_direction")
+    db.commit()
+    assert _timing(adapter, "Care", "thread", 300) == "scope_unverified"
+    with pytest.raises(AuthCodeError):
+        issue()
+    assert broker.store.count("otp-consumed") == 0
+    assert broker.store.audits() == []
+    db.execute("alter table message rename column unknown_direction to is_from_me")
+    # A newer coarse row bars fallback. An older one cannot hide a fresh precise row.
+    db.execute("insert into message select 2,text,null,1,?,0,0 from message", ((seconds + 1) * 10**9,))
+    db.execute("insert into chat_message_join values(1,2)")
+    db.commit()
+    with pytest.raises(AuthCodeError) as coarse:
+        issue()
+    assert coarse.value.reason == "otp_timestamp_unavailable"
+    assert broker.store.count("otp-consumed") == len(broker.store.audits()) == 0
+    db.execute("update message set date=? where ROWID=2", ((seconds - 1) * 10**9,))
+    db.commit()
+    db.close()
+    assert "handle" in issue()
+    with pytest.raises(AuthCodeError) as err:
+        issue()
+    assert err.value.reason == "otp_consumed"
+    assert broker.store.count("otp-consumed") == len(broker.store.audits()) == 1
+
+
+@pytest.mark.parametrize("timing", [False, True])
+def test_closed_wal_repeated_checkpoints(tmp_path, monkeypatch, timing):
+    from agent_autofill.messages_preflight import _timing
+
+    path = tmp_path / "chat.db"
+    db = _create_full_messages_db(path)
+    db.executescript("""
+        pragma journal_mode=wal;
+        insert into handle values(1,'Care');
+        insert into chat values(1,'thread','','Care');
+        insert into chat_message_join values(1,1);
+        insert into message values(1,'Fixture',null,1,0,0,0);
+    """)
+    db.close()
+    adapter = MacMessagesAdapter(path, backend="db")
+    select = adapter._select_clause
+    calls = 0
+
+    def checkpoint(reader):
+        nonlocal calls
+        cols = select(reader)
+        calls += 1
+        if calls <= 2:
+            writer = sqlite3.connect(path)
+            stamp = _apple_ns(datetime.now(UTC).replace(microsecond=500000) - timedelta(seconds=3 - calls))
+            writer.execute("update message set date=?, is_from_me=?", (stamp, 2 - calls))
+            writer.commit()
+            writer.close()
+        return cols
+
+    monkeypatch.setattr(adapter, "_select_clause", checkpoint)
+    if timing:
+        assert _timing(adapter, "Care", "thread", 300) == "scoped_timestamp_observed"
+    else:
+        assert len(adapter.recent()) == 1
+    assert calls == 3
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_messages_adapter_handles_legacy_second_timestamps(tmp_path):
     path = tmp_path / "chat.db"
     db = _create_full_messages_db(path)

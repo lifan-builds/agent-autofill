@@ -104,7 +104,7 @@ fn looks_encrypted_audit(value: &str) -> bool {
     !value.is_empty() && !value.trim_start().starts_with('{')
 }
 
-fn prepare_private_sqlite_file(db_path: &Path) -> Result<(), BrokerError> {
+fn prepare_private_sqlite_file(db_path: &Path, exclusive: bool) -> Result<(), BrokerError> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -113,7 +113,8 @@ fn prepare_private_sqlite_file(db_path: &Path) -> Result<(), BrokerError> {
     }
     let c_path = std::ffi::CString::new(db_path.to_string_lossy().as_bytes())
         .map_err(|_| BrokerError::Storage("invalid database path".into()))?;
-    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        | if exclusive { libc::O_EXCL } else { 0 };
     let fd = unsafe { libc::open(c_path.as_ptr(), flags, 0o600 as libc::c_uint) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
@@ -224,11 +225,26 @@ impl Store {
                 SecretBytes::new(buf)
             }
         };
-        Self::initialize(conn, None, Some(raw_key), None, "default")
+        Self::initialize(conn, None, Some(raw_key), None, "default", false)
     }
 
     pub fn open_with_key(path: &Path, key: &[u8]) -> Result<Self, BrokerError> {
-        prepare_private_sqlite_file(path)?;
+        Self::open_keyed_file(path, key, false)
+    }
+
+    pub fn create_stable_ax_only(path: &Path, key: &[u8]) -> Result<Self, BrokerError> {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            if std::fs::symlink_metadata(sidecar).is_ok() {
+                return Err(BrokerError::Storage("isolated store requires a fresh path".into()));
+            }
+        }
+        Self::open_keyed_file(path, key, true)
+    }
+
+    fn open_keyed_file(path: &Path, key: &[u8], isolated: bool) -> Result<Self, BrokerError> {
+        prepare_private_sqlite_file(path, isolated)?;
         for suffix in ["-wal", "-shm"] {
             tighten_existing_private_file(&PathBuf::from(format!("{}{}", path.display(), suffix)))?;
         }
@@ -240,6 +256,7 @@ impl Store {
             Some(SecretBytes::from_slice(key)),
             None,
             "default",
+            isolated,
         )
     }
 
@@ -248,13 +265,13 @@ impl Store {
         provider: &KeyringProvider,
         key_name: &str,
     ) -> Result<Self, BrokerError> {
-        prepare_private_sqlite_file(path)?;
+        prepare_private_sqlite_file(path, false)?;
         for suffix in ["-wal", "-shm"] {
             tighten_existing_private_file(&PathBuf::from(format!("{}{}", path.display(), suffix)))?;
         }
         let conn = Connection::open(path)
             .map_err(|e| BrokerError::Storage(format!("sqlite open failed: {e}")))?;
-        Self::initialize(conn, Some(path.to_path_buf()), None, Some(provider), key_name)
+        Self::initialize(conn, Some(path.to_path_buf()), None, Some(provider), key_name, false)
     }
 
     fn initialize(
@@ -263,6 +280,7 @@ impl Store {
         explicit_key: Option<SecretBytes>,
         provider: Option<&KeyringProvider>,
         key_name: &str,
+        isolated: bool,
     ) -> Result<Self, BrokerError> {
         conn.execute_batch("PRAGMA busy_timeout=10000;")
             .map_err(|e| BrokerError::Storage(format!("sqlite pragma failed: {e}")))?;
@@ -278,11 +296,18 @@ impl Store {
             }
         }
 
-        conn.execute_batch(
-            "create table if not exists kv (namespace text, key text, value text not null, primary key(namespace,key));
-             create table if not exists audit (id integer primary key, agent_id text, operation text, resource text, created_at text, metadata text);
-             create table if not exists store_meta (key text primary key, value text not null);",
-        )
+        // Publish schema and v2 marker together. Abort if a legacy opener won the race.
+        let (begin, create) = if isolated {
+            ("begin immediate;", "create table")
+        } else {
+            ("", "create table if not exists")
+        };
+        conn.execute_batch(&format!(
+            "{begin}
+             {create} kv (namespace text, key text, value text not null, primary key(namespace,key));
+             {create} audit (id integer primary key, agent_id text, operation text, resource text, created_at text, metadata text);
+             {create} store_meta (key text primary key, value text not null);"
+        ))
         .map_err(|e| BrokerError::Storage(format!("sqlite schema failed: {e}")))?;
 
         let meta_row: Option<String> = conn
@@ -363,7 +388,12 @@ impl Store {
         };
 
         if meta_row.is_none() {
-            let sealed = store.seal(&json!({"version": 1}))?;
+            let sealed = if isolated {
+                let check = store.seal(&json!({"version": 2, "stable_ax_only": true}))?;
+                format!("{KEY_CHECK_V2_PREFIX}{check}")
+            } else {
+                store.seal(&json!({"version": 1}))?
+            };
             store.conn.lock()
                 .execute(
                     "insert or ignore into store_meta(key, value) values ('key_check', ?1)",
@@ -372,6 +402,10 @@ impl Store {
                 .map_err(|e| BrokerError::Storage(format!("sqlite key_check insert failed: {e}")))?;
         }
 
+        if isolated {
+            store.conn.lock().execute_batch("commit")
+                .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
+        }
         store.purge_legacy_otp_markers()?;
         Ok(store)
     }
@@ -742,25 +776,11 @@ impl Store {
         Ok(present)
     }
 
-    /// Isolate this store from pre-0.3.10 readers so AX replay protection is exclusive.
+    /// Existing legacy readers cannot be fenced by changing a key check in place.
     pub fn enable_stable_ax_only(&self) -> Result<(), BrokerError> {
-        let sealed = format!(
-            "{KEY_CHECK_V2_PREFIX}{}",
-            self.seal(&json!({"version": 2, "stable_ax_only": true}))?
-        );
-        let conn = self.conn.lock();
-        let tx = rusqlite::Transaction::new_unchecked(
-            &conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(|e| BrokerError::Storage(format!("sqlite begin failed: {e}")))?;
-        tx.execute(
-            "insert or replace into store_meta(key, value) values ('key_check', ?1)",
-            params![sealed],
-        )
-        .map_err(|e| BrokerError::Storage(format!("sqlite key_check update failed: {e}")))?;
-        tx.commit()
-            .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
+        if !self.supports_stable_ax_replay()? {
+            return Err(BrokerError::Storage("use create_stable_ax_only with a fresh store path".into()));
+        }
         Ok(())
     }
 

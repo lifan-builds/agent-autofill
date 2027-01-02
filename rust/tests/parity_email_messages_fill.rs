@@ -716,6 +716,33 @@ fn email_and_messages_mcp_tools_end_to_end_including_fmu_socket_and_chat_db() {
         .register_message_adapter("mac-db", Arc::new(db_adapter), Some("Messages DB"))
         .unwrap();
 
+    // Refuse ambiguous direction and coarse timestamps before consuming the fixture.
+    let db = Connection::open(&chat_db).unwrap();
+    let args = json!({
+        "source_id":"mac-db", "target_origin":"https://chase.com", "purpose":"login",
+        "sender":"+14155550199", "conversation_scope":"SMS;-;+14155550199", "wait_seconds":0
+    });
+    let sec = Utc::now().timestamp() - 978_307_200 - 2;
+    let precise = sec * 1_000_000_000 + 500_000_000;
+    let request = || broker.request_messages_auth_code("service:codex", args.as_object().unwrap());
+    for (direction, stamp, reason) in [
+        (None, precise, "otp_not_found"),
+        (Some(1), precise, "otp_not_found"),
+        (Some(0), sec, "otp_timestamp_unavailable"),
+        (Some(0), sec * 1_000_000_000, "otp_timestamp_unavailable"),
+        (Some(0), precise - 400_000_000_000, "otp_stale"),
+    ] {
+        db.execute("update message set is_from_me=?1, date=?2", (direction, stamp)).unwrap();
+        assert!(matches!(request(), Err(BrokerError::AuthCode { reason: r, .. }) if r == reason));
+    }
+    db.execute("update message set date=?1", [precise]).unwrap();
+    db.execute_batch("alter table message rename column is_from_me to unknown_direction").unwrap();
+    assert!(matches!(request(), Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_not_found"));
+    assert_eq!(broker.store().count("otp-consumed").unwrap(), 0);
+    assert!(broker.store().audits().unwrap().is_empty());
+    db.execute_batch("alter table message rename column unknown_direction to is_from_me").unwrap();
+    drop(db);
+
     // Unauthenticated `match_email_sources` succeeds without agent token
     let mut unauth_target = ServerTarget::direct(broker, None);
     let matched = call_tool(
@@ -859,6 +886,15 @@ fn email_and_messages_mcp_tools_end_to_end_including_fmu_socket_and_chat_db() {
         }),
     );
     assert_eq!(single["body"], "Your Chase code is 192837");
+
+    // A previous whole-second code cannot hide the newest precise message.
+    let db = Connection::open(&chat_db).unwrap();
+    db.execute(
+        "insert into message select 8, text, NULL, 1, ?1, 0, 0 from message where ROWID=7",
+        [(sec - 1) * 1_000_000_000],
+    ).unwrap();
+    db.execute("insert into chat_message_join values (1, 8)", []).unwrap();
+    drop(db);
 
     // Also test `request_auth_code` delegating when account_id is a messages source
     let db_code = call_tool(

@@ -855,11 +855,10 @@ impl MacMessagesAdapter {
         Ok(parse_ax_messages_snapshot(&snap, None))
     }
 
-    fn open_readonly_db_checked(
-        &self,
-        allow_immutable: bool,
-        retries: usize,
-    ) -> Result<(Connection, PathBuf, Option<SqliteFileFingerprint>), BrokerError> {
+    fn run_db_query<T, F>(&self, mut query_fn: F) -> Result<T, BrokerError>
+    where
+        F: FnMut(&Connection) -> Result<T, BrokerError>,
+    {
         match std::fs::metadata(&self.database) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -886,67 +885,32 @@ impl MacMessagesAdapter {
                 .map_err(|e| translate_db_error(&e.to_string()))?
                 .join(&self.database)
         };
-        let use_immutable = allow_immutable && is_closed_wal_sqlite(&resolved);
-        let before = if use_immutable {
-            sqlite_file_fingerprint(&resolved)
-        } else {
-            None
-        };
-        let uri = sqlite_readonly_uri(&resolved, use_immutable)?;
-        let opened = Connection::open_with_flags(
-            &uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )
-        .and_then(|conn| {
-            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-            conn.execute_batch("PRAGMA query_only = ON")?;
-            Ok(conn)
-        });
-        let conn = match opened {
-            Ok(c) => c,
-            Err(err) => {
-                if before.is_some_and(|b| sqlite_immutable_snapshot_stale(&resolved, b)) {
-                    if retries > 0 {
-                        return self.open_readonly_db_checked(true, retries - 1);
-                    }
-                    return self.open_readonly_db_checked(false, 0);
-                }
-                return Err(translate_db_error(&err.to_string()));
-            }
-        };
-        if before.is_some_and(|b| sqlite_immutable_snapshot_stale(&resolved, b)) {
-            drop(conn);
-            if retries > 0 {
-                return self.open_readonly_db_checked(true, retries - 1);
-            }
-            return self.open_readonly_db_checked(false, 0);
-        }
-        Ok((conn, resolved, before))
-    }
-
-    fn run_db_query<T, F>(&self, mut query_fn: F) -> Result<T, BrokerError>
-    where
-        F: FnMut(&Connection) -> Result<T, BrokerError>,
-    {
-        let mut last_err = None;
-        for attempt in 0..3 {
-            let (conn, resolved, before) = self.open_readonly_db_checked(attempt < 2, 2)?;
-            let res = query_fn(&conn);
-            drop(conn);
-            let stale = before.is_some_and(|b| sqlite_immutable_snapshot_stale(&resolved, b));
-            match res {
-                Ok(val) if !stale || attempt == 2 => return Ok(val),
-                Ok(_) => continue,
-                Err(err) if stale && attempt < 2 => {
-                    last_err = Some(err);
-                    continue;
-                }
-                Err(err) => return Err(err),
+        for _ in 0..3 {
+            let before = if is_closed_wal_sqlite(&resolved) {
+                Some(sqlite_file_fingerprint(&resolved)
+                    .ok_or_else(|| translate_db_error("database snapshot unavailable"))?)
+            } else {
+                None
+            };
+            let uri = sqlite_readonly_uri(&resolved, before.is_some())?;
+            let result = Connection::open_with_flags(
+                &uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI,
+            )
+                .and_then(|conn| {
+                    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                    conn.execute_batch("PRAGMA query_only = ON")?;
+                    Ok(conn)
+                })
+                .map_err(|err| translate_db_error(&err.to_string()))
+                .and_then(|conn| query_fn(&conn));
+            if !before.is_some_and(|b| sqlite_immutable_snapshot_stale(&resolved, b)) {
+                return result;
             }
         }
-        Err(last_err.unwrap_or_else(|| translate_db_error("database snapshot changed")))
+        Err(translate_db_error("database snapshot changed repeatedly"))
     }
 
     fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
@@ -1124,9 +1088,11 @@ impl MacMessagesAdapter {
                 rusqlite::types::Value::Integer(cutoff_ns),
                 rusqlite::types::Value::Integer(cutoff_sec),
             ];
-            if msg_cols.contains("is_from_me") {
-                clauses.push("(m.is_from_me = 0 OR m.is_from_me IS NULL)".into());
-            }
+            clauses.push(if msg_cols.contains("is_from_me") {
+                "m.is_from_me = 0 AND typeof(m.date) = 'integer'".into()
+            } else {
+                "0".into()
+            });
             if msg_cols.contains("associated_message_type") {
                 clauses.push(
                     "(m.associated_message_type = 0 OR m.associated_message_type IS NULL)".into(),
@@ -1474,6 +1440,38 @@ mod tests {
         assert_eq!(recent[0].body, "Your Chase code is 738291");
         let got = adapter.get("42").unwrap().unwrap();
         assert_eq!(got.body, "Your Chase code is 738291");
+    }
+
+    #[test]
+    fn repeated_closed_checkpoints_retry_schema_and_data_then_fail_if_still_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        for changes in [2, 3] {
+            let path = dir.path().join(format!("checkpoint-{changes}.db"));
+            Connection::open(&path).unwrap().execute_batch(
+                "pragma journal_mode=wal; create table fixture(old_name integer);"
+            ).unwrap();
+            let adapter = MacMessagesAdapter::new(path.to_str(), Some("db"), None, None).unwrap();
+            let mut attempts = 0;
+            let result = adapter.run_db_query(|reader| {
+                attempts += 1;
+                let count = reader.query_row("select count(value) from fixture", [], |r| r.get::<_, i64>(0));
+                if attempts <= changes {
+                    let writer = Connection::open(&path).unwrap();
+                    if attempts == 1 {
+                        writer.execute_batch("alter table fixture rename column old_name to value").unwrap();
+                    }
+                    writer.execute("insert into fixture values (?1)", [attempts]).unwrap();
+                }
+                count.map_err(|err| translate_db_error(&err.to_string()))
+            });
+            assert_eq!(attempts, 3);
+            if changes == 2 {
+                assert_eq!(result.unwrap(), 2);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(is_closed_wal_sqlite(&path));
+        }
     }
 
     #[test]

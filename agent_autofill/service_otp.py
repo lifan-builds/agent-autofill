@@ -1260,7 +1260,8 @@ class _OtpMixin:
                 if received_at is None:
                     continue
                 age = (now - received_at).total_seconds()
-                if age < (0 if started is not None else -5) or age > 3600:
+                sidebar = m.message_id.startswith("ax:")
+                if age < (-5 if sidebar and started is None else 0) or age > 3600:
                     continue
                 codes = _extract_auth_codes(m.body)
                 if not codes:
@@ -1276,14 +1277,14 @@ class _OtpMixin:
                     if not extra or not _messages_otp_matches_target(m.sender, m.body, normalized_target or "", extra):
                         unmatched = unmatched or age <= max_age_seconds
                         continue
-                if started is not None and m.message_id.startswith("ax:"):
-                    # The sidebar can stamp a relative "Now" with the observation time.
+                # A relative sidebar label cannot establish challenge freshness.
+                if sidebar and started is not None:
                     raise AuthCodeError(
                         "otp_timestamp_unavailable",
                         "Messages sidebar timestamps cannot establish challenge freshness",
                         "Use a configured source with precise message timestamps",
                     )
-                if m.message_id.startswith("ax:") and (
+                if sidebar and (
                     not self.store.supports_stable_ax_replay()
                     or not self.handles.supports_stable_ax_replay(delivery=delivery)
                 ):
@@ -1331,6 +1332,14 @@ class _OtpMixin:
                     "otp_consumed",
                     "Authentication code already consumed",
                     "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
+                )
+
+            # An older coarse row must neither block a fresh code nor be used as fallback.
+            if not floor.microsecond and any(not m.message_id.startswith("ax:") for m, _, _ in newest):
+                raise AuthCodeError(
+                    "otp_timestamp_unavailable",
+                    "Whole-second timestamps cannot establish message freshness",
+                    "Use a configured source with precise message timestamps",
                 )
 
             def legacy_key(message_id: str) -> str:

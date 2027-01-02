@@ -140,15 +140,13 @@ def _timing(
         return "otp_timestamp_unavailable"
     row = None
     timing_error: str | None = None
-    for attempt in range(3):
+    for _ in range(3):
         row = None
         timing_error = None
         resolved: Path | None = None
         before: tuple[int, int, int] | None = None
         try:
-            db, resolved, before = adapter._open_readonly_checked(
-                allow_immutable=(attempt < 2)
-            )
+            db, resolved, before = adapter._open_readonly_checked()
             with closing(db):
                 cols, message_cols, _ = adapter._select_clause(db)
                 joins = """from message m join handle h on h.ROWID=m.handle_id
@@ -167,18 +165,14 @@ def _timing(
                     timing_error = "source_unavailable"
                 else:
                     body_present = f"and ({' or '.join(body_checks)})"
-                    incoming = (
-                        "coalesce(m.is_from_me,0)=0 and "
-                        if "is_from_me" in message_cols
-                        else ""
-                    )
+                    incoming = "m.is_from_me=0" if "is_from_me" in message_cols else "0"
                     reactions = (
                         "and coalesce(m.associated_message_type,0)=0"
                         if "associated_message_type" in message_cols
                         else ""
                     )
                     row = db.execute(
-                        f"""select m.date {joins} where {incoming}h.id=? and c.guid=?
+                        f"""select m.date {joins} where {incoming} and h.id=? and c.guid=?
                             {reactions} {body_present} order by m.ROWID desc limit 1""",
                         (sender, scope),
                     ).fetchone()
@@ -190,19 +184,21 @@ def _timing(
             or not sqlite_immutable_snapshot_stale(resolved, before)
         ):
             break
+    else:
+        return "source_unavailable"
     if timing_error is not None:
         return timing_error
     if row is None:
         return "scope_unverified"
     raw = row[0]
-    if type(raw) is not int or raw < _APPLE_NANO_THRESHOLD or raw % 1_000_000_000 == 0:
+    if type(raw) is not int or raw < _APPLE_NANO_THRESHOLD:
         return "precision_unverified"
     stamp = adapter._date(raw)
     if not stamp:
         return "precision_unverified"
     observed = datetime.fromisoformat(stamp)
     now = datetime.now(UTC)
-    if not (_APPLE_EPOCH < observed <= now):
+    if not observed.microsecond or not (_APPLE_EPOCH < observed <= now):
         return "precision_unverified"
     if (now - observed).total_seconds() > max_age_seconds:
         return "timestamp_stale"
@@ -254,13 +250,13 @@ def preflight(
     purpose = scope["purpose"]
     adapter: MacMessagesAdapter | None = None
     failure: str | None = None
-    for attempt in range(3):
+    for _ in range(3):
         adapter = None
         failure = None
         resolved_path: Path | None = None
         before: tuple[int, int, int] | None = None
         try:
-            store = Store.open_readonly(path, key, allow_immutable=(attempt < 2))
+            store = Store.open_readonly(path, key)
             resolved_path = store._path
             before = store._ro_immutable_before
             with closing(store.db):
@@ -300,6 +296,8 @@ def preflight(
             or not sqlite_immutable_snapshot_stale(resolved_path, before)
         ):
             break
+    else:
+        return "binding_unavailable"
     if failure is not None:
         return failure
     if adapter is None:

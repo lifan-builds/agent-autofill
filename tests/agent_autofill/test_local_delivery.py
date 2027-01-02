@@ -554,6 +554,7 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
     import os
     import sqlite3
     import time
+    from contextlib import nullcontext
 
     from agent_autofill import local, messages_preflight, storage
     from agent_autofill.storage import KeyringProvider, _MacOsSecurityKeychain
@@ -568,6 +569,7 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
         def set_password(self, service, account, password):
             self.values[(service, account)] = password
 
+    monkeypatch.setattr(messages_preflight, "macos_keychain_non_interactive", nullcontext)
     backend = MemoryBackend()
     provider = KeyringProvider(backend=backend)
     store_path = tmp_path / "store.sqlite3"
@@ -678,8 +680,12 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
     )
 
     now_ns = time.time_ns() - 978_307_200 * 10**9
-    if now_ns % 10**9 == 0:
-        now_ns += 123
+    if now_ns // 1000 % 10**6 == 0:
+        now_ns -= 1000
+    add_row(now_ns, outgoing=None)
+    assert messages_preflight.preflight(
+        store_path, "codex", payload(), key_provider=provider
+    ) == "scope_unverified"
     add_row(now_ns, outgoing=1)
     assert (
         messages_preflight.preflight(store_path, "codex", payload(), key_provider=provider)
@@ -1043,6 +1049,36 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
     assert not Path(f"{ckpt_chat}-wal").exists()
     assert not Path(f"{ckpt_chat}-shm").exists()
 
+    # A second checkpoint must not force an ordinary read on the third attempt.
+    original_stale = messages_preflight.sqlite_immutable_snapshot_stale
+    checkpoints = []
+    wal_key = provider.load(local.database_key_name(wal_store_path))
+
+    def checkpoint_store(path, before):
+        if path == wal_store_path and len(checkpoints) < 2:
+            writer = Store(path, key=wal_key)
+            try:
+                config = writer.get("connection", "precise")
+                config["backend"] = "db" if checkpoints else "ax"
+                writer.put("connection", "precise", config)
+                checkpoints.append(config["backend"])
+            finally:
+                writer.db.close()
+        return original_stale(path, before)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(messages_preflight, "sqlite_immutable_snapshot_stale", checkpoint_store)
+        assert messages_preflight.preflight(
+            wal_store_path, "walcheck", payload(), key_provider=provider
+        ) == "scoped_timestamp_observed"
+        assert checkpoints == ["ax", "db"]
+        assert not Path(f"{wal_store_path}-wal").exists()
+        assert not Path(f"{wal_store_path}-shm").exists()
+        patch.setattr(messages_preflight, "sqlite_immutable_snapshot_stale", lambda *_: True)
+        assert messages_preflight.preflight(
+            wal_store_path, "walcheck", payload(), key_provider=provider
+        ) == "binding_unavailable"
+
     # Active WAL visibility: uncheckpointed committed rows in BOTH store and chat.db MUST be seen.
     active_chat = sqlite3.connect(wal_chat_path)
     active_chat.execute("pragma wal_autocheckpoint=0")
@@ -1176,6 +1212,12 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
     b_compat = Broker(Store(db_compat, key=key))
     try:
         assert not b_compat.store.supports_stable_ax_replay()
+        before = b_compat.store.db.total_changes
+        with pytest.raises(FileExistsError):
+            Store(db_compat, key=key, create_stable_ax_only=True)
+        with pytest.raises(ValueError, match="fresh store"):
+            b_compat.store.enable_stable_ax_only()
+        assert b_compat.store.db.total_changes == before
         assert (
             b_compat.store.db.execute(
                 "select count(*) from sqlite_master where type='trigger'"
@@ -1214,6 +1256,14 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
         # Legacy AX on default store succeeds once, and a genuinely different fresh DB SMS on the
         # SAME source and SAME conversation still succeeds in both Candidate and legacy rollback.
         assert legacy_claim_and_audit(b_compat.store, _ax_row_id("Care", clock_labels[0], body)) == "issued"
+        before = b_compat.store.db.total_changes
+        with pytest.raises(ValueError, match="fresh store"):
+            b_compat.store.enable_stable_ax_only()
+        with pytest.raises(AuthCodeError, match="isolated"):
+            b_compat.request_messages_auth_code(
+                AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+            )
+        assert b_compat.store.db.total_changes == before
         b_compat.texts = [
             TextMessage("db-1", "ax:Care", "Care", fresh_body, now.astimezone(UTC).isoformat())
         ]
@@ -1289,9 +1339,8 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
 
     # Atomic rollback: forced audit failure leaves 0 consumed markers and retry succeeds.
     db_atom = tmp_path / "atomic_audit.sqlite3"
-    ba = Broker(Store(db_atom, key=key))
+    ba = Broker(Store(db_atom, key=key, create_stable_ax_only=True))
     try:
-        ba.store.enable_stable_ax_only()
         ba.create_agent(AGENT)
         ba.enable_trusted_local(AGENT)
         ba.add_source("messages", "messages", "Fixture")
@@ -1318,12 +1367,11 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
     finally:
         ba.store.db.close()
 
-    # Part B: Explicitly isolated 0.3.10+-only file store (enable_stable_ax_only).
+    # Part B: Explicitly isolated 0.3.10+-only file store.
     # Unmodified 0.3.7 fails at Store open (key_check has "v2:" prefix) BEFORE any claim,
     # while Candidate Python/Rust share full relabel single-use + immediate fresh AX codes.
     db_iso = tmp_path / "isolated_ax.sqlite3"
-    b_iso = Broker(Store(db_iso, key=key))
-    b_iso.store.enable_stable_ax_only()
+    b_iso = Broker(Store(db_iso, key=key, create_stable_ax_only=True))
     assert b_iso.store.supports_stable_ax_replay()
     raw_kc = b_iso.store.db.execute("select value from store_meta where key='key_check'").fetchone()[0]
     assert raw_kc.startswith("v2:")
@@ -1364,8 +1412,7 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
     # Concurrent Candidate-vs-Candidate AX races on isolated store across relabeled clock strings.
     for trial in range(4):
         iso_race = tmp_path / f"iso_race_{trial}.sqlite3"
-        seed = Broker(Store(iso_race, key=key))
-        seed.store.enable_stable_ax_only()
+        seed = Broker(Store(iso_race, key=key, create_stable_ax_only=True))
         seed.create_agent(AGENT)
         seed.enable_trusted_local(AGENT)
         seed.add_source("messages", "messages", "Fixture")

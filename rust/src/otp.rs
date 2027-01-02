@@ -1701,7 +1701,8 @@ impl Broker {
                 continue;
             };
             let age = now - received_at;
-            let earliest = chrono::Duration::seconds(if started.is_some() { 0 } else { -5 });
+            let sidebar = m.message_id.starts_with("ax:");
+            let earliest = chrono::Duration::seconds(if sidebar && started.is_none() { -5 } else { 0 });
             if age < earliest || age > chrono::Duration::hours(1) {
                 continue;
             }
@@ -1729,14 +1730,14 @@ impl Broker {
                 }
             }
             // The sidebar can stamp a relative "Now" with the observation time.
-            if started.is_some() && m.message_id.starts_with("ax:") {
+            if sidebar && started.is_some() {
                 return Err(BrokerError::auth_code(
                     "otp_timestamp_unavailable",
                     "Messages sidebar timestamps cannot establish challenge freshness",
                     "Use a configured source with precise message timestamps",
                 ));
             }
-            if m.message_id.starts_with("ax:")
+            if sidebar
                 && (!self.store.supports_stable_ax_replay()?
                     || (self.forward_handles
                         && !crate::daemon::supports_stable_ax_replay(matches!(
@@ -1808,6 +1809,17 @@ impl Broker {
                 next_action: "Check whether sign-in succeeded before requesting another code".into(),
                 retryable: true,
             });
+        }
+
+        // Check the newest candidates before any replay markers are written.
+        if floor.timestamp_subsec_micros() == 0
+            && newest.iter().any(|(m, _, _)| !m.message_id.starts_with("ax:"))
+        {
+            return Err(BrokerError::auth_code(
+                "otp_timestamp_unavailable",
+                "Whole-second timestamps cannot establish message freshness",
+                "Use a configured source with precise message timestamps",
+            ));
         }
 
         let legacy_key = |id: &str| sha256_hex(&format!("messages\0{resolved_source_id}\0{id}"));
@@ -2448,6 +2460,8 @@ mod tests {
         let db_compat = dir.path().join("compat.sqlite3");
         {
             let mut b = Broker::new(Store::open_with_key(&db_compat, &[b'k'; 32]).unwrap()).unwrap();
+            assert!(Store::create_stable_ax_only(&db_compat, &[b'k'; 32]).is_err());
+            assert!(b.store().enable_stable_ax_only().is_err());
             assert!(!b.store().supports_stable_ax_replay().unwrap());
             b.create_agent(agent).unwrap();
             b.enable_trusted_local(agent).unwrap();
@@ -2482,6 +2496,13 @@ mod tests {
             // and SAME conversation succeeds in both Candidate and legacy rollback.
             let legacy_ax_id = ax_row_id("Care", &clock_labels[0], &body);
             assert_eq!(legacy_claim_and_audit(b.store(), &legacy_ax_id, "ax:Care"), "issued");
+            assert!(b.store().enable_stable_ax_only().is_err());
+            assert!(matches!(
+                b.request_messages_auth_code(agent, args.as_object().unwrap()),
+                Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_timestamp_unavailable"
+            ));
+            assert_eq!(b.store().count("otp-consumed").unwrap(), 2);
+            assert_eq!(b.store().audits().unwrap().len(), 2);
             b.set_memory_texts(vec![TextMessage {
                 message_id: "db-1".into(),
                 conversation_id: "ax:Care".into(),
@@ -2575,11 +2596,10 @@ mod tests {
             assert_eq!(check.count("otp-consumed").unwrap(), 1);
         }
 
-        // Part B: Explicitly isolated 0.3.10+-only file store (enable_stable_ax_only).
+        // Part B: Explicitly isolated 0.3.10+-only file store.
         let db_iso = dir.path().join("isolated.sqlite3");
         {
-            let mut b = Broker::new(Store::open_with_key(&db_iso, &[b'k'; 32]).unwrap()).unwrap();
-            b.store().enable_stable_ax_only().unwrap();
+            let mut b = Broker::new(Store::create_stable_ax_only(&db_iso, &[b'k'; 32]).unwrap()).unwrap();
             assert!(b.store().supports_stable_ax_replay().unwrap());
             b.create_agent(agent).unwrap();
             b.enable_trusted_local(agent).unwrap();
@@ -2616,8 +2636,7 @@ mod tests {
         for trial in 0..4 {
             let iso_race = dir.path().join(format!("iso_race_{trial}.sqlite3"));
             {
-                let mut b = Broker::new(Store::open_with_key(&iso_race, &[b'k'; 32]).unwrap()).unwrap();
-                b.store().enable_stable_ax_only().unwrap();
+                let mut b = Broker::new(Store::create_stable_ax_only(&iso_race, &[b'k'; 32]).unwrap()).unwrap();
                 b.create_agent(agent).unwrap();
                 b.enable_trusted_local(agent).unwrap();
                 b.add_source("messages", "messages", "Fixture").unwrap();
