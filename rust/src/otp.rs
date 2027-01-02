@@ -27,7 +27,6 @@ use crate::scope::{
     bounded_limit, normal_text, normalize_origin_str, now_iso, origin_hostname, origin_matches,
     parse_iso_datetime, registrable_domain,
 };
-use crate::storage::SmsClaimOutcome;
 
 const VERIFICATION_LINK_TRAILING: &[char] = &[
     '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '\'',
@@ -894,6 +893,7 @@ impl Broker {
         self.poll(params, || {
             let mut mismatch = None;
             let mut stale_sms = None;
+            let mut sms_unavailable = None;
             let mut missing = false;
             for channel in &selected {
                 crate::telemetry::otp_attempt(channel);
@@ -908,6 +908,11 @@ impl Broker {
                             && (reason == "otp_stale" || reason == "otp_consumed") =>
                     {
                         stale_sms = Some(result)
+                    }
+                    Err(BrokerError::AuthCode { ref reason, .. })
+                        if *channel == "messages" && reason == "otp_timestamp_unavailable" =>
+                    {
+                        sms_unavailable = Some(result)
                     }
                     Err(BrokerError::AuthCode { ref reason, .. }) if reason == "otp_not_found" => {
                         missing = true
@@ -924,6 +929,9 @@ impl Broker {
                 return error;
             }
             if !missing && let Some(error) = mismatch {
+                return error;
+            }
+            if !missing && let Some(error) = sms_unavailable {
                 return error;
             }
             Err(BrokerError::auth_code(
@@ -1729,14 +1737,18 @@ impl Broker {
                 ));
             }
             if m.message_id.starts_with("ax:")
-                && self.forward_handles
-                && !crate::daemon::supports_stable_ax_replay(matches!(delivery, Delivery::Fmu(_)))
-                    .unwrap_or(false)
+                && (!self.store.supports_stable_ax_replay()?
+                    || (self.forward_handles
+                        && !crate::daemon::supports_stable_ax_replay(matches!(
+                            delivery,
+                            Delivery::Fmu(_)
+                        ))
+                        .unwrap_or(false)))
             {
                 return Err(BrokerError::auth_code(
                     "otp_timestamp_unavailable",
-                    "The running local broker does not support stable Messages sidebar replay protection",
-                    "Use a configured database Messages source or upgrade the local broker",
+                    "Messages sidebar replay protection requires an isolated 0.3.10+ store and local broker",
+                    "Use a configured database Messages source or upgrade and isolate local readers",
                 ));
             }
             if age > chrono::Duration::seconds(max_age_seconds) || started.is_some_and(|t| received_at < t) {
@@ -1816,7 +1828,7 @@ impl Broker {
         };
 
         let mut fresh = Vec::new();
-        for (cand_msg, cand_code, cand_received_at) in newest {
+        for (cand_msg, cand_code, _) in newest {
             let cand_keys = replay_keys(&cand_msg);
             let present = self.store.sms_consumed_count(&cand_keys)?;
             if present > 0 {
@@ -1825,7 +1837,7 @@ impl Broker {
                 }
                 continue;
             }
-            fresh.push((cand_msg, cand_code, cand_received_at, cand_keys));
+            fresh.push((cand_msg, cand_code, cand_keys));
         }
         if fresh.is_empty() {
             return Err(BrokerError::AuthCode {
@@ -1843,50 +1855,31 @@ impl Broker {
             ));
         }
 
-        let (msg, code, received_at, keys) = fresh.into_iter().next().unwrap();
-        let is_ax = msg.message_id.starts_with("ax:");
-        let ax_cutoff = now.min(received_at) - chrono::Duration::seconds(3660);
-        if is_ax
-            && self
-                .store
-                .has_legacy_ax_audit(&resolved_source_id, &msg.conversation_id, ax_cutoff)?
-        {
-            return Err(BrokerError::auth_code(
-                "otp_timestamp_unavailable",
-                "Legacy Messages sidebar claim without stable replay protection detected on this source",
-                "Use a configured database Messages source or upgrade all local readers",
-            ));
-        }
-
-        let claim = || match self.store.claim_and_audit_sms(
-            &keys,
-            &json!({"used_at": now_iso()}),
-            agent_id,
-            &resolved_source_id,
-            &now_iso(),
-            &json!({
-                "conversation_id": msg.conversation_id,
-                "message_id": msg.message_id,
-                "target_origin": normalized_target,
-                "purpose": normalized_purpose,
-                "origin_policy": policy,
-            }),
-            is_ax,
-            &msg.conversation_id,
-            ax_cutoff,
-        )? {
-            SmsClaimOutcome::Claimed => Ok(()),
-            SmsClaimOutcome::LegacyAxIsolated => Err(BrokerError::auth_code(
-                "otp_timestamp_unavailable",
-                "Legacy Messages sidebar claim without stable replay protection detected on this source",
-                "Use a configured database Messages source or upgrade all local readers",
-            )),
-            SmsClaimOutcome::Consumed => Err(BrokerError::AuthCode {
-                reason: "otp_consumed".into(),
-                message: "Authentication code already consumed".into(),
-                next_action: "Check whether sign-in succeeded before requesting another code".into(),
-                retryable: true,
-            }),
+        let (msg, code, keys) = fresh.into_iter().next().unwrap();
+        let claim = || {
+            if !self.store.claim_and_audit_sms(
+                &keys,
+                &json!({"used_at": now_iso()}),
+                agent_id,
+                &resolved_source_id,
+                &now_iso(),
+                &json!({
+                    "conversation_id": msg.conversation_id,
+                    "message_id": msg.message_id,
+                    "target_origin": normalized_target,
+                    "purpose": normalized_purpose,
+                    "origin_policy": policy,
+                }),
+            )? {
+                return Err(BrokerError::AuthCode {
+                    reason: "otp_consumed".into(),
+                    message: "Authentication code already consumed".into(),
+                    next_action: "Check whether sign-in succeeded before requesting another code"
+                        .into(),
+                    retryable: true,
+                });
+            }
+            Ok(())
         };
 
         delivery.finish_with_claim(self, json!({
@@ -2386,7 +2379,8 @@ mod tests {
     fn ax_mixed_legacy_clock_labels_single_issuance() {
         use crate::{
             broker::Broker,
-            messages_adapter::{ax_row_id, parse_ax_messages_snapshot},
+            email_mime::EmailMessage,
+            messages_adapter::{TextMessage, ax_row_id, parse_ax_messages_snapshot},
             storage::Store,
         };
         use chrono::{Local, Timelike};
@@ -2419,8 +2413,7 @@ mod tests {
                 Some(now),
             )
         };
-        let legacy_claim_and_audit = |store: &Store, label: &str| -> &'static str {
-            let row_id = ax_row_id("Care", label, &body);
+        let legacy_claim_and_audit = |store: &Store, row_id: &str, conv: &str| -> &'static str {
             let used_key = super::sha256_hex(&format!("messages\0messages\0{row_id}"));
             if !store
                 .put_if_absent("otp-consumed", &used_key, &json!({"used_at": super::now_iso()}))
@@ -2428,117 +2421,86 @@ mod tests {
             {
                 return "consumed";
             }
-            match store.audit(
-                agent,
-                "messages.otp",
-                "messages",
-                &super::now_iso(),
-                &json!({
-                    "conversation_id": "ax:Care",
-                    "message_id": row_id,
-                    "target_origin": "https://care.test",
-                    "purpose": "login",
-                    "origin_policy": "target-origin",
-                }),
-            ) {
-                Ok(()) => "issued",
-                Err(BrokerError::Storage(msg)) if msg.contains("legacy_ax_replay_unsupported") => {
-                    "isolated"
-                }
-                Err(err) => panic!("unexpected legacy audit error: {err:?}"),
-            }
+            store
+                .audit(
+                    agent,
+                    "messages.otp",
+                    "messages",
+                    &super::now_iso(),
+                    &json!({
+                        "conversation_id": conv,
+                        "message_id": row_id,
+                        "target_origin": "https://care.test",
+                        "purpose": "login",
+                        "origin_policy": "target-origin",
+                    }),
+                )
+                .unwrap();
+            "issued"
         };
         let args = json!({"target_origin":"https://care.test","purpose":"login",
                           "wait_seconds":0,"delivery":"fmu"});
-
-        // Order 1: Candidate claims "Now" -> reopen -> legacy 0.3.7 arbitrary/lowercase labels
-        // are aborted by SQLite trigger before delivery, while DB & email.otp stay unaffected.
         let dir = tempfile::tempdir().unwrap();
-        let db1 = dir.path().join("order1.sqlite3");
+
+        // Part A: Default legacy-compatible file store isolates AX BEFORE consumption
+        // (0 markers, 0 audits, 0 triggers), preserves same-source DB & rollback, and
+        // avoids conversation-wide suppression.
+        let db_compat = dir.path().join("compat.sqlite3");
         {
-            let mut b = Broker::new(Store::open_with_key(&db1, &[b'k'; 32]).unwrap()).unwrap();
+            let mut b = Broker::new(Store::open_with_key(&db_compat, &[b'k'; 32]).unwrap()).unwrap();
+            assert!(!b.store().supports_stable_ax_replay().unwrap());
             b.create_agent(agent).unwrap();
             b.enable_trusted_local(agent).unwrap();
             b.add_source("messages", "messages", "Fixture").unwrap();
             b.set_memory_texts(ax_rows("Now", &body));
+            assert!(matches!(
+                b.request_messages_auth_code(agent, args.as_object().unwrap()),
+                Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_timestamp_unavailable"
+            ));
+            assert_eq!(b.store().count("otp-consumed").unwrap(), 0);
+            assert!(b.store().audits().unwrap().is_empty());
+
+            // request_otp does NOT let AX otp_timestamp_unavailable hide authorized email.
+            b.add_source("mail", "email", "Mail").unwrap();
+            b.set_memory_emails(
+                "mail",
+                vec![EmailMessage {
+                    message_id: "m-fallback".into(),
+                    account_id: "mail".into(),
+                    sender: "otp@care.test".into(),
+                    subject: "Login".into(),
+                    body: format!("Care verification code is {}", "75".repeat(3)),
+                    received_at: Some(super::now_iso()),
+                }],
+            );
+            let via_mail = b.request_otp(agent, args.as_object().unwrap()).unwrap();
+            assert!(via_mail["handle"].is_string());
+            assert_eq!(b.store().audits().unwrap().last().unwrap()["operation"], "email.otp");
+            assert_eq!(b.store().count("otp-consumed").unwrap(), 1);
+
+            // Legacy AX on default store succeeds once, and a fresh DB SMS on the SAME source
+            // and SAME conversation succeeds in both Candidate and legacy rollback.
+            let legacy_ax_id = ax_row_id("Care", &clock_labels[0], &body);
+            assert_eq!(legacy_claim_and_audit(b.store(), &legacy_ax_id, "ax:Care"), "issued");
+            b.set_memory_texts(vec![TextMessage {
+                message_id: "db-1".into(),
+                conversation_id: "ax:Care".into(),
+                sender: "Care".into(),
+                body: fresh_body.clone(),
+                sent_at: Some(super::now_iso()),
+            }]);
             assert!(
                 b.request_messages_auth_code(agent, args.as_object().unwrap())
                     .unwrap()["handle"]
                     .is_string()
             );
-            assert_eq!(b.store().count("otp-consumed").unwrap(), 6);
-        }
-        let reopened1 = Store::open_with_key(&db1, &[b'k'; 32]).unwrap();
-        for label in &clock_labels {
-            assert_eq!(
-                legacy_claim_and_audit(&reopened1, label),
-                "isolated",
-                "expected legacy AX audit for {label} to be isolated"
-            );
-        }
-        assert_eq!(reopened1.audits().unwrap().len(), 1);
-        assert_eq!(reopened1.audits().unwrap()[0]["metadata"]["ax_replay_v1"], true);
-        // Legacy DB source on a distinct source_id and email.otp are unaffected.
-        reopened1
-            .audit(
-                agent,
-                "messages.otp",
-                "messages-db",
-                &super::now_iso(),
-                &json!({"conversation_id": "thread", "message_id": "db-1"}),
-            )
-            .unwrap();
-        reopened1
-            .audit(
-                agent,
-                "email.otp",
-                "mail",
-                &super::now_iso(),
-                &json!({"message_id": "m-1"}),
-            )
-            .unwrap();
-        assert_eq!(reopened1.audits().unwrap().len(), 3);
-        // Candidate-vs-Candidate relabel stays consumed, and a fresh AX code still succeeds.
-        let mut cand1 = Broker::new(reopened1).unwrap();
-        cand1.set_memory_texts(ax_rows(&clock_labels[0], &body));
-        assert!(matches!(
-            cand1.request_messages_auth_code(agent, args.as_object().unwrap()),
-            Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
-        ));
-        cand1.set_memory_texts(ax_rows("Now", &fresh_body));
-        assert!(
-            cand1
-                .request_messages_auth_code(agent, args.as_object().unwrap())
-                .unwrap()["handle"]
-                .is_string()
-        );
-
-        // Order 2: Legacy 0.3.7 claims single lowercase/multi-space/24h clock label -> reopen ->
-        // candidate "Now" fails closed with otp_timestamp_unavailable and 0 extra audits.
-        for (idx, label) in [&clock_labels[0], &clock_labels[1], &clock_labels[4]]
-            .into_iter()
-            .enumerate()
-        {
-            let db2 = dir.path().join(format!("order2_{idx}.sqlite3"));
-            {
-                let mut b = Broker::new(Store::open_with_key(&db2, &[b'k'; 32]).unwrap()).unwrap();
-                b.create_agent(agent).unwrap();
-                b.enable_trusted_local(agent).unwrap();
-                b.add_source("messages", "messages", "Fixture").unwrap();
-                assert_eq!(legacy_claim_and_audit(b.store(), label), "issued");
-            }
-            let mut cand = Broker::new(Store::open_with_key(&db2, &[b'k'; 32]).unwrap()).unwrap();
-            cand.set_memory_texts(ax_rows("Now", &body));
-            assert!(matches!(
-                cand.request_messages_auth_code(agent, args.as_object().unwrap()),
-                Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_timestamp_unavailable"
-            ));
-            assert_eq!(cand.store().audits().unwrap().len(), 1);
+            assert_eq!(legacy_claim_and_audit(b.store(), "db-rollback-2", "thread"), "issued");
+            assert_eq!(b.store().audits().unwrap().len(), 4);
         }
 
-        // Concurrent mixed-runtime races: Candidate "Now" vs Legacy lowercase / multi-space labels.
-        for trial in 0..6 {
-            let race_db = dir.path().join(format!("race_{trial}.sqlite3"));
+        // Concurrent mixed-runtime races on default store: strictly 1 winner & 1 audit.
+        for trial in 0..4 {
+            let race_db = dir.path().join(format!("compat_race_{trial}.sqlite3"));
             {
                 let mut b = Broker::new(Store::open_with_key(&race_db, &[b'k'; 32]).unwrap()).unwrap();
                 b.create_agent(agent).unwrap();
@@ -2581,7 +2543,7 @@ mod tests {
                 {
                     "consumed"
                 } else {
-                    match s.audit(
+                    s.audit(
                         agent,
                         "messages.otp",
                         "messages",
@@ -2593,15 +2555,9 @@ mod tests {
                             "purpose": "login",
                             "origin_policy": "target-origin",
                         }),
-                    ) {
-                        Ok(()) => "issued",
-                        Err(BrokerError::Storage(msg))
-                            if msg.contains("legacy_ax_replay_unsupported") =>
-                        {
-                            "isolated"
-                        }
-                        Err(err) => panic!("unexpected legacy error: {err:?}"),
-                    }
+                    )
+                    .unwrap();
+                    "issued"
                 };
                 out_l.lock().unwrap().push(res.to_string());
             });
@@ -2615,6 +2571,87 @@ mod tests {
                 "trial={trial} outcomes={res:?}"
             );
             let check = Store::open_with_key(&race_db, &[b'k'; 32]).unwrap();
+            assert_eq!(check.audits().unwrap().len(), 1);
+            assert_eq!(check.count("otp-consumed").unwrap(), 1);
+        }
+
+        // Part B: Explicitly isolated 0.3.10+-only file store (enable_stable_ax_only).
+        let db_iso = dir.path().join("isolated.sqlite3");
+        {
+            let mut b = Broker::new(Store::open_with_key(&db_iso, &[b'k'; 32]).unwrap()).unwrap();
+            b.store().enable_stable_ax_only().unwrap();
+            assert!(b.store().supports_stable_ax_replay().unwrap());
+            b.create_agent(agent).unwrap();
+            b.enable_trusted_local(agent).unwrap();
+            b.add_source("messages", "messages", "Fixture").unwrap();
+            b.set_memory_texts(ax_rows("Now", &body));
+            assert!(
+                b.request_messages_auth_code(agent, args.as_object().unwrap())
+                    .unwrap()["handle"]
+                    .is_string()
+            );
+            assert_eq!(b.store().count("otp-consumed").unwrap(), 6);
+        }
+        let reopened_iso = Store::open_with_key(&db_iso, &[b'k'; 32]).unwrap();
+        assert!(reopened_iso.supports_stable_ax_replay().unwrap());
+        let mut cand_iso = Broker::new(reopened_iso).unwrap();
+        for label in &clock_labels {
+            cand_iso.set_memory_texts(ax_rows(label, &body));
+            assert!(matches!(
+                cand_iso.request_messages_auth_code(agent, args.as_object().unwrap()),
+                Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
+            ));
+        }
+        assert_eq!(cand_iso.store().audits().unwrap().len(), 1);
+        cand_iso.set_memory_texts(ax_rows("Now", &fresh_body));
+        assert!(
+            cand_iso
+                .request_messages_auth_code(agent, args.as_object().unwrap())
+                .unwrap()["handle"]
+                .is_string()
+        );
+        assert_eq!(cand_iso.store().audits().unwrap().len(), 2);
+
+        // Concurrent Candidate-vs-Candidate AX races on isolated store across relabels.
+        for trial in 0..4 {
+            let iso_race = dir.path().join(format!("iso_race_{trial}.sqlite3"));
+            {
+                let mut b = Broker::new(Store::open_with_key(&iso_race, &[b'k'; 32]).unwrap()).unwrap();
+                b.store().enable_stable_ax_only().unwrap();
+                b.create_agent(agent).unwrap();
+                b.enable_trusted_local(agent).unwrap();
+                b.add_source("messages", "messages", "Fixture").unwrap();
+            }
+            let barrier = Arc::new(Barrier::new(2));
+            let outcomes = Arc::new(Mutex::new(Vec::<String>::new()));
+            let label_b = clock_labels[trial % 3].clone();
+
+            let spawn_reader = |label: String| {
+                let db_r = iso_race.clone();
+                let bar_r = barrier.clone();
+                let out_r = outcomes.clone();
+                let rows_r = ax_rows(&label, &body);
+                let args_r = args.clone();
+                std::thread::spawn(move || {
+                    let mut b = Broker::new(Store::open_with_key(&db_r, &[b'k'; 32]).unwrap()).unwrap();
+                    b.set_memory_texts(rows_r);
+                    bar_r.wait();
+                    let res = match b.request_messages_auth_code(agent, args_r.as_object().unwrap()) {
+                        Ok(_) => "issued".to_string(),
+                        Err(BrokerError::AuthCode { reason, .. }) => reason,
+                        Err(err) => panic!("unexpected iso error: {err:?}"),
+                    };
+                    out_r.lock().unwrap().push(res);
+                })
+            };
+            let t1 = spawn_reader("Now".into());
+            let t2 = spawn_reader(label_b);
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let mut res = outcomes.lock().unwrap().clone();
+            res.sort();
+            assert_eq!(res, vec!["issued".to_string(), "otp_consumed".to_string()]);
+            let check = Store::open_with_key(&iso_race, &[b'k'; 32]).unwrap();
             assert_eq!(check.audits().unwrap().len(), 1);
         }
     }

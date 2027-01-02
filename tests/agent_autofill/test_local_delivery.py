@@ -901,16 +901,147 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
     if os.name != "nt":
         os.chmod(wal_dir, 0o500)
     try:
+        store_sha_before = hashlib.sha256(wal_store_path.read_bytes()).hexdigest()
+        chat_sha_before = hashlib.sha256(wal_chat_path.read_bytes()).hexdigest()
         assert (
             messages_preflight.preflight(wal_store_path, "walcheck", payload(), key_provider=provider)
             == "scoped_timestamp_observed"
         )
+        # Denied, wrong-key, missing-source, and unverified-scope calls on unchanged closed WAL
+        # must NOT retry with allow_immutable=False and must create ZERO -wal/-shm sidecars.
+        open_calls: list[bool] = []
+        orig_open_ro = Store.open_readonly
+
+        def spy_open_ro(cls, p, k, *, allow_immutable=True):
+            open_calls.append(allow_immutable)
+            return orig_open_ro(p, k, allow_immutable=allow_immutable)
+
+        monkeypatch.setattr(Store, "open_readonly", classmethod(spy_open_ro))
+        assert (
+            messages_preflight.preflight(
+                wal_store_path, "walcheck", payload(source_id="missing_src"), key_provider=provider
+            )
+            == "source_unavailable"
+        )
+        assert open_calls == [True]
+        open_calls.clear()
+        wrong_provider = KeyringProvider(backend=MemoryBackend())
+        wrong_provider._persist_vault(
+            {
+                "version": 1,
+                "database_keys": {local.database_key_name(wal_store_path): wrong_provider._encode(b"w" * 32)},
+                "secrets": {
+                    local._token_secret_name(wal_store_path, "walcheck"): wrong_provider._encode(
+                        provider.get_secret(local._token_secret_name(wal_store_path, "walcheck"))
+                    )
+                },
+            }
+        )
+        assert (
+            messages_preflight.preflight(wal_store_path, "walcheck", payload(), key_provider=wrong_provider)
+            == "binding_unavailable"
+        )
+        assert open_calls == [True]
+        monkeypatch.setattr(Store, "open_readonly", orig_open_ro)
         for base in (wal_store_path, wal_chat_path):
             assert not Path(f"{base}-wal").exists()
             assert not Path(f"{base}-shm").exists()
+        assert hashlib.sha256(wal_store_path.read_bytes()).hexdigest() == store_sha_before
+        assert hashlib.sha256(wal_chat_path.read_bytes()).hexdigest() == chat_sha_before
     finally:
         if os.name != "nt":
             os.chmod(wal_dir, 0o700)
+
+    # Unauthorized closed WAL store must ALSO stay sidecar-free with a single immutable attempt.
+    denied_store_path = wal_dir / "denied_store.sqlite3"
+    dconn = local.connect_service("deniedsvc", denied_store_path, provider)
+    try:
+        dconn.broker.store.put(
+            "connection",
+            "precise",
+            {"kind": "messages", "source_id": "precise", "database": str(wal_chat_path), "backend": "db"},
+        )
+        denied_agent = dconn.broker.store.get("agent", "service:deniedsvc")
+        assert denied_agent is not None
+        denied_agent["trusted_local"] = False
+        dconn.broker.store.put("agent", "service:deniedsvc", denied_agent)
+    finally:
+        dconn.close()
+    assert not Path(f"{denied_store_path}-wal").exists()
+    assert not Path(f"{denied_store_path}-shm").exists()
+    denied_calls: list[bool] = []
+    orig_open_ro2 = Store.open_readonly
+
+    def spy_denied_open_ro(cls, p, k, *, allow_immutable=True):
+        denied_calls.append(allow_immutable)
+        return orig_open_ro2(p, k, allow_immutable=allow_immutable)
+
+    monkeypatch.setattr(Store, "open_readonly", classmethod(spy_denied_open_ro))
+    assert (
+        messages_preflight.preflight(denied_store_path, "deniedsvc", payload(), key_provider=provider)
+        == "binding_unavailable"
+    )
+    monkeypatch.setattr(Store, "open_readonly", orig_open_ro2)
+    assert denied_calls == [True]
+    assert not Path(f"{denied_store_path}-wal").exists()
+    assert not Path(f"{denied_store_path}-shm").exists()
+
+    # Closed -> write -> checkpoint -> closed transition during read: retry must see new data
+    # and STILL create ZERO -wal/-shm sidecars.
+    ckpt_chat = wal_dir / "ckpt_chat.db"
+    cc = sqlite3.connect(ckpt_chat)
+    cc.execute("pragma journal_mode=wal")
+    cc.executescript(
+        """
+        create table handle(id text);
+        create table chat(guid text, display_name text, chat_identifier text);
+        create table message(oldtext text, handle_id integer, date integer, is_from_me integer);
+        create table chat_message_join(chat_id integer, message_id integer);
+        insert into handle values('Care');
+        insert into chat values('thread', 'Fixture', 'Care');
+        """
+    )
+    cc.commit()
+    cc.close()
+    wedit = Store(wal_store_path, key=provider.load(local.database_key_name(wal_store_path)))
+    try:
+        wedit.put(
+            "connection",
+            "ckpt_src",
+            {"kind": "messages", "source_id": "ckpt_src", "database": str(ckpt_chat), "backend": "db"},
+        )
+    finally:
+        wedit.db.close()
+    assert not Path(f"{ckpt_chat}-wal").exists()
+    assert not Path(f"{ckpt_chat}-shm").exists()
+    from agent_autofill.messages_adapter import MacMessagesAdapter
+
+    orig_checked = MacMessagesAdapter._open_readonly_checked
+    mutated_once = {"done": False}
+
+    def mutate_schema_during_timing(self, *, allow_immutable=True):
+        db, resolved, before = orig_checked(self, allow_immutable=allow_immutable)
+        if resolved == ckpt_chat.resolve() and not mutated_once["done"]:
+            mutated_once["done"] = True
+            w = sqlite3.connect(ckpt_chat)
+            w.execute("alter table message add column text text")
+            w.execute("insert into message(oldtext, text, handle_id, date, is_from_me) values('', 'Care code 555666', 1, ?, 0)", (now_ns,))
+            w.execute("insert into chat_message_join values(1, 1)")
+            w.commit()
+            w.execute("pragma wal_checkpoint(TRUNCATE)")
+            w.close()
+        return db, resolved, before
+
+    monkeypatch.setattr(MacMessagesAdapter, "_open_readonly_checked", mutate_schema_during_timing)
+    assert (
+        messages_preflight.preflight(
+            wal_store_path, "walcheck", payload(source_id="ckpt_src"), key_provider=provider
+        )
+        == "scoped_timestamp_observed"
+    )
+    monkeypatch.setattr(MacMessagesAdapter, "_open_readonly_checked", orig_checked)
+    assert not Path(f"{ckpt_chat}-wal").exists()
+    assert not Path(f"{ckpt_chat}-shm").exists()
 
     # Active WAL visibility: uncheckpointed committed rows in BOTH store and chat.db MUST be seen.
     active_chat = sqlite3.connect(wal_chat_path)
@@ -981,8 +1112,10 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
     import socket as sock_mod
     import sqlite3
     import threading
+    from cryptography.fernet import InvalidToken
 
     from agent_autofill.messages_adapter import _ax_row_id
+    from agent_autofill.models import EmailMessage
 
     now = datetime.now().astimezone()
     body = f"Care verification code is {'71' * 3}"
@@ -1009,118 +1142,102 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
             f'@a2 statictext "Care, Unread, {text}, {label}"', now=now
         )
 
-    def legacy_claim_and_audit(store: Store, label: str, *, source: str = "messages") -> str:
-        row_id = _ax_row_id("Care", label, body)
+    def legacy_claim_and_audit(
+        store: Store,
+        row_id: str,
+        *,
+        source: str = "messages",
+        conversation_id: str = "ax:Care",
+    ) -> str:
         key_hash = hashlib.sha256(f"messages\0{source}\0{row_id}".encode()).hexdigest()
         if not store.put_if_absent("otp-consumed", key_hash, {"used_at": now.astimezone(UTC).isoformat()}):
             return "consumed"
-        try:
-            store.audit(
-                AGENT,
-                "messages.otp",
-                source,
-                now.astimezone(UTC).isoformat(),
-                {
-                    "conversation_id": "ax:Care",
-                    "message_id": row_id,
-                    "target_origin": ORIGIN,
-                    "purpose": "login",
-                    "origin_policy": "target-origin",
-                },
-            )
-        except sqlite3.IntegrityError as exc:
-            if "legacy_ax_replay_unsupported" in str(exc):
-                return "isolated"
-            raise
-        return "issued"
-
-    # Order 1: Candidate claims "Now" -> reopen -> legacy 0.3.7 arbitrary/lowercase clock labels
-    # are aborted by SQLite trigger before delivery, while DB & email.otp remain unaffected.
-    db1 = tmp_path / "order1.sqlite3"
-    key = b"k" * 32
-    b1 = Broker(Store(db1, key=key))
-    b1.create_agent(AGENT)
-    b1.enable_trusted_local(AGENT)
-    b1.add_source("messages", "messages", "Fixture")
-    b1.texts = ax_rows("Now")
-    first = b1.request_messages_auth_code(
-        AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
-    )
-    assert first["handle"].startswith("afh_v1_")
-    assert b1.store.count("otp-consumed") == 6
-    b1.store.db.close()
-
-    reopened1 = Store(db1, key=key)
-    try:
-        for label in clock_labels:
-            assert legacy_claim_and_audit(reopened1, label) == "isolated", label
-        assert len(reopened1.audits()) == 1
-        assert reopened1.audits()[0]["metadata"]["ax_replay_v1"] is True
-        # Legacy DB source on a distinct source_id and email.otp are NOT blocked by AX isolation.
-        reopened1.audit(
+        store.audit(
             AGENT,
             "messages.otp",
-            "messages-db",
+            source,
             now.astimezone(UTC).isoformat(),
-            {"conversation_id": "thread", "message_id": "db-1"},
+            {
+                "conversation_id": conversation_id,
+                "message_id": row_id,
+                "target_origin": ORIGIN,
+                "purpose": "login",
+                "origin_policy": "target-origin",
+            },
         )
-        reopened1.audit(
-            AGENT,
-            "email.otp",
-            "mail",
-            now.astimezone(UTC).isoformat(),
-            {"message_id": "m-1"},
+        return "issued"
+
+    # Part A: Default legacy-compatible file store.
+    # Candidate isolates AX BEFORE consumption (0 markers, 0 audits, 0 triggers), so legacy
+    # rollback and DB/email flows on the SAME source and conversation suffer zero data loss
+    # and zero conversation-wide suppression.
+    key = b"k" * 32
+    db_compat = tmp_path / "compat.sqlite3"
+    b_compat = Broker(Store(db_compat, key=key))
+    try:
+        assert not b_compat.store.supports_stable_ax_replay()
+        assert (
+            b_compat.store.db.execute(
+                "select count(*) from sqlite_master where type='trigger'"
+            ).fetchone()[0]
+            == 0
         )
-        assert len(reopened1.audits()) == 3
-        # Candidate-vs-Candidate relabel stays consumed, and a fresh AX code still succeeds.
-        cand1 = Broker(reopened1)
-        cand1.texts = ax_rows(clock_labels[0])
+        b_compat.create_agent(AGENT)
+        b_compat.enable_trusted_local(AGENT)
+        b_compat.add_source("messages", "messages", "Fixture")
+        b_compat.texts = ax_rows("Now")
         with pytest.raises(AuthCodeError) as err:
-            cand1.request_messages_auth_code(
+            b_compat.request_messages_auth_code(
                 AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
             )
-        assert err.value.reason == "otp_consumed"
-        cand1.texts = ax_rows("Now", text=fresh_body)
-        second = cand1.request_messages_auth_code(
+        assert err.value.reason == "otp_timestamp_unavailable"
+        assert b_compat.store.count("otp-consumed") == 0
+        assert b_compat.store.audits() == []
+
+        # request_otp does NOT let AX otp_timestamp_unavailable hide an authorized email channel.
+        b_compat.add_source("mail", "email", "Mail")
+        b_compat.email["mail"] = [
+            EmailMessage(
+                "m-fallback",
+                "mail",
+                "otp@care.test",
+                "Login",
+                f"Care verification code is {'75' * 3}",
+                now.astimezone(UTC).isoformat(),
+            )
+        ]
+        via_mail = b_compat.request_otp(AGENT, ORIGIN, "login", wait_seconds=0, delivery="fmu")
+        assert via_mail["handle"].startswith("afh_v1_")
+        assert b_compat.store.audits()[-1]["operation"] == "email.otp"
+        assert b_compat.store.count("otp-consumed") == 1
+
+        # Legacy AX on default store succeeds once, and a genuinely different fresh DB SMS on the
+        # SAME source and SAME conversation still succeeds in both Candidate and legacy rollback.
+        assert legacy_claim_and_audit(b_compat.store, _ax_row_id("Care", clock_labels[0], body)) == "issued"
+        b_compat.texts = [
+            TextMessage("db-1", "ax:Care", "Care", fresh_body, now.astimezone(UTC).isoformat())
+        ]
+        cand_db = b_compat.request_messages_auth_code(
             AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
         )
-        assert second["handle"].startswith("afh_v1_")
+        assert cand_db["handle"].startswith("afh_v1_")
+        # Legacy DB rollback on the exact same source_id="messages" also succeeds with 0 marker burn.
+        assert (
+            legacy_claim_and_audit(b_compat.store, "db-rollback-2", conversation_id="thread")
+            == "issued"
+        )
+        assert len(b_compat.store.audits()) == 4
     finally:
-        reopened1.db.close()
+        b_compat.store.db.close()
 
-    # Order 2: Legacy 0.3.7 claims single lowercase/multi-space/24h clock label -> reopen ->
-    # candidate "Now" fails closed with otp_timestamp_unavailable and writes 0 audits.
-    for idx, label in enumerate((clock_labels[0], clock_labels[1], clock_labels[4])):
-        db2 = tmp_path / f"order2_{idx}.sqlite3"
-        seed = Broker(Store(db2, key=key))
-        seed.create_agent(AGENT)
-        seed.enable_trusted_local(AGENT)
-        seed.add_source("messages", "messages", "Fixture")
-        assert legacy_claim_and_audit(seed.store, label) == "issued"
-        seed.store.db.close()
-
-        cand = Broker(Store(db2, key=key))
-        try:
-            cand.texts = ax_rows("Now")
-            with pytest.raises(AuthCodeError) as err:
-                cand.request_messages_auth_code(
-                    AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
-                )
-            assert err.value.reason == "otp_timestamp_unavailable"
-            assert len(cand.store.audits()) == 1
-        finally:
-            cand.store.db.close()
-
-    # Concurrent mixed-runtime races (Candidate "Now" vs Legacy lowercase / multi-space labels):
-    # even when the DB starts without the trigger (legacy-created), strictly 1 winner and 1 audit.
-    for trial in range(6):
-        race_db = tmp_path / f"race_{trial}.sqlite3"
+    # Concurrent mixed-runtime races on default store: Candidate "Now" vs Legacy lowercase /
+    # multi-space clock labels -> strictly 1 winner, 1 audit, 0 orphaned markers.
+    for trial in range(4):
+        race_db = tmp_path / f"compat_race_{trial}.sqlite3"
         seed = Broker(Store(race_db, key=key))
         seed.create_agent(AGENT)
         seed.enable_trusted_local(AGENT)
         seed.add_source("messages", "messages", "Fixture")
-        seed.store.db.execute("drop trigger if exists block_legacy_ax_audit")
-        seed.store.db.commit()
         seed.store.db.close()
 
         race_label = clock_labels[trial % 3]
@@ -1147,22 +1264,14 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
                 s.db.close()
 
         def run_legacy():
-            # Simulate a pre-trigger legacy connection opened before candidate adds the trigger.
-            raw = sqlite3.connect(race_db, timeout=10)
-            raw.execute("pragma busy_timeout=10000")
-            s = Store.__new__(Store)
-            s._path = race_db
-            s._identity = race_db.stat()
-            s._ro_immutable_before = None
-            s._init_cipher(key)
-            s.db = raw
+            s = Store(race_db, key=key)
             try:
                 barrier.wait()
-                res = legacy_claim_and_audit(s, race_label)
+                res = legacy_claim_and_audit(s, _ax_row_id("Care", race_label, body))
                 with lock:
                     outcomes.append(res)
             finally:
-                raw.close()
+                s.db.close()
 
         t1 = threading.Thread(target=run_cand)
         t2 = threading.Thread(target=run_legacy)
@@ -1174,11 +1283,132 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
         check = Store(race_db, key=key)
         try:
             assert len(check.audits()) == 1
+            assert check.count("otp-consumed") == 1
         finally:
             check.db.close()
 
-    # Shared legacy 0.3.7 daemon (no stable_ax_replay in /v1/health) excludes AX fail-closed
-    # while keeping db queue interop working.
+    # Atomic rollback: forced audit failure leaves 0 consumed markers and retry succeeds.
+    db_atom = tmp_path / "atomic_audit.sqlite3"
+    ba = Broker(Store(db_atom, key=key))
+    try:
+        ba.store.enable_stable_ax_only()
+        ba.create_agent(AGENT)
+        ba.enable_trusted_local(AGENT)
+        ba.add_source("messages", "messages", "Fixture")
+        ba.store.db.execute(
+            "create trigger fail_audit_once before insert on audit "
+            "begin select raise(abort, 'injected_audit_failure'); end"
+        )
+        ba.store.db.commit()
+        ba.texts = ax_rows("Now")
+        with pytest.raises(sqlite3.IntegrityError):
+            ba.request_messages_auth_code(
+                AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+            )
+        assert ba.store.count("otp-consumed") == 0
+        assert ba.store.audits() == []
+        ba.store.db.execute("drop trigger fail_audit_once")
+        ba.store.db.commit()
+        retried = ba.request_messages_auth_code(
+            AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+        )
+        assert retried["handle"].startswith("afh_v1_")
+        assert ba.store.count("otp-consumed") == 6
+        assert len(ba.store.audits()) == 1
+    finally:
+        ba.store.db.close()
+
+    # Part B: Explicitly isolated 0.3.10+-only file store (enable_stable_ax_only).
+    # Unmodified 0.3.7 fails at Store open (key_check has "v2:" prefix) BEFORE any claim,
+    # while Candidate Python/Rust share full relabel single-use + immediate fresh AX codes.
+    db_iso = tmp_path / "isolated_ax.sqlite3"
+    b_iso = Broker(Store(db_iso, key=key))
+    b_iso.store.enable_stable_ax_only()
+    assert b_iso.store.supports_stable_ax_replay()
+    raw_kc = b_iso.store.db.execute("select value from store_meta where key='key_check'").fetchone()[0]
+    assert raw_kc.startswith("v2:")
+    with pytest.raises(InvalidToken):
+        b_iso.store.cipher.decrypt(raw_kc.encode())
+    b_iso.create_agent(AGENT)
+    b_iso.enable_trusted_local(AGENT)
+    b_iso.add_source("messages", "messages", "Fixture")
+    b_iso.texts = ax_rows("Now")
+    first = b_iso.request_messages_auth_code(
+        AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+    )
+    assert first["handle"].startswith("afh_v1_")
+    assert b_iso.store.count("otp-consumed") == 6
+    b_iso.store.db.close()
+
+    reopened_iso = Store(db_iso, key=key)
+    try:
+        assert reopened_iso.supports_stable_ax_replay()
+        cand_iso = Broker(reopened_iso)
+        for label in clock_labels:
+            cand_iso.texts = ax_rows(label)
+            with pytest.raises(AuthCodeError) as err:
+                cand_iso.request_messages_auth_code(
+                    AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+                )
+            assert err.value.reason == "otp_consumed", label
+        assert len(reopened_iso.audits()) == 1
+        cand_iso.texts = ax_rows("Now", text=fresh_body)
+        second = cand_iso.request_messages_auth_code(
+            AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+        )
+        assert second["handle"].startswith("afh_v1_")
+        assert len(reopened_iso.audits()) == 2
+    finally:
+        reopened_iso.db.close()
+
+    # Concurrent Candidate-vs-Candidate AX races on isolated store across relabeled clock strings.
+    for trial in range(4):
+        iso_race = tmp_path / f"iso_race_{trial}.sqlite3"
+        seed = Broker(Store(iso_race, key=key))
+        seed.store.enable_stable_ax_only()
+        seed.create_agent(AGENT)
+        seed.enable_trusted_local(AGENT)
+        seed.add_source("messages", "messages", "Fixture")
+        seed.store.db.close()
+
+        label_b = clock_labels[trial % 3]
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def run_iso_reader(label: str):
+            s = Store(iso_race, key=key)
+            try:
+                b = Broker(s)
+                b.texts = ax_rows(label)
+                barrier.wait()
+                try:
+                    b.request_messages_auth_code(
+                        AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+                    )
+                    res = "issued"
+                except AuthCodeError as exc:
+                    res = exc.reason
+                with lock:
+                    outcomes.append(res)
+            finally:
+                s.db.close()
+
+        t1 = threading.Thread(target=run_iso_reader, args=("Now",))
+        t2 = threading.Thread(target=run_iso_reader, args=(label_b,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert sorted(outcomes) == ["issued", "otp_consumed"], outcomes
+        check = Store(iso_race, key=key)
+        try:
+            assert len(check.audits()) == 1
+        finally:
+            check.db.close()
+
+    # Part C: Shared legacy 0.3.7 daemon (no stable_ax_replay in /v1/health) excludes AX fail-closed
+    # even on an isolated store, while keeping db queue interop working.
     if os.name != "nt":
         import tempfile
 

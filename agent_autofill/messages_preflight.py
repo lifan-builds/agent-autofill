@@ -139,10 +139,15 @@ def _timing(
     if adapter.backend != "db":
         return "otp_timestamp_unavailable"
     row = None
-    for allow_immutable in (True, False):
+    timing_error: str | None = None
+    for attempt in range(3):
+        row = None
+        timing_error = None
+        resolved: Path | None = None
+        before: tuple[int, int, int] | None = None
         try:
             db, resolved, before = adapter._open_readonly_checked(
-                allow_immutable=allow_immutable
+                allow_immutable=(attempt < 2)
             )
             with closing(db):
                 cols, message_cols, _ = adapter._select_clause(db)
@@ -159,27 +164,34 @@ def _timing(
                         "(m.attributedBody is not null and length(m.attributedBody) > 0)"
                     )
                 if not body_checks:
-                    return "source_unavailable"
-                body_present = f"and ({' or '.join(body_checks)})"
-                incoming = (
-                    "coalesce(m.is_from_me,0)=0 and "
-                    if "is_from_me" in message_cols
-                    else ""
-                )
-                reactions = (
-                    "and coalesce(m.associated_message_type,0)=0"
-                    if "associated_message_type" in message_cols
-                    else ""
-                )
-                row = db.execute(
-                    f"""select m.date {joins} where {incoming}h.id=? and c.guid=?
-                        {reactions} {body_present} order by m.ROWID desc limit 1""",
-                    (sender, scope),
-                ).fetchone()
+                    timing_error = "source_unavailable"
+                else:
+                    body_present = f"and ({' or '.join(body_checks)})"
+                    incoming = (
+                        "coalesce(m.is_from_me,0)=0 and "
+                        if "is_from_me" in message_cols
+                        else ""
+                    )
+                    reactions = (
+                        "and coalesce(m.associated_message_type,0)=0"
+                        if "associated_message_type" in message_cols
+                        else ""
+                    )
+                    row = db.execute(
+                        f"""select m.date {joins} where {incoming}h.id=? and c.guid=?
+                            {reactions} {body_present} order by m.ROWID desc limit 1""",
+                        (sender, scope),
+                    ).fetchone()
         except (MessagesUnavailable, sqlite3.Error):
-            return "source_unavailable"
-        if before is None or not sqlite_immutable_snapshot_stale(resolved, before):
+            timing_error = "source_unavailable"
+        if (
+            before is None
+            or resolved is None
+            or not sqlite_immutable_snapshot_stale(resolved, before)
+        ):
             break
+    if timing_error is not None:
+        return timing_error
     if row is None:
         return "scope_unverified"
     raw = row[0]
@@ -242,11 +254,15 @@ def preflight(
     purpose = scope["purpose"]
     adapter: MacMessagesAdapter | None = None
     failure: str | None = None
-    for allow_immutable in (True, False):
+    for attempt in range(3):
         adapter = None
         failure = None
+        resolved_path: Path | None = None
+        before: tuple[int, int, int] | None = None
         try:
-            store = Store.open_readonly(path, key, allow_immutable=allow_immutable)
+            store = Store.open_readonly(path, key, allow_immutable=(attempt < 2))
+            resolved_path = store._path
+            before = store._ro_immutable_before
             with closing(store.db):
                 store.db.execute("begin")
                 broker = Broker(store, emit_star_hint=False)
@@ -276,13 +292,14 @@ def preflight(
                             failure = "otp_timestamp_unavailable"
                         else:
                             adapter = MacMessagesAdapter(config.get("database"), backend="db")
-            before = store._ro_immutable_before
-            if before is None or store._path is None or not sqlite_immutable_snapshot_stale(store._path, before):
-                break
         except (BrokerError, OSError, sqlite3.Error, ValueError, TypeError):
             failure = "binding_unavailable"
-            if not allow_immutable:
-                break
+        if (
+            before is None
+            or resolved_path is None
+            or not sqlite_immutable_snapshot_stale(resolved_path, before)
+        ):
+            break
     if failure is not None:
         return failure
     if adapter is None:

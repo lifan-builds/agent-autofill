@@ -48,13 +48,23 @@ fn python_ax_claim_blocks_rust_after_relabel_and_reopen() {
         r#"
 import sys
 from agent_autofill.storage import Store
-from agent_autofill.service import Broker
+from agent_autofill.service import Broker, AuthCodeError
 from agent_autofill.messages_adapter import parse_ax_messages_snapshot
 b = Broker(Store(sys.argv[1], key=b"x"*32))
 b.create_agent("service:fixture")
 b.enable_trusted_local("service:fixture")
 b.add_source("messages", "messages", "Fixture")
 b.texts = parse_ax_messages_snapshot('@a1 statictext "Care, Care verification code is ' + "71"*3 + ', Now"')
+# Default legacy-compatible file store refuses AX before consumption (0 markers, 0 audits).
+try:
+    b.request_messages_auth_code("service:fixture", target_origin="https://care.test",
+                                 purpose="login", wait_seconds=0, delivery="fmu")
+except AuthCodeError as err:
+    assert err.reason == "otp_timestamp_unavailable", err.reason
+else:
+    raise AssertionError("expected otp_timestamp_unavailable on default legacy-compatible store")
+assert b.store.count("otp-consumed") == 0
+b.store.enable_stable_ax_only()
 b.request_messages_auth_code("service:fixture", target_origin="https://care.test",
                              purpose="login", wait_seconds=0, delivery="fmu")
 assert b.store.count("otp-consumed") == 6
@@ -115,6 +125,13 @@ fn rust_ax_claim_blocks_python_after_relabel_and_reopen() {
             agent_autofill_rs::messages_adapter::parse_ax_messages_snapshot(&snapshot, None),
         );
         let args = json!({"target_origin":"https://care.test","purpose":"login","wait_seconds":0,"delivery":"fmu"});
+        // Default legacy-compatible file store refuses AX before consumption (0 markers, 0 audits).
+        assert!(matches!(
+            b.request_messages_auth_code("service:fixture", args.as_object().unwrap()),
+            Err(agent_autofill_rs::error::BrokerError::AuthCode { reason, .. }) if reason == "otp_timestamp_unavailable"
+        ));
+        assert_eq!(b.store().count("otp-consumed").unwrap(), 0);
+        b.store().enable_stable_ax_only().unwrap();
         assert!(
             b.request_messages_auth_code("service:fixture", args.as_object().unwrap())
                 .unwrap()["handle"]

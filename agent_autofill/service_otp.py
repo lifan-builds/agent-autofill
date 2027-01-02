@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from pathlib import Path
 import re
 import unicodedata
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from email.utils import getaddresses
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
@@ -804,6 +804,7 @@ class _OtpMixin:
         sms_floor: list[datetime | None] = [None]
         for _ in _poll(wait_seconds):
             stale_sms = None
+            sms_unavailable = None
             mismatch = None
             missing = False
             for channel in dict.fromkeys(channels):
@@ -827,6 +828,9 @@ class _OtpMixin:
                     if channel == "messages" and exc.reason in ("otp_stale", "otp_consumed"):
                         stale_sms = exc
                         continue
+                    if channel == "messages" and exc.reason == "otp_timestamp_unavailable":
+                        sms_unavailable = exc
+                        continue
                     if exc.reason == "otp_not_found":
                         missing = True
                     elif exc.reason == "otp_service_mismatch":
@@ -835,6 +839,8 @@ class _OtpMixin:
                         raise
             if mismatch and not missing and not stale_sms:
                 raise mismatch
+            if sms_unavailable and not missing and not stale_sms:
+                raise sms_unavailable
         if stale_sms:
             raise stale_sms
         raise AuthCodeError("otp_not_found", "No recent code found", "Check delivery on the site")
@@ -1277,13 +1283,14 @@ class _OtpMixin:
                         "Messages sidebar timestamps cannot establish challenge freshness",
                         "Use a configured source with precise message timestamps",
                     )
-                if m.message_id.startswith("ax:") and not self.handles.supports_stable_ax_replay(
-                    delivery=delivery
+                if m.message_id.startswith("ax:") and (
+                    not self.store.supports_stable_ax_replay()
+                    or not self.handles.supports_stable_ax_replay(delivery=delivery)
                 ):
                     raise AuthCodeError(
                         "otp_timestamp_unavailable",
-                        "The running local broker does not support stable Messages sidebar replay protection",
-                        "Use a configured database Messages source or upgrade the local broker",
+                        "Messages sidebar replay protection requires an isolated 0.3.10+ store and local broker",
+                        "Use a configured database Messages source or upgrade and isolate local readers",
                     )
                 if age > max_age_seconds or (started is not None and received_at < started):
                     stale = True
@@ -1337,15 +1344,15 @@ class _OtpMixin:
                         keys.add(legacy_key(_ax_row_id(msg.sender, label, msg.body)))
                 return keys
 
-            fresh: list[tuple[TextMessage, str, datetime, set[str]]] = []
-            for msg, cand_code, cand_received_at in newest:
+            fresh: list[tuple[TextMessage, str, set[str]]] = []
+            for msg, cand_code, _ in newest:
                 cand_keys = replay_keys(msg)
                 present = self.store.sms_consumed_count(cand_keys)
                 if present > 0:
                     if present < len(cand_keys):
                         self.store.claim_sms(cand_keys, {"used_at": now_iso()})
                     continue
-                fresh.append((msg, cand_code, cand_received_at, cand_keys))
+                fresh.append((msg, cand_code, cand_keys))
 
             if not fresh:
                 raise AuthCodeError(
@@ -1359,20 +1366,10 @@ class _OtpMixin:
                     "No unambiguous recent authentication code in Messages",
                     "Complete verification manually, narrow with sender/conversation_scope, or request one new code",
                 )
-            m, code, received_at, keys = fresh[0]
-            is_ax = m.message_id.startswith("ax:")
-            ax_cutoff = min(now, received_at) - timedelta(seconds=3660)
-            if is_ax and self.store.has_legacy_ax_audit(
-                resolved_source_id, m.conversation_id, ax_cutoff
-            ):
-                raise AuthCodeError(
-                    "otp_timestamp_unavailable",
-                    "Legacy Messages sidebar claim without stable replay protection detected on this source",
-                    "Use a configured database Messages source or upgrade all local readers",
-                )
+            m, code, keys = fresh[0]
 
             def claim() -> None:
-                outcome = self.store.claim_and_audit_sms(
+                if not self.store.claim_and_audit_sms(
                     keys,
                     {"used_at": now_iso()},
                     agent_id=agent_id,
@@ -1385,17 +1382,7 @@ class _OtpMixin:
                         "purpose": normalized_purpose,
                         "origin_policy": policy,
                     },
-                    is_ax=is_ax,
-                    conversation_id=m.conversation_id,
-                    cutoff=ax_cutoff,
-                )
-                if outcome == "legacy_ax_isolated":
-                    raise AuthCodeError(
-                        "otp_timestamp_unavailable",
-                        "Legacy Messages sidebar claim without stable replay protection detected on this source",
-                        "Use a configured database Messages source or upgrade all local readers",
-                    )
-                if outcome != "claimed":
+                ):
                     raise AuthCodeError(
                         "otp_consumed",
                         "Authentication code already consumed",

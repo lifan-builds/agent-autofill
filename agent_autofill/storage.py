@@ -17,7 +17,6 @@ import sys
 import threading
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -1306,7 +1305,7 @@ def sqlite_immutable_snapshot_stale(path: Path, before: tuple[int, int, int]) ->
 
 
 def open_sqlite_readonly(
-    path: Path, *, timeout: float = 10.0, allow_immutable: bool = True
+    path: Path, *, timeout: float = 10.0, allow_immutable: bool = True, _retries: int = 2
 ) -> tuple[sqlite3.Connection, tuple[int, int, int] | None]:
     """Open SQLite read-only without creating -wal/-shm sidecars on closed WAL files.
 
@@ -1316,44 +1315,41 @@ def open_sqlite_readonly(
     use_immutable = allow_immutable and _is_closed_wal_sqlite(path)
     before = _sqlite_file_fingerprint(path) if use_immutable else None
     uri = f"{path.as_uri()}?mode=ro&immutable=1" if use_immutable else f"{path.as_uri()}?mode=ro"
-    db = sqlite3.connect(uri, uri=True, timeout=timeout)
+    db: sqlite3.Connection | None = None
     try:
+        db = sqlite3.connect(uri, uri=True, timeout=timeout)
         db.execute("pragma query_only=on")
+    except sqlite3.Error:
+        if db is not None:
+            db.close()
+        if before is not None and sqlite_immutable_snapshot_stale(path, before):
+            if _retries > 0:
+                return open_sqlite_readonly(
+                    path, timeout=timeout, allow_immutable=True, _retries=_retries - 1
+                )
+            return open_sqlite_readonly(
+                path, timeout=timeout, allow_immutable=False, _retries=0
+            )
+        raise
     except Exception:
-        db.close()
+        if db is not None:
+            db.close()
         raise
     if before is not None and sqlite_immutable_snapshot_stale(path, before):
         db.close()
-        return open_sqlite_readonly(path, timeout=timeout, allow_immutable=False)
+        if _retries > 0:
+            # Reevaluate WAL state so a checkpointed closed DB stays sidecar-free
+            # while an active WAL DB switches to plain mode=ro.
+            return open_sqlite_readonly(
+                path, timeout=timeout, allow_immutable=True, _retries=_retries - 1
+            )
+        return open_sqlite_readonly(
+            path, timeout=timeout, allow_immutable=False, _retries=0
+        )
     return db, before
 
 
-_LEGACY_AX_AUDIT_TRIGGER = """
-create trigger if not exists block_legacy_ax_audit
-before insert on audit
-when new.operation = 'messages.otp'
-  and exists (select 1 from store_meta where key = 'ax_stable_replay_v1:' || new.resource)
-  and not exists (
-    select 1 from store_meta
-    where key = 'sms_audit_token:' || new.resource and value = new.created_at
-  )
-begin
-  select raise(abort, 'legacy_ax_replay_unsupported');
-end;
-"""
-
-
-def _parse_utc_timestamp(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+_KEY_CHECK_V2_PREFIX = "v2:"
 
 
 class Store:
@@ -1435,7 +1431,11 @@ class Store:
 
             self._init_cipher(key)
             if meta_row is not None:
-                self._decrypt(meta_row["value"])
+                raw_check = meta_row["value"]
+                if isinstance(raw_check, str) and raw_check.startswith(_KEY_CHECK_V2_PREFIX):
+                    self._decrypt(raw_check[len(_KEY_CHECK_V2_PREFIX) :])
+                else:
+                    self._decrypt(raw_check)
             if kv_row is not None:
                 self._decrypt(kv_row["value"])
             if encrypted_audit_row is not None:
@@ -1445,8 +1445,7 @@ class Store:
                     "insert or ignore into store_meta(key, value) values ('key_check', ?)",
                     (self._seal({"version": 1}),),
                 )
-            self.db.execute(_LEGACY_AX_AUDIT_TRIGGER)
-            self.db.commit()
+                self.db.commit()
             # Older releases used the plaintext OTP in the ``otp-used`` key.  The
             # current broker stores only a non-secret hash in ``otp-consumed``;
             # remove legacy keys as soon as a compatible store is opened so a code
@@ -1631,38 +1630,28 @@ class Store:
             )
         return present
 
-    def has_legacy_ax_audit(
-        self, source: str, conversation_id: str, cutoff: datetime
-    ) -> bool:
-        """Detect recent AX SMS audits written without stable replay protection."""
-        rows = self.db.execute(
-            "select created_at, metadata from audit "
-            "where operation='messages.otp' and resource=? order by id desc",
-            (source,),
+    def enable_stable_ax_only(self) -> None:
+        """Isolate this store from pre-0.3.10 readers so AX replay protection is exclusive."""
+        sealed = _KEY_CHECK_V2_PREFIX + self._seal({"version": 2, "stable_ax_only": True})
+        with self.db:
+            self.db.execute("begin immediate")
+            self.db.execute(
+                "insert or replace into store_meta(key, value) values ('key_check', ?)",
+                (sealed,),
+            )
+
+    def supports_stable_ax_replay(self) -> bool:
+        """Return True only when pre-0.3.10 readers cannot open this store."""
+        if self._path is None:
+            return True
+        row = self.db.execute(
+            "select value from store_meta where key='key_check'"
+        ).fetchone()
+        return (
+            row is not None
+            and isinstance(row["value"], str)
+            and row["value"].startswith(_KEY_CHECK_V2_PREFIX)
         )
-        for row in rows:
-            audit_dt = _parse_utc_timestamp(row["created_at"])
-            if audit_dt is not None and audit_dt < cutoff:
-                continue
-            raw_meta = row["metadata"]
-            if not isinstance(raw_meta, str):
-                continue
-            try:
-                meta = self._open(raw_meta)
-            except (ValueError, json.JSONDecodeError):
-                try:
-                    meta = json.loads(raw_meta)
-                except json.JSONDecodeError:
-                    continue
-            if not isinstance(meta, dict) or meta.get("ax_replay_v1") is True:
-                continue
-            msg_id = meta.get("message_id")
-            if not isinstance(msg_id, str) or not msg_id.startswith("ax:"):
-                continue
-            row_conv = meta.get("conversation_id")
-            if not isinstance(row_conv, str) or row_conv == conversation_id:
-                return True
-        return False
 
     def claim_and_audit_sms(
         self,
@@ -1673,31 +1662,20 @@ class Store:
         source: str,
         created_at: str,
         metadata: dict[str, Any],
-        is_ax: bool,
-        conversation_id: str,
-        cutoff: datetime,
-    ) -> str:
+    ) -> bool:
         """Atomically claim SMS replay aliases and record the messages.otp audit.
 
-        Returns ``"claimed"``, ``"consumed"``, or ``"legacy_ax_isolated"``.
-        For AX sources, enforces mutual exclusion against legacy readers that hash
-        mutable display timestamps: rejects if a recent legacy AX audit already
-        exists, and records ``ax_stable_replay_v1:<source>`` so subsequent legacy
-        inserts into ``audit`` abort before delivery.
+        Returns True when this caller inserted every alias and committed the audit,
+        or False when any alias was already consumed (backfilling missing aliases
+        without writing an audit row).
         """
         ordered = sorted(keys)
         if not ordered:
-            return "consumed"
+            return False
         sealed_keys = [(key, self._seal(value)) for key in ordered]
-        audit_meta = dict(metadata)
-        if is_ax:
-            audit_meta["ax_replay_v1"] = True
-        sealed_audit = self._seal(_redact_audit(audit_meta))
+        sealed_audit = self._seal(_redact_audit(metadata))
         with self.db:
             self.db.execute("begin immediate")
-            if is_ax and self.has_legacy_ax_audit(source, conversation_id, cutoff):
-                self.db.rollback()
-                return "legacy_ax_isolated"
             inserted = sum(
                 self.db.execute(
                     "insert into kv(namespace,key,value) values('otp-consumed',?,?) "
@@ -1707,23 +1685,12 @@ class Store:
                 for pair in sealed_keys
             )
             if inserted < len(ordered):
-                return "consumed"
-            if is_ax:
-                self.db.execute(
-                    "insert or replace into store_meta(key, value) values (?, '1')",
-                    (f"ax_stable_replay_v1:{source}",),
-                )
-            token_key = f"sms_audit_token:{source}"
-            self.db.execute(
-                "insert or replace into store_meta(key, value) values (?, ?)",
-                (token_key, created_at),
-            )
+                return False
             self.db.execute(
                 "insert into audit(agent_id,operation,resource,created_at,metadata) values(?,?,?,?,?)",
                 (agent_id, "messages.otp", source, created_at, sealed_audit),
             )
-            self.db.execute("delete from store_meta where key=?", (token_key,))
-        return "claimed"
+        return True
 
     def claim_sms(self, keys: set[str], value: Any) -> bool:
         """Publish all replay aliases atomically, even when upgrading a prior claim.

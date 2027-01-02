@@ -753,16 +753,22 @@ class MacMessagesAdapter:
         return self._open_readonly()
 
     def _run_db_query(self, query_fn):
-        for allow_immutable in (True, False):
+        for attempt in range(3):
             db, resolved, before = self._open_readonly_checked(
-                allow_immutable=allow_immutable
+                allow_immutable=(attempt < 2)
             )
             try:
                 result = query_fn(db)
             except (PermissionError, sqlite3.Error, OSError) as exc:
-                raise _translate_db_error(exc) from exc
-            finally:
                 db.close()
+                if (
+                    before is not None
+                    and attempt < 2
+                    and sqlite_immutable_snapshot_stale(resolved, before)
+                ):
+                    continue
+                raise _translate_db_error(exc) from exc
+            db.close()
             if before is None or not sqlite_immutable_snapshot_stale(resolved, before):
                 return result
         return result

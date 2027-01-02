@@ -617,6 +617,67 @@ fn translate_db_error(detail: &str) -> BrokerError {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SqliteFileFingerprint {
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn sqlite_file_fingerprint(path: &Path) -> Option<SqliteFileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(SqliteFileFingerprint {
+        ino,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn is_closed_wal_sqlite(path: &Path) -> bool {
+    if sidecar_path(path, "-wal").exists() || sidecar_path(path, "-shm").exists() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    if std::io::Read::read_exact(&mut file, &mut header).is_err() {
+        return false;
+    }
+    &header[..16] == b"SQLite format 3\0" && header[18] == 2 && header[19] == 2
+}
+
+fn sqlite_immutable_snapshot_stale(path: &Path, before: SqliteFileFingerprint) -> bool {
+    if sidecar_path(path, "-wal").exists() || sidecar_path(path, "-shm").exists() {
+        return true;
+    }
+    sqlite_file_fingerprint(path) != Some(before)
+}
+
+fn sqlite_readonly_uri(path: &Path, immutable: bool) -> Result<String, BrokerError> {
+    let mut uri = url::Url::from_file_path(path)
+        .map_err(|()| translate_db_error("invalid database path"))?;
+    uri.set_query(Some(if immutable {
+        "mode=ro&immutable=1"
+    } else {
+        "mode=ro"
+    }));
+    Ok(uri.into())
+}
+
 type SnapshotFn = Arc<dyn Fn() -> Result<String, BrokerError> + Send + Sync>;
 
 pub struct MacMessagesAdapter {
@@ -794,7 +855,11 @@ impl MacMessagesAdapter {
         Ok(parse_ax_messages_snapshot(&snap, None))
     }
 
-    fn open_readonly_db(&self) -> Result<Connection, BrokerError> {
+    fn open_readonly_db_checked(
+        &self,
+        allow_immutable: bool,
+        retries: usize,
+    ) -> Result<(Connection, PathBuf, Option<SqliteFileFingerprint>), BrokerError> {
         match std::fs::metadata(&self.database) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -814,15 +879,74 @@ impl MacMessagesAdapter {
             Err(err) => return Err(translate_db_error(&err.to_string())),
         }
 
-        let conn = Connection::open_with_flags(
-            &self.database,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        let resolved = if self.database.is_absolute() {
+            self.database.clone()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| translate_db_error(&e.to_string()))?
+                .join(&self.database)
+        };
+        let use_immutable = allow_immutable && is_closed_wal_sqlite(&resolved);
+        let before = if use_immutable {
+            sqlite_file_fingerprint(&resolved)
+        } else {
+            None
+        };
+        let uri = sqlite_readonly_uri(&resolved, use_immutable)?;
+        let opened = Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
         )
-        .map_err(|e| translate_db_error(&e.to_string()))?;
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-        conn.execute_batch("PRAGMA query_only = ON")
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-        Ok(conn)
+        .and_then(|conn| {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            conn.execute_batch("PRAGMA query_only = ON")?;
+            Ok(conn)
+        });
+        let conn = match opened {
+            Ok(c) => c,
+            Err(err) => {
+                if before.is_some_and(|b| sqlite_immutable_snapshot_stale(&resolved, b)) {
+                    if retries > 0 {
+                        return self.open_readonly_db_checked(true, retries - 1);
+                    }
+                    return self.open_readonly_db_checked(false, 0);
+                }
+                return Err(translate_db_error(&err.to_string()));
+            }
+        };
+        if before.is_some_and(|b| sqlite_immutable_snapshot_stale(&resolved, b)) {
+            drop(conn);
+            if retries > 0 {
+                return self.open_readonly_db_checked(true, retries - 1);
+            }
+            return self.open_readonly_db_checked(false, 0);
+        }
+        Ok((conn, resolved, before))
+    }
+
+    fn run_db_query<T, F>(&self, mut query_fn: F) -> Result<T, BrokerError>
+    where
+        F: FnMut(&Connection) -> Result<T, BrokerError>,
+    {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            let (conn, resolved, before) = self.open_readonly_db_checked(attempt < 2, 2)?;
+            let res = query_fn(&conn);
+            drop(conn);
+            let stale = before.is_some_and(|b| sqlite_immutable_snapshot_stale(&resolved, b));
+            match res {
+                Ok(val) if !stale || attempt == 2 => return Ok(val),
+                Ok(_) => continue,
+                Err(err) if stale && attempt < 2 => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| translate_db_error("database snapshot changed")))
     }
 
     fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
@@ -988,73 +1112,74 @@ impl MacMessagesAdapter {
         sender: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TextMessage>, BrokerError> {
-        let conn = self.open_readonly_db()?;
-        let (cols, msg_cols) = Self::select_clause(&conn);
-        let cutoff = Utc::now() - Duration::seconds(max_age_seconds.max(1));
-        let (cutoff_ns, cutoff_sec) = apple_timestamp_cutoffs(cutoff);
+        self.run_db_query(|conn| {
+            let (cols, msg_cols) = Self::select_clause(conn);
+            let cutoff = Utc::now() - Duration::seconds(max_age_seconds.max(1));
+            let (cutoff_ns, cutoff_sec) = apple_timestamp_cutoffs(cutoff);
 
-        let mut clauses = vec![format!(
-            "(m.date >= ?1 OR (m.date >= ?2 AND m.date < {APPLE_NANO_THRESHOLD_I64}))"
-        )];
-        let mut params: Vec<rusqlite::types::Value> = vec![
-            rusqlite::types::Value::Integer(cutoff_ns),
-            rusqlite::types::Value::Integer(cutoff_sec),
-        ];
-        if msg_cols.contains("is_from_me") {
-            clauses.push("(m.is_from_me = 0 OR m.is_from_me IS NULL)".into());
-        }
-        if msg_cols.contains("associated_message_type") {
-            clauses.push(
-                "(m.associated_message_type = 0 OR m.associated_message_type IS NULL)".into(),
+            let mut clauses = vec![format!(
+                "(m.date >= ?1 OR (m.date >= ?2 AND m.date < {APPLE_NANO_THRESHOLD_I64}))"
+            )];
+            let mut params: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Integer(cutoff_ns),
+                rusqlite::types::Value::Integer(cutoff_sec),
+            ];
+            if msg_cols.contains("is_from_me") {
+                clauses.push("(m.is_from_me = 0 OR m.is_from_me IS NULL)".into());
+            }
+            if msg_cols.contains("associated_message_type") {
+                clauses.push(
+                    "(m.associated_message_type = 0 OR m.associated_message_type IS NULL)".into(),
+                );
+            }
+            if conversation_scope != "*" {
+                let p1 = params.len() + 1;
+                let p2 = params.len() + 2;
+                clauses.push(format!("(c.guid=?{p1} or ('chat:' || cmj.chat_id)=?{p2})"));
+                params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
+                params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
+            }
+
+            let bounded = limit.clamp(1, 200);
+            let mut sql = format!(
+                "select {cols} \
+                 from message m left join handle h on h.ROWID=m.handle_id \
+                 left join chat_message_join cmj on cmj.message_id=m.ROWID \
+                 left join chat c on c.ROWID=cmj.chat_id \
+                 where {} order by m.date desc",
+                clauses.join(" and ")
             );
-        }
-        if conversation_scope != "*" {
-            let p1 = params.len() + 1;
-            let p2 = params.len() + 2;
-            clauses.push(format!("(c.guid=?{p1} or ('chat:' || cmj.chat_id)=?{p2})"));
-            params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
-            params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
-        }
-
-        let bounded = limit.clamp(1, 200);
-        let mut sql = format!(
-            "select {cols} \
-             from message m left join handle h on h.ROWID=m.handle_id \
-             left join chat_message_join cmj on cmj.message_id=m.ROWID \
-             left join chat c on c.ROWID=cmj.chat_id \
-             where {} order by m.date desc",
-            clauses.join(" and ")
-        );
-        if sender.is_none() {
-            let pl = params.len() + 1;
-            sql.push_str(&format!(" limit ?{pl}"));
-            params.push(rusqlite::types::Value::Integer(bounded as i64));
-        }
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_message)
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-
-        let mut matches = Vec::new();
-        for row in rows {
-            let msg = row.map_err(|e| translate_db_error(&e.to_string()))?;
-            if msg.body.is_empty() {
-                continue;
+            if sender.is_none() {
+                let pl = params.len() + 1;
+                sql.push_str(&format!(" limit ?{pl}"));
+                params.push(rusqlite::types::Value::Integer(bounded as i64));
             }
-            if let Some(want_sender) = sender
-                && !sender_matches_filter(&msg.sender, want_sender)
-            {
-                continue;
+
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| translate_db_error(&e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_message)
+                .map_err(|e| translate_db_error(&e.to_string()))?;
+
+            let mut matches = Vec::new();
+            for row in rows {
+                let msg = row.map_err(|e| translate_db_error(&e.to_string()))?;
+                if msg.body.is_empty() {
+                    continue;
+                }
+                if let Some(want_sender) = sender
+                    && !sender_matches_filter(&msg.sender, want_sender)
+                {
+                    continue;
+                }
+                matches.push(msg);
+                if matches.len() >= bounded {
+                    break;
+                }
             }
-            matches.push(msg);
-            if matches.len() >= bounded {
-                break;
-            }
-        }
-        Ok(matches)
+            Ok(matches)
+        })
     }
 
     fn ax_search(
@@ -1086,59 +1211,61 @@ impl MacMessagesAdapter {
         conversation_scope: &str,
         limit: usize,
     ) -> Result<Vec<TextMessage>, BrokerError> {
-        let conn = self.open_readonly_db()?;
-        let (cols, msg_cols) = Self::select_clause(&conn);
-        let has_attr = msg_cols.contains("attributedBody");
-        let like_pat = format!("%{query}%");
-        let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(like_pat)];
+        self.run_db_query(|conn| {
+            let (cols, msg_cols) = Self::select_clause(conn);
+            let has_attr = msg_cols.contains("attributedBody");
+            let like_pat = format!("%{query}%");
+            let mut params: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(like_pat)];
 
-        let where_text = if has_attr {
-            "(m.text like ?1 or ((m.text is null or m.text = '') and m.attributedBody is not null))"
-        } else {
-            "m.text like ?1"
-        };
-        let mut sql = format!(
-            "select {cols} \
-             from message m left join handle h on h.ROWID=m.handle_id \
-             left join chat_message_join cmj on cmj.message_id=m.ROWID \
-             left join chat c on c.ROWID=cmj.chat_id \
-             where {where_text}"
-        );
-        if conversation_scope != "*" {
-            let p1 = params.len() + 1;
-            let p2 = params.len() + 2;
-            sql.push_str(&format!(
-                " and (c.guid=?{p1} or ('chat:' || cmj.chat_id)=?{p2})"
-            ));
-            params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
-            params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
-        }
-        sql.push_str(" order by m.date desc");
-        if !has_attr {
-            let pl = params.len() + 1;
-            sql.push_str(&format!(" limit ?{pl}"));
-            params.push(rusqlite::types::Value::Integer(limit as i64));
-        }
+            let where_text = if has_attr {
+                "(m.text like ?1 or ((m.text is null or m.text = '') and m.attributedBody is not null))"
+            } else {
+                "m.text like ?1"
+            };
+            let mut sql = format!(
+                "select {cols} \
+                 from message m left join handle h on h.ROWID=m.handle_id \
+                 left join chat_message_join cmj on cmj.message_id=m.ROWID \
+                 left join chat c on c.ROWID=cmj.chat_id \
+                 where {where_text}"
+            );
+            if conversation_scope != "*" {
+                let p1 = params.len() + 1;
+                let p2 = params.len() + 2;
+                sql.push_str(&format!(
+                    " and (c.guid=?{p1} or ('chat:' || cmj.chat_id)=?{p2})"
+                ));
+                params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
+                params.push(rusqlite::types::Value::Text(conversation_scope.to_string()));
+            }
+            sql.push_str(" order by m.date desc");
+            if !has_attr {
+                let pl = params.len() + 1;
+                sql.push_str(&format!(" limit ?{pl}"));
+                params.push(rusqlite::types::Value::Integer(limit as i64));
+            }
 
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_message)
-            .map_err(|e| translate_db_error(&e.to_string()))?;
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| translate_db_error(&e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params.iter()), Self::row_to_message)
+                .map_err(|e| translate_db_error(&e.to_string()))?;
 
-        let needle = query.to_lowercase();
-        let mut matches = Vec::new();
-        for row in rows {
-            let msg = row.map_err(|e| translate_db_error(&e.to_string()))?;
-            if !has_attr || msg.body.to_lowercase().contains(&needle) {
-                matches.push(msg);
-                if matches.len() >= limit {
-                    break;
+            let needle = query.to_lowercase();
+            let mut matches = Vec::new();
+            for row in rows {
+                let msg = row.map_err(|e| translate_db_error(&e.to_string()))?;
+                if !has_attr || msg.body.to_lowercase().contains(&needle) {
+                    matches.push(msg);
+                    if matches.len() >= limit {
+                        break;
+                    }
                 }
             }
-        }
-        Ok(matches)
+            Ok(matches)
+        })
     }
 
     fn ax_get(&self, message_id: &str) -> Result<Option<TextMessage>, BrokerError> {
@@ -1154,25 +1281,26 @@ impl MacMessagesAdapter {
         let Ok(row_id) = message_id.parse::<i64>() else {
             return Ok(None);
         };
-        let conn = self.open_readonly_db()?;
-        let (cols, _) = Self::select_clause(&conn);
-        let sql = format!(
-            "select {cols} \
-             from message m left join handle h on h.ROWID=m.handle_id \
-             left join chat_message_join cmj on cmj.message_id=m.ROWID \
-             left join chat c on c.ROWID=cmj.chat_id where m.ROWID=?1 limit 1"
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-        let mut rows = stmt
-            .query_map([row_id], Self::row_to_message)
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-        match rows.next() {
-            Some(Ok(msg)) => Ok(Some(msg)),
-            Some(Err(e)) => Err(translate_db_error(&e.to_string())),
-            None => Ok(None),
-        }
+        self.run_db_query(|conn| {
+            let (cols, _) = Self::select_clause(conn);
+            let sql = format!(
+                "select {cols} \
+                 from message m left join handle h on h.ROWID=m.handle_id \
+                 left join chat_message_join cmj on cmj.message_id=m.ROWID \
+                 left join chat c on c.ROWID=cmj.chat_id where m.ROWID=?1 limit 1"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| translate_db_error(&e.to_string()))?;
+            let mut rows = stmt
+                .query_map([row_id], Self::row_to_message)
+                .map_err(|e| translate_db_error(&e.to_string()))?;
+            match rows.next() {
+                Some(Ok(msg)) => Ok(Some(msg)),
+                Some(Err(e)) => Err(translate_db_error(&e.to_string())),
+                None => Ok(None),
+            }
+        })
     }
 
     fn ax_list_conversations(&self) -> Result<Vec<Value>, BrokerError> {
@@ -1191,27 +1319,28 @@ impl MacMessagesAdapter {
     }
 
     fn db_list_conversations(&self) -> Result<Vec<Value>, BrokerError> {
-        let conn = self.open_readonly_db()?;
-        let mut stmt = conn
-            .prepare("select c.guid,c.ROWID,c.display_name from chat c order by c.ROWID")
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let guid: Option<String> = row.get(0)?;
-                let rowid: i64 = row.get(1)?;
-                let display_name: Option<String> = row.get(2)?;
-                Ok(json!({
-                    "conversation_id": guid.filter(|g| !g.is_empty()).unwrap_or_else(|| format!("chat:{rowid}")),
-                    "title": display_name.unwrap_or_default(),
-                    "source": "mac-messages",
-                }))
-            })
-            .map_err(|e| translate_db_error(&e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| translate_db_error(&e.to_string()))?);
-        }
-        Ok(out)
+        self.run_db_query(|conn| {
+            let mut stmt = conn
+                .prepare("select c.guid,c.ROWID,c.display_name from chat c order by c.ROWID")
+                .map_err(|e| translate_db_error(&e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let guid: Option<String> = row.get(0)?;
+                    let rowid: i64 = row.get(1)?;
+                    let display_name: Option<String> = row.get(2)?;
+                    Ok(json!({
+                        "conversation_id": guid.filter(|g| !g.is_empty()).unwrap_or_else(|| format!("chat:{rowid}")),
+                        "title": display_name.unwrap_or_default(),
+                        "source": "mac-messages",
+                    }))
+                })
+                .map_err(|e| translate_db_error(&e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| translate_db_error(&e.to_string()))?);
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -1223,10 +1352,11 @@ impl MessageAdapter for MacMessagesAdapter {
                 Ok(json!({"status": "ready", "backend": "ax"}))
             },
             || {
-                let conn = self.open_readonly_db()?;
-                conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
-                    .map_err(|e| translate_db_error(&e.to_string()))?;
-                Ok(json!({"status": "ready", "backend": "db"}))
+                self.run_db_query(|conn| {
+                    conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+                        .map_err(|e| translate_db_error(&e.to_string()))?;
+                    Ok(json!({"status": "ready", "backend": "db"}))
+                })
             },
         )
     }
@@ -1344,5 +1474,81 @@ mod tests {
         assert_eq!(recent[0].body, "Your Chase code is 738291");
         let got = adapter.get("42").unwrap().unwrap();
         assert_eq!(got.body, "Your Chase code is 738291");
+    }
+
+    #[test]
+    fn closed_wal_db_reads_create_no_sidecars_and_active_wal_stays_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal_chat.db");
+        let now_apple_ns = (Utc::now().timestamp() - APPLE_EPOCH_UNIX_SECS) * 1_000_000_000;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "pragma journal_mode=wal;
+                 create table handle (ROWID integer primary key, id text);
+                 create table chat (ROWID integer primary key, guid text, display_name text, chat_identifier text);
+                 create table message (ROWID integer primary key, text text, handle_id integer, date integer, is_from_me integer);
+                 create table chat_message_join (chat_id integer, message_id integer);
+                 insert into handle values (1, 'Care');
+                 insert into chat values (1, 'thread', 'Care', 'Care');",
+            )
+            .unwrap();
+            conn.execute(
+                "insert into message values (1, 'Care code is 246810', 1, ?1, 0)",
+                [now_apple_ns],
+            )
+            .unwrap();
+            conn.execute("insert into chat_message_join values (1, 1)", [])
+                .unwrap();
+        }
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+        assert!(is_closed_wal_sqlite(&db_path));
+
+        let adapter =
+            MacMessagesAdapter::new(Some(db_path.to_str().unwrap()), Some("db"), None, None)
+                .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let check_res = adapter.check_connection();
+        let recent_res = adapter.recent(300, "thread", Some("Care"), 10);
+        let search_res = adapter.search("246810", "thread", 10);
+        let get_res = adapter.get("1");
+        let conv_res = adapter.list_conversations();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        assert_eq!(check_res.unwrap()["backend"], "db");
+        assert_eq!(recent_res.unwrap().len(), 1);
+        assert_eq!(search_res.unwrap().len(), 1);
+        assert_eq!(get_res.unwrap().unwrap().body, "Care code is 246810");
+        assert_eq!(conv_res.unwrap().len(), 1);
+        assert!(!sidecar_path(&db_path, "-wal").exists());
+        assert!(!sidecar_path(&db_path, "-shm").exists());
+
+        // Active uncheckpointed WAL commit MUST remain visible without stale immutable reads.
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("pragma wal_autocheckpoint=0;").unwrap();
+        writer
+            .execute(
+                "insert into message values (2, 'Care code is 135790', 1, ?1, 0)",
+                [now_apple_ns + 1_000_000_000],
+            )
+            .unwrap();
+        writer
+            .execute("insert into chat_message_join values (1, 2)", [])
+            .unwrap();
+        assert!(sidecar_path(&db_path, "-wal").exists());
+        let active_recent = adapter.recent(300, "thread", Some("Care"), 10).unwrap();
+        assert_eq!(active_recent.len(), 2);
+        assert_eq!(active_recent[0].body, "Care code is 135790");
+        drop(writer);
     }
 }
