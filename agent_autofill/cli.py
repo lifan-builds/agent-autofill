@@ -478,6 +478,15 @@ def _cmd_review(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) 
     return 0
 
 
+def _cmd_messages_preflight(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from .messages_preflight import preflight
+
+    path = default_database_path(None if args.db == "agent-autofill.sqlite3" else args.db)
+    status = preflight(path, args.service, sys.stdin.read(4096))
+    print(json.dumps({"status": status}))
+    return 0 if status == "scoped_timestamp_observed" else 1
+
+
 def _cmd_serve(_parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     from .server import main as serve_main
 
@@ -1626,6 +1635,7 @@ _NO_BROKER_HANDLERS: dict[str, Callable[[argparse.ArgumentParser, argparse.Names
     "review-agent": _cmd_review_agent,
     "review": _cmd_review,
     "serve": _cmd_serve,
+    "messages-preflight": _cmd_messages_preflight,
     "connect": _cmd_connect,
     "mcp-install": _cmd_mcp_install,
     "pair-browser": _cmd_pair_browser,

@@ -822,7 +822,7 @@ class _OtpMixin:
                             agent_id, mail[0], target, purpose, wait_seconds=0, delivery=delivery,
                         )
                 except AuthCodeError as exc:
-                    if channel == "messages" and exc.reason == "otp_stale":
+                    if channel == "messages" and exc.reason in ("otp_stale", "otp_consumed"):
                         stale_sms = exc
                         continue
                     if exc.reason == "otp_not_found":
@@ -1160,7 +1160,9 @@ class _OtpMixin:
         resolved_source_id, adapter = self._resolve_messages_source(source_id)
         brands = self._learned(normalized_target, "brands")
         checked_federation = False
-        for elapsed in _poll(wait_seconds):
+
+        def attempt(elapsed: int) -> dict[str, Any]:
+            nonlocal brands, checked_federation
             if elapsed and self._resolve_messages_source(resolved_source_id)[1] is not adapter:
                 raise BrokerError("Messages source changed during authentication")
             try:
@@ -1247,90 +1249,110 @@ class _OtpMixin:
                     continue
                 candidates.extend((m, c, received_at) for c in codes)
 
-            if candidates:
-                break
-            if unmatched and not stale:
+            if not candidates:
+                if stale:
+                    raise AuthCodeError(
+                        "otp_stale",
+                        "Only expired or pre-challenge codes were found in Messages",
+                        "Check the current challenge and Messages delivery before retrying",
+                    )
+                if unmatched:
+                    raise AuthCodeError(
+                        "otp_service_mismatch",
+                        "No recent Messages code matched the target service",
+                        "Verify the SMS sender and target origin",
+                    )
                 raise AuthCodeError(
-                    "otp_service_mismatch",
-                    "No recent Messages code matched the target service",
-                    "Verify the SMS sender or retry with explicit origin_policy='messages-read' or a sender filter if the service sends generic texts",
+                    "otp_not_found",
+                    "No authentication code was found in recent Messages",
+                    "Check SMS delivery and Text Message Forwarding to this Mac",
                 )
-        else:
-            if stale:
-                raise AuthCodeError(
-                    "otp_stale",
-                    "Only expired or pre-challenge codes were found in Messages",
-                    "Check the current challenge and Messages delivery before retrying",
-                )
-            raise AuthCodeError(
-                "otp_not_found",
-                "No authentication code was found in recent Messages",
-                "Wait for SMS delivery and retry; ensure iPhone Text Message Forwarding to this Mac is enabled",
-            )
 
-        newest_received_at = max(item[2] for item in candidates)
-        newest = [item for item in candidates if item[2] == newest_received_at]
-        if len(newest) != 1:
-            raise AuthCodeError(
-                "otp_ambiguous",
-                "No unambiguous recent authentication code in Messages",
-                "Complete verification manually, narrow with sender/conversation_scope, or request one new code",
-            )
-        m, code, _ = newest[0]
+            newest_received_at = max(item[2] for item in candidates)
+            newest = [item for item in candidates if item[2] == newest_received_at]
 
-        def legacy_key(message_id: str) -> str:
-            return hashlib.sha256(f"messages\0{resolved_source_id}\0{message_id}".encode()).hexdigest()
+            def legacy_key(message_id: str) -> str:
+                return hashlib.sha256(f"messages\0{resolved_source_id}\0{message_id}".encode()).hexdigest()
 
-        used_key = legacy_key(m.message_id)
-        prior = None
-        if m.message_id.startswith("ax:"):
-            # Older clients keyed consumption by the current locator, including its label.
-            prior = self.store.get("otp-consumed", used_key)
-            for label in ("Now", "Just now", "Just Now", "now", "just now"):
-                if prior is not None:
-                    break
-                prior = self.store.get("otp-consumed", legacy_key(_ax_row_id(m.sender, label, m.body)))
-            used_key = self.store.ax_replay_key(resolved_source_id, m.sender, m.body)
+            def replay_keys(msg: TextMessage) -> set[str]:
+                keys = {legacy_key(msg.message_id)}
+                if msg.message_id.startswith("ax:"):
+                    keys.add(self.store.ax_replay_key(resolved_source_id, msg.sender, msg.body))
+                    for label in ("Now", "Just now", "Just Now", "now", "just now"):
+                        keys.add(legacy_key(_ax_row_id(msg.sender, label, msg.body)))
+                return keys
 
-        def claim() -> None:
-            claimed = self.store.put_if_absent("otp-consumed", used_key, prior or {"used_at": now_iso()})
-            if prior is not None or not claimed:
+            fresh: list[tuple[TextMessage, str, set[str]]] = []
+            for msg, cand_code, _ in newest:
+                cand_keys = replay_keys(msg)
+                present = self.store.sms_consumed_count(cand_keys)
+                if present > 0:
+                    if present < len(cand_keys):
+                        self.store.claim_sms(cand_keys, {"used_at": now_iso()})
+                    continue
+                fresh.append((msg, cand_code, cand_keys))
+
+            if not fresh:
                 raise AuthCodeError(
                     "otp_consumed",
                     "Authentication code already consumed",
                     "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
                 )
-            self.store.audit(
-                agent_id,
-                "messages.otp",
-                resolved_source_id,
-                now_iso(),
-                {
-                    "conversation_id": m.conversation_id,
-                    "message_id": m.message_id,
-                    "target_origin": normalized_target,
-                    "purpose": normalized_purpose,
-                    "origin_policy": policy,
-                },
-            )
+            if len(fresh) != 1:
+                raise AuthCodeError(
+                    "otp_ambiguous",
+                    "No unambiguous recent authentication code in Messages",
+                    "Complete verification manually, narrow with sender/conversation_scope, or request one new code",
+                )
+            m, code, keys = fresh[0]
 
-        if delivery == "fmu":
-            result = self.handles.issue(_normalize_origin(target_origin), {"code": code}, claim=claim)
-        else:
-            claim()
-            result = {
-                "code": code,
-                "provenance": {
-                    "source": "messages",
-                    "source_id": resolved_source_id,
-                    "conversation_id": m.conversation_id,
-                    "message_id": m.message_id,
-                    "received_at": m.sent_at,
-                },
-            }
-        if self._emit_star_hint:
-            note_verified_success("otp")
-        return result
+            def claim() -> None:
+                if not self.store.claim_sms(keys, {"used_at": now_iso()}):
+                    raise AuthCodeError(
+                        "otp_consumed",
+                        "Authentication code already consumed",
+                        "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
+                    )
+                self.store.audit(
+                    agent_id,
+                    "messages.otp",
+                    resolved_source_id,
+                    now_iso(),
+                    {
+                        "conversation_id": m.conversation_id,
+                        "message_id": m.message_id,
+                        "target_origin": normalized_target,
+                        "purpose": normalized_purpose,
+                        "origin_policy": policy,
+                    },
+                )
+
+            if delivery == "fmu":
+                result = self.handles.issue(_normalize_origin(target_origin), {"code": code}, claim=claim)
+            else:
+                claim()
+                result = {
+                    "code": code,
+                    "provenance": {
+                        "source": "messages",
+                        "source_id": resolved_source_id,
+                        "conversation_id": m.conversation_id,
+                        "message_id": m.message_id,
+                        "received_at": m.sent_at,
+                    },
+                }
+            if self._emit_star_hint:
+                note_verified_success("otp")
+            return result
+
+        for elapsed in _poll(wait_seconds):
+            try:
+                return attempt(elapsed)
+            except AuthCodeError as exc:
+                if exc.reason not in ("otp_stale", "otp_consumed", "otp_not_found"):
+                    raise
+                last = exc
+        raise last
 
     def search_messages(self, agent_id, conversation_scope, query, limit=20):
         if not isinstance(conversation_scope, str) or not conversation_scope.strip():

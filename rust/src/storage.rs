@@ -720,6 +720,53 @@ impl Store {
         }
     }
 
+    pub(crate) fn sms_consumed_count(&self, keys: &[String]) -> Result<usize, BrokerError> {
+        let conn = self.conn.lock();
+        let mut present = 0usize;
+        for key in keys {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "select 1 from kv where namespace='otp-consumed' and key=?1 limit 1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| BrokerError::Storage(format!("sqlite query failed: {e}")))?;
+            if exists.is_some() {
+                present += 1;
+            }
+        }
+        Ok(present)
+    }
+
+    // Complete partial claims from older clients. Only a writer that inserted
+    // every alias in this transaction owns the right to issue the code.
+    pub(crate) fn claim_sms(&self, keys: &[String], value: &Value) -> Result<bool, BrokerError> {
+        let sealed: Vec<String> = keys
+            .iter()
+            .map(|_| self.seal(value))
+            .collect::<Result<_, _>>()?;
+        let conn = self.conn.lock();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| BrokerError::Storage(format!("sqlite begin failed: {e}")))?;
+        let mut inserted = 0;
+        for (key, sealed_val) in keys.iter().zip(sealed.iter()) {
+            inserted += tx
+                .execute(
+                    "insert into kv(namespace,key,value) values('otp-consumed',?1,?2)
+                     on conflict(namespace,key) do nothing",
+                    params![key, sealed_val],
+                )
+                .map_err(|e| BrokerError::Storage(format!("sqlite insert failed: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
+        Ok(inserted == keys.len())
+    }
+
     pub fn put_if_absent(
         &self,
         namespace: &str,

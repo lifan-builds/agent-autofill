@@ -276,7 +276,10 @@ def test_messages_adapter_ax_backend_works_without_chat_db_and_enforces_one_time
     assert out["provenance"]["message_id"].startswith("ax:")
     with pytest.raises(AuthCodeError) as replay:
         broker.request_messages_auth_code(
-            "service:local", target_origin="https://github.com", purpose="login"
+            "service:local",
+            target_origin="https://github.com",
+            purpose="login",
+            wait_seconds=0,
         )
     assert replay.value.reason == "otp_consumed"
 

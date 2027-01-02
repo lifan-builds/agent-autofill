@@ -2162,6 +2162,7 @@ def test_messages_otp_rejects_mismatched_webotp_and_supports_explicit_messages_r
             purpose="login",
             origin_policy="messages-read",
             sender="729725",
+            wait_seconds=0,
         )
     assert consumed_exc.value.reason == "otp_consumed"
 
@@ -2193,6 +2194,7 @@ def test_messages_otp_enforces_stale_ambiguity_grants_and_request_auth_code_rout
             purpose="login",
             max_age_seconds=300,
             conversation_scope="SMS;-;22395",
+            wait_seconds=0,
         )
     assert stale_exc.value.reason == "otp_stale"
 

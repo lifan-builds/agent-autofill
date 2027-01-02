@@ -902,7 +902,8 @@ impl Broker {
                 };
                 match result {
                     Err(BrokerError::AuthCode { ref reason, .. })
-                        if *channel == "messages" && reason == "otp_stale" =>
+                        if *channel == "messages"
+                            && (reason == "otp_stale" || reason == "otp_consumed") =>
                     {
                         stale_sms = Some(result)
                     }
@@ -1754,7 +1755,45 @@ impl Broker {
             .into_iter()
             .filter(|c| c.2 == newest_received_at)
             .collect();
-        if newest.len() != 1 {
+
+        let legacy_key = |id: &str| sha256_hex(&format!("messages\0{resolved_source_id}\0{id}"));
+        let replay_keys = |msg: &TextMessage| {
+            let mut keys = vec![legacy_key(&msg.message_id)];
+            if msg.message_id.starts_with("ax:") {
+                keys.push(
+                    self.store
+                        .ax_replay_key(&resolved_source_id, &msg.sender, &msg.body),
+                );
+                for label in ["Now", "Just now", "Just Now", "now", "just now"] {
+                    keys.push(legacy_key(&ax_row_id(&msg.sender, label, &msg.body)));
+                }
+                keys.sort_unstable();
+                keys.dedup();
+            }
+            keys
+        };
+
+        let mut fresh = Vec::new();
+        for (cand_msg, cand_code, _) in newest {
+            let cand_keys = replay_keys(&cand_msg);
+            let present = self.store.sms_consumed_count(&cand_keys)?;
+            if present > 0 {
+                if present < cand_keys.len() {
+                    let _ = self.store.claim_sms(&cand_keys, &json!({"used_at": now_iso()}))?;
+                }
+                continue;
+            }
+            fresh.push((cand_msg, cand_code, cand_keys));
+        }
+        if fresh.is_empty() {
+            return Err(BrokerError::AuthCode {
+                reason: "otp_consumed".into(),
+                message: "Authentication code already consumed".into(),
+                next_action: "Check whether sign-in succeeded before requesting another code".into(),
+                retryable: true,
+            });
+        }
+        if fresh.len() != 1 {
             return Err(BrokerError::auth_code(
                 "otp_ambiguous",
                 "No unambiguous recent authentication code in Messages",
@@ -1762,30 +1801,15 @@ impl Broker {
             ));
         }
 
-        let (msg, code, _) = newest.into_iter().next().unwrap();
-        let legacy_key = |id: &str| sha256_hex(&format!("messages\0{resolved_source_id}\0{id}"));
-        let mut used_key = legacy_key(&msg.message_id);
-        let mut prior = None;
-        if msg.message_id.starts_with("ax:") {
-            prior = self.store.get("otp-consumed", &used_key)?;
-            for label in ["Now", "Just now", "Just Now", "now", "just now"] {
-                if prior.is_some() {
-                    break;
-                }
-                let id = ax_row_id(&msg.sender, label, &msg.body);
-                prior = self.store.get("otp-consumed", &legacy_key(&id))?;
-            }
-            used_key = self.store.ax_replay_key(&resolved_source_id, &msg.sender, &msg.body);
-        }
-        let migrated = prior.is_some();
-        let marker = prior.unwrap_or_else(|| json!({"used_at": now_iso()}));
+        let (msg, code, keys) = fresh.into_iter().next().unwrap();
         let claim = || {
-            if !self.store.put_if_absent("otp-consumed", &used_key, &marker)? || migrated {
-                return Err(BrokerError::auth_code(
-                    "otp_consumed",
-                    "Authentication code already consumed",
-                    "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
-                ));
+            if !self.store.claim_sms(&keys, &json!({"used_at": now_iso()}))? {
+                return Err(BrokerError::AuthCode {
+                    reason: "otp_consumed".into(),
+                    message: "Authentication code already consumed".into(),
+                    next_action: "Check whether sign-in succeeded before requesting another code".into(),
+                    retryable: true,
+                });
             }
 
             self.store.audit(
@@ -2024,6 +2048,101 @@ mod tests {
     }
 
     #[test]
+    fn consumed_sms_rules_never_fallback_hide_email_or_touch_daemon() {
+        use crate::{
+            broker::Broker,
+            email_mime::EmailMessage,
+            messages_adapter::{TextMessage, parse_ax_messages_snapshot},
+            storage::Store,
+        };
+        use chrono::{Duration, Local, Utc};
+        use serde_json::json;
+
+        let agent = "service:fixture";
+        let mut b = Broker::new(Store::open_in_memory(None).unwrap()).unwrap();
+        b.create_agent(agent).unwrap();
+        b.enable_trusted_local(agent).unwrap();
+        b.add_source("messages", "messages", "Fixture").unwrap();
+        b.add_source("mail", "email", "Mail").unwrap();
+        let now = Utc::now();
+        let older = TextMessage {
+            message_id: "older".into(),
+            conversation_id: "thread".into(),
+            sender: "Care".into(),
+            body: format!("Care verification code is {}", "81".repeat(3)),
+            sent_at: Some((now - Duration::seconds(30)).to_rfc3339()),
+        };
+        let newer = TextMessage {
+            message_id: "newer".into(),
+            conversation_id: "thread".into(),
+            sender: "Care".into(),
+            body: format!("Care verification code is {}", "82".repeat(3)),
+            sent_at: Some((now - Duration::seconds(1)).to_rfc3339()),
+        };
+        b.set_memory_texts(vec![older, newer]);
+        let sms_args = json!({"target_origin":"https://care.test","purpose":"login","wait_seconds":0});
+        assert_eq!(
+            b.request_messages_auth_code(agent, sms_args.as_object().unwrap())
+                .unwrap()["provenance"]["message_id"],
+            "newer"
+        );
+        // Newer consumed SMS must not fall back to older unconsumed SMS.
+        assert!(matches!(
+            b.request_messages_auth_code(agent, sms_args.as_object().unwrap()),
+            Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
+        ));
+        // Consumed SMS must not hide a fresh email code in request_otp.
+        b.set_memory_emails(
+            "mail",
+            vec![EmailMessage {
+                message_id: "m1".into(),
+                account_id: "mail".into(),
+                sender: "otp@care.test".into(),
+                subject: "Login".into(),
+                body: format!("Care verification code is {}", "83".repeat(3)),
+                received_at: Some(now.to_rfc3339()),
+            }],
+        );
+        let otp_args = json!({"target_origin":"https://care.test","purpose":"login","wait_seconds":0});
+        assert_eq!(
+            b.request_otp(agent, otp_args.as_object().unwrap()).unwrap()["provenance"]["source"],
+            "email"
+        );
+
+        // Same-timestamp AX previews: two unconsumed -> ambiguous; one consumed -> fresh wins.
+        let mut ax_broker = Broker::new(Store::open_in_memory(None).unwrap()).unwrap();
+        ax_broker.create_agent(agent).unwrap();
+        ax_broker.enable_trusted_local(agent).unwrap();
+        ax_broker.add_source("messages", "messages", "Fixture").unwrap();
+        let local_now = Local::now();
+        let r1 = parse_ax_messages_snapshot(
+            &format!("@a1 statictext \"Care, Care verification code is {}, Now\"", "71".repeat(3)),
+            Some(local_now),
+        );
+        let r2 = parse_ax_messages_snapshot(
+            &format!("@a2 statictext \"Care, Care verification code is {}, Now\"", "72".repeat(3)),
+            Some(local_now),
+        );
+        ax_broker.set_memory_texts([r1.clone(), r2.clone()].concat());
+        let fmu_args = json!({"target_origin":"https://care.test","purpose":"login","wait_seconds":0,"delivery":"fmu"});
+        assert!(matches!(
+            ax_broker.request_messages_auth_code(agent, fmu_args.as_object().unwrap()),
+            Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_ambiguous"
+        ));
+        ax_broker.set_memory_texts(r1.clone());
+        ax_broker
+            .request_messages_auth_code(agent, fmu_args.as_object().unwrap())
+            .unwrap();
+        ax_broker.set_memory_texts([r1, r2].concat());
+        assert!(
+            ax_broker
+                .request_messages_auth_code(agent, fmu_args.as_object().unwrap())
+                .unwrap()["handle"]
+                .is_string()
+        );
+    }
+
+    #[test]
     fn ax_relabel_cannot_reissue_sms() {
         use crate::{broker::Broker, messages_adapter::parse_ax_messages_snapshot, storage::Store};
         use chrono::Local;
@@ -2046,17 +2165,18 @@ mod tests {
             b.create_agent(agent).unwrap();
             b.enable_trusted_local(agent).unwrap();
             b.set_memory_texts(rows("Now", "71"));
+            let old = super::sha256_hex(&format!(
+                "Care\0Now\0Care verification code is {}",
+                "71".repeat(3)
+            ));
+            let key = super::sha256_hex(&format!("messages\0messages\0ax:{}", &old[..20]));
             if legacy {
-                let old = super::sha256_hex(&format!(
-                    "Care\0Now\0Care verification code is {}",
-                    "71".repeat(3)
-                ));
-                let key = super::sha256_hex(&format!("messages\0messages\0ax:{}", &old[..20]));
                 b.store()
                     .put("otp-consumed", &key, &json!({"used_at":super::now_iso()}))
                     .unwrap();
             } else {
                 request(&b).unwrap();
+                assert!(!b.store().put_if_absent("otp-consumed", &key, &json!({})).unwrap());
             }
             for label in [&now.format("%H:%M").to_string()[..], "Just now", "Now"] {
                 b.set_memory_texts(rows(label, "71"));
@@ -2070,7 +2190,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_sms_waits_for_fresh_match() {
+    fn sms_waits_for_fresh_match() {
         use crate::{broker::Broker, messages_adapter::TextMessage, storage::Store};
         use chrono::{Duration, Utc};
         use serde_json::json;
@@ -2089,26 +2209,33 @@ mod tests {
         let args = json!({"target_origin":"https://care.test","purpose":"login",
                           "wait_seconds":0,"max_age_seconds":105});
         let request = |b: &Broker| b.request_messages_auth_code(agent, args.as_object().unwrap());
-        for delay in [21, 3] {
+        broker.set_memory_texts(vec![text("used", 1)]);
+        request(&broker).unwrap();
+        for (delay, old, age, expected) in [
+            (21, "expired", 120, "otp_stale"),
+            (21, "used", 1, "otp_consumed"),
+            (3, "expired", 120, "otp_stale"),
+            (3, "used", 1, "otp_consumed"),
+        ] {
             let seconds = std::cell::Cell::new(0);
             let result = poll_with(
                 20,
                 || seconds.get(),
                 |t| seconds.set(seconds.get() + t),
                 || {
-                    let mut rows = vec![text("expired", 120)];
+                    let mut rows = vec![text(old, age)];
                     if seconds.get() >= delay {
-                        rows.push(text("fresh", 0));
+                        rows.push(text(expected, 0));
                     }
                     broker.set_memory_texts(rows);
                     request(&broker)
                 },
             );
             if delay > 20 {
-                assert!(matches!(result, Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_stale"));
+                assert!(matches!(result, Err(BrokerError::AuthCode { reason, .. }) if reason == expected));
                 assert_eq!(seconds.get(), 20);
             } else {
-                assert_eq!(result.unwrap()["provenance"]["message_id"], "fresh");
+                assert_eq!(result.unwrap()["provenance"]["message_id"], expected);
                 assert_eq!(seconds.get(), 4);
                 assert!(matches!(request(&broker), Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"));
             }

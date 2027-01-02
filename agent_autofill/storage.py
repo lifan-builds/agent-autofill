@@ -577,8 +577,9 @@ def _macos_map_security_exit_code(code: int) -> int:
 class _MacOsSecurityKeychain:
     """Upgrade-proof macOS Keychain backend using Apple-signed `/usr/bin/security`."""
 
-    def __init__(self, legacy_keyring: Any):
+    def __init__(self, legacy_keyring: Any, *, allow_migrate: bool = True):
         self._legacy = legacy_keyring
+        self._allow_migrate = allow_migrate
 
     @staticmethod
     def _security_read_raw(service: str, account: str, keychain_path: str) -> str | None:
@@ -858,13 +859,13 @@ class _MacOsSecurityKeychain:
         except Exception:  # noqa: BLE001 - fall through to interactive/error path safely
             legacy_secret = None
         if isinstance(legacy_secret, str):
-            if flags & _MACOS_K_SEC_WRITE_PERM_STATUS:
+            if self._allow_migrate and (flags & _MACOS_K_SEC_WRITE_PERM_STATUS):
                 self._migrate_legacy_item(service, account, legacy_secret, kc_path)
             return legacy_secret
         if not interactive:
             raise CredentialStoreError(OSError(-25293, "macOS Keychain authentication failed"))
         secret = self._security_read(service, account, kc_path, interactive=True)
-        if isinstance(secret, str) and (flags & _MACOS_K_SEC_WRITE_PERM_STATUS):
+        if isinstance(secret, str) and self._allow_migrate and (flags & _MACOS_K_SEC_WRITE_PERM_STATUS):
             self._migrate_legacy_item(service, account, secret, kc_path)
         return secret
 
@@ -1348,9 +1349,7 @@ class Store:
                     raise ValueError("existing database key unavailable")
                 key = secrets.token_bytes(32)
 
-            raw_key = key[:32].ljust(32, b"0")
-            self.cipher = Fernet(base64.urlsafe_b64encode(raw_key))
-            self._ax_index_key = hmac.digest(raw_key, b"agent-autofill/ax-replay/v1", "sha256")
+            self._init_cipher(key)
             if meta_row is not None:
                 self._decrypt(meta_row["value"])
             if kv_row is not None:
@@ -1371,6 +1370,40 @@ class Store:
         except Exception:
             self.db.close()
             raise
+
+    @classmethod
+    def open_readonly(cls, path: Path, key: bytes) -> "Store":
+        """Open existing state without setup, permission repair or legacy cleanup."""
+        path = Path(path).expanduser().absolute()
+        for file in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+            try:
+                info = file.lstat()
+            except FileNotFoundError:
+                if file == path:
+                    raise
+                continue
+            if not stat.S_ISREG(info.st_mode) or (
+                _posix_getuid is not None and (info.st_uid != _posix_getuid() or info.st_mode & 0o077)
+            ):
+                raise PermissionError("unsafe store file")
+        store = cls.__new__(cls)
+        store._path = path
+        store._identity = path.stat()
+        store._init_cipher(key)
+        store.db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=10)
+        try:
+            store.db.row_factory = sqlite3.Row
+            store.db.execute("pragma busy_timeout=10000")
+            store.db.execute("pragma query_only=on")
+        except Exception:
+            store.db.close()
+            raise
+        return store
+
+    def _init_cipher(self, key: bytes) -> None:
+        raw_key = key[:32].ljust(32, b"0")
+        self.cipher = Fernet(base64.urlsafe_b64encode(raw_key))
+        self._ax_index_key = hmac.digest(raw_key, b"agent-autofill/ax-replay/v1", "sha256")
 
     def ax_replay_key(self, source: str, sender: str, body: str) -> str:
         """Bind identical previews across display label changes without a public code hash."""
@@ -1492,6 +1525,36 @@ class Store:
                     "insert into audit(agent_id,operation,resource,created_at,metadata) values(?,?,?,?,?)",
                     sealed_audits,
                 )
+
+    def sms_consumed_count(self, keys: set[str]) -> int:
+        """Count replay alias keys already present without writing to SQLite."""
+        ordered = sorted(keys)
+        if not ordered:
+            return 0
+        placeholders = ",".join("?" for _ in ordered)
+        return int(
+            self.db.execute(
+                f"select count(*) from kv where namespace='otp-consumed' and key in ({placeholders})",
+                ordered,
+            ).fetchone()[0]
+        )
+
+    def claim_sms(self, keys: set[str], value: Any) -> bool:
+        """Publish all replay aliases atomically, even when upgrading a prior claim.
+
+        Only the writer that inserted every key may deliver. A legacy writer
+        contending on the same locator participates in the same uniqueness check.
+        """
+        ordered = sorted(keys)
+        rows = ",".join("('otp-consumed',?,?)" for _ in ordered)
+        params = [part for key in ordered for part in (key, self._seal(value))]
+        with self.db:
+            inserted = self.db.execute(
+                f"insert into kv(namespace,key,value) values {rows} "
+                "on conflict(namespace,key) do nothing",
+                params,
+            ).rowcount
+        return inserted == len(ordered)
 
     def put_if_absent(self, namespace: str, key: str, value: Any) -> bool:
         """Insert one value only when its namespace/key is unused.

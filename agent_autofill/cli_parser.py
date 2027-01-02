@@ -401,6 +401,13 @@ def _parser(*, version_only: bool = False) -> argparse.ArgumentParser:
         help="verify read-only access to the configured macOS Messages source",
     )
     messages_test.add_argument("source_id", nargs="?", default="messages")
+    preflight = sub.add_parser(
+        "messages-preflight",
+        help="check an existing service and precise Messages timing without requesting a code",
+        description="Read a JSON object from stdin with source_id, sender, conversation_scope, "
+                    "target_origin and purpose. Output is a value-free capability verdict only.",
+    )
+    preflight.add_argument("--service", required=True)
     sources = sub.add_parser("sources", help="list configured sources")
     sources.add_argument("--kind")
     sources.add_argument("--query")

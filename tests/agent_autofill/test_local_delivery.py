@@ -174,11 +174,12 @@ def test_adaptive_poll(monkeypatch, channel, delay):
 
 @pytest.mark.parametrize("tool", ["request_messages_auth_code", "request_otp"])
 @pytest.mark.parametrize("delay", [3, 21])
-def test_stale_sms_waits_for_fresh_match(monkeypatch, tool, delay):
+@pytest.mark.parametrize("previous", ["otp_stale", "otp_consumed"])
+def test_sms_waits_for_fresh_match(monkeypatch, tool, delay, previous):
     b = vault().broker
     inbox = Inbox(b, {"channel": "sms", "delay": delay})
     old = replace(inbox.message, message_id="old",
-                  sent_at=(inbox.start - timedelta(seconds=400)).isoformat())
+                  sent_at=(inbox.start - timedelta(seconds=400 if previous == "otp_stale" else 1)).isoformat())
     recent = inbox.recent
     monkeypatch.setattr(inbox, "recent", lambda *a, **kw: [old, *recent(*a, **kw)])
     monkeypatch.setattr(service_otp, "datetime", inbox)
@@ -188,21 +189,25 @@ def test_stale_sms_waits_for_fresh_match(monkeypatch, tool, delay):
     if tool == "request_messages_auth_code":
         args["max_age_seconds"] = 105
     request = getattr(b, tool)
+    consumed = previous == "otp_consumed"
+    if consumed:
+        assert request(AGENT, **{**args, "wait_seconds": 0})["provenance"]["message_id"] == "old"
+        inbox.reads.clear()
     if delay > 20:
         with pytest.raises(AuthCodeError) as err:
             request(AGENT, **args)
-        assert err.value.reason == "otp_stale"
+        assert err.value.reason == previous
         assert inbox.reads == [0, 1, 2, 4, 7, 11, 16, 20]
-        assert b.store.count("otp-consumed") == 0
+        assert b.store.count("otp-consumed") == int(consumed)
     else:
         result = request(AGENT, **args)
         assert result["provenance"]["message_id"] == "one"
         assert inbox.reads == [0, 1, 2, 4]
         with pytest.raises(AuthCodeError) as err:
-            request(AGENT, **args)
+            request(AGENT, **{**args, "wait_seconds": 0})
         assert err.value.reason == "otp_consumed"
         assert inbox.seconds == 4
-        assert b.store.count("otp-consumed") == 1
+        assert b.store.count("otp-consumed") == 1 + int(consumed)
 
 
 def test_sms_challenge_start_is_independent_of_message_age(monkeypatch):
@@ -247,14 +252,13 @@ def test_ax_relabel_cannot_reissue_sms(legacy):
 
     b.texts = rows("Now")
     args = dict(target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu")
+    old = hashlib.sha256(f"Care\0Now\0Care verification code is {'71' * 3}".encode()).hexdigest()[:20]
+    key = hashlib.sha256(f"messages\0messages\0ax:{old}".encode()).hexdigest()
     if legacy:
-        old = hashlib.sha256(
-            f"Care\0Now\0Care verification code is {'71' * 3}".encode()
-        ).hexdigest()[:20]
-        key = hashlib.sha256(f"messages\0messages\0ax:{old}".encode()).hexdigest()
         b.store.put("otp-consumed", key, {"used_at": now.isoformat()})
     else:
         b.request_messages_auth_code(AGENT, **args)
+        assert not b.store.put_if_absent("otp-consumed", key, {})
     for clock in [now.strftime("%H:%M"), "Just now", "Now"]:
         b.texts = rows(clock)
         with pytest.raises(AuthCodeError) as err:
@@ -457,3 +461,300 @@ def test_cli_enrollment_and_alias_reopen(tmp_path, monkeypatch, capsys):
         b"notice.example" not in path.read_bytes()
         and b"otpauth" not in path.read_bytes()
     )
+
+
+def test_consumed_sms_does_not_hide_email_or_touch_broker(monkeypatch):
+    b = vault().broker
+    sms = Inbox(b, {"channel": "sms"})
+    Inbox(b, {"channel": "email"})
+    monkeypatch.setattr(service_otp, "datetime", sms)
+    monkeypatch.setattr(service_otp, "sleep", sms.sleep)
+    monkeypatch.setattr(service_otp, "monotonic", lambda: sms.seconds)
+
+    first = b.request_messages_auth_code(AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0)
+    assert first["provenance"]["message_id"] == "one"
+
+    # Consumed SMS must not hide a fresh authorized email code in request_otp.
+    email_out = b.request_otp(AGENT, ORIGIN, "login", wait_seconds=0)
+    assert email_out["provenance"]["source"] == "email"
+
+    # Polling on a consumed-only SMS with delivery="fmu" must not touch the local daemon socket.
+    b.handles = handles.Handles(shared=True)
+    monkeypatch.setattr(
+        handles, "_issue_local", lambda *a, **kw: pytest.fail("daemon touched for consumed SMS")
+    )
+    sms.reads.clear()
+    with pytest.raises(AuthCodeError) as err:
+        b.request_messages_auth_code(
+            AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=4, delivery="fmu"
+        )
+    assert err.value.reason == "otp_consumed"
+    assert sms.reads == [0, 1, 2, 4]
+
+
+def test_consumed_newest_sms_never_falls_back_to_older_unconsumed(monkeypatch):
+    b = vault().broker
+    inbox = Inbox(b, {"channel": "sms"})
+    older = replace(
+        inbox.message,
+        message_id="older",
+        body=f"Care verification code is {'81' * 3}",
+        sent_at=(inbox.start - timedelta(seconds=30)).isoformat(),
+    )
+    newer = replace(
+        inbox.message,
+        message_id="newer",
+        body=f"Care verification code is {'82' * 3}",
+        sent_at=(inbox.start - timedelta(seconds=1)).isoformat(),
+    )
+    monkeypatch.setattr(inbox, "recent", lambda *a, **kw: [older, newer])
+    monkeypatch.setattr(service_otp, "datetime", inbox)
+
+    first = b.request_messages_auth_code(AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0)
+    assert first["provenance"]["message_id"] == "newer"
+    with pytest.raises(AuthCodeError) as err:
+        b.request_messages_auth_code(AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0)
+    assert err.value.reason == "otp_consumed"
+    assert b.store.count("otp-consumed") == 1
+
+
+def test_same_timestamp_ax_consumed_and_fresh_selects_fresh():
+    b = vault().broker
+    b.add_source("messages", "messages", "Fixture")
+    now = datetime.now().astimezone()
+    first_row = parse_ax_messages_snapshot(
+        f'@a1 statictext "Care, Care verification code is {"71" * 3}, Now"', now=now
+    )
+    second_row = parse_ax_messages_snapshot(
+        f'@a2 statictext "Care, Care verification code is {"72" * 3}, Now"', now=now
+    )
+    # Two unconsumed rows at the exact same observation timestamp are ambiguous.
+    b.texts = [*first_row, *second_row]
+    args = dict(target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu")
+    with pytest.raises(AuthCodeError) as amb:
+        b.request_messages_auth_code(AGENT, **args)
+    assert amb.value.reason == "otp_ambiguous"
+
+    # Once the first preview is consumed, a concurrent fresh preview at the same timestamp wins.
+    b.texts = first_row
+    b.request_messages_auth_code(AGENT, **args)
+    b.texts = [*first_row, *second_row]
+    out = b.request_messages_auth_code(AGENT, **args)
+    assert b.handles.redeem(out["handle"], ORIGIN, ORIGIN)["code"] == "72" * 3
+
+
+def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+    import os
+    import sqlite3
+    import time
+
+    from agent_autofill import local, messages_preflight, storage
+    from agent_autofill.storage import KeyringProvider, _MacOsSecurityKeychain
+
+    class MemoryBackend:
+        def __init__(self):
+            self.values: dict[tuple[str, str], str] = {}
+
+        def get_password(self, service, account):
+            return self.values.get((service, account))
+
+        def set_password(self, service, account, password):
+            self.values[(service, account)] = password
+
+    backend = MemoryBackend()
+    provider = KeyringProvider(backend=backend)
+    store_path = tmp_path / "store.sqlite3"
+    chat_db = tmp_path / "synthetic_chat.db"
+    chat_conn = sqlite3.connect(chat_db)
+    chat_conn.executescript(
+        """
+        create table handle(id text);
+        create table chat(guid text, display_name text, chat_identifier text);
+        create table message(text text, handle_id integer, date integer, is_from_me integer);
+        create table chat_message_join(chat_id integer, message_id integer);
+        insert into handle values('Care');
+        insert into chat values('thread', 'Fixture', 'Care');
+        """
+    )
+
+    def add_row(stamp, outgoing=0):
+        rowid = chat_conn.execute(
+            "insert into message values('Care code is 123456', 1, ?, ?)", (stamp, outgoing)
+        ).lastrowid
+        chat_conn.execute("insert into chat_message_join values(1, ?)", (rowid,))
+        chat_conn.commit()
+
+    connected = local.connect_service("codex", store_path, provider)
+    try:
+        connected.broker.store.put(
+            "connection",
+            "precise",
+            {"kind": "messages", "source_id": "precise", "database": str(chat_db), "backend": "db"},
+        )
+        connected.broker.store.put(
+            "connection", "sidebar", {"kind": "messages", "source_id": "sidebar", "backend": "ax"}
+        )
+        connected.broker.store.put(
+            "connection", "default", {"kind": "messages", "source_id": "default", "backend": "auto"}
+        )
+        connected.broker.store.put(
+            "connection",
+            "missing",
+            {
+                "kind": "messages",
+                "source_id": "missing",
+                "database": str(tmp_path / "absent.db"),
+                "backend": "db",
+            },
+        )
+    finally:
+        connected.close()
+
+    def payload(**overrides):
+        base = {
+            "source_id": "precise",
+            "target_origin": ORIGIN,
+            "purpose": "login",
+            "sender": "Care",
+            "conversation_scope": "thread",
+        }
+        base.update(overrides)
+        return json.dumps(base)
+
+    # Read-only verification across all negative and positive cases.
+    assert messages_preflight.preflight(store_path, "codex", "{bad", key_provider=provider) == "invalid_scope"
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(conversation_scope="*"), key_provider=provider
+        )
+        == "invalid_scope"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(target_origin="http://care.test"), key_provider=provider
+        )
+        == "invalid_scope"
+    )
+    assert (
+        messages_preflight.preflight(store_path, "unpaired", payload(), key_provider=provider)
+        == "pairing_unavailable"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(source_id="unknown"), key_provider=provider
+        )
+        == "source_unavailable"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(source_id="missing"), key_provider=provider
+        )
+        == "source_unavailable"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(source_id="sidebar"), key_provider=provider
+        )
+        == "otp_timestamp_unavailable"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(source_id="default"), key_provider=provider
+        )
+        == "otp_timestamp_unavailable"
+    )
+    assert (
+        messages_preflight.preflight(store_path, "codex", payload(), key_provider=provider)
+        == "scope_unverified"
+    )
+
+    now_ns = time.time_ns() - 978_307_200 * 10**9
+    if now_ns % 10**9 == 0:
+        now_ns += 123
+    add_row(now_ns, outgoing=1)
+    assert (
+        messages_preflight.preflight(store_path, "codex", payload(), key_provider=provider)
+        == "scope_unverified"
+    )
+    add_row(now_ns // 10**9)
+    assert (
+        messages_preflight.preflight(store_path, "codex", payload(), key_provider=provider)
+        == "precision_unverified"
+    )
+    add_row((now_ns // 10**9) * 10**9)
+    assert (
+        messages_preflight.preflight(store_path, "codex", payload(), key_provider=provider)
+        == "precision_unverified"
+    )
+    add_row(now_ns + 3600 * 10**9)
+    assert (
+        messages_preflight.preflight(store_path, "codex", payload(), key_provider=provider)
+        == "precision_unverified"
+    )
+    add_row(now_ns)
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(sender="Other"), key_provider=provider
+        )
+        == "scope_unverified"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(conversation_scope="other"), key_provider=provider
+        )
+        == "scope_unverified"
+    )
+    assert (
+        messages_preflight.preflight(store_path, "codex", payload(), key_provider=provider)
+        == "scoped_timestamp_observed"
+    )
+
+    # Symlink store must be rejected fail-closed.
+    if os.name != "nt":
+        link = tmp_path / "link.sqlite3"
+        link.symlink_to(store_path)
+        assert (
+            messages_preflight.preflight(link, "codex", payload(), key_provider=provider)
+            == "pairing_unavailable"
+        )
+
+    # Real CLI path with injected keyring produces value-free JSON and exit codes 0/1.
+    import keyring
+
+    monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload()))
+    assert cli_parser.main(["--db", str(store_path), "messages-preflight", "--service", "codex"]) == 0
+    out_ok = capsys.readouterr().out
+    assert json.loads(out_ok) == {"status": "scoped_timestamp_observed"}
+    assert "123456" not in out_ok
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload(source_id="sidebar")))
+    assert cli_parser.main(["--db", str(store_path), "messages-preflight", "--service", "codex"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"status": "otp_timestamp_unavailable"}
+
+    # allow_migrate=False must read legacy Keychain items without calling _migrate_legacy_item.
+    migrated: list[tuple[str, str]] = []
+
+    class FakeLegacy:
+        def get_password(self, svc, acct):
+            return '{"version":1,"database_keys":{},"secrets":{}}'
+
+    sec = _MacOsSecurityKeychain(FakeLegacy(), allow_migrate=False)
+    monkeypatch.setattr(storage, "_macos_default_keychain_info", lambda: (0, "/tmp/login.keychain-db", 0x3))
+    monkeypatch.setattr(storage, "_macos_get_keychain_user_interaction", lambda: (0, False))
+    monkeypatch.setattr(storage, "_macos_inspect_item_access", lambda s, a: (0, True, False))
+    monkeypatch.setattr(sec, "_migrate_legacy_item", lambda s, a, v, k: migrated.append((s, a)))
+    assert sec.get_password("agent-autofill", "vault:v1") is not None
+    assert migrated == []
+
+    # Verify zero store writes/claims/audits occurred during preflight.
+    verify_store = Store.open_readonly(store_path, provider.load(local.database_key_name(store_path)))
+    try:
+        assert verify_store.count("otp-consumed") == 0
+        assert verify_store.audits() == []
+    finally:
+        verify_store.db.close()
+        chat_conn.close()
