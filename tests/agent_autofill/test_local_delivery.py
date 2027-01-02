@@ -3,14 +3,18 @@
 import base64
 import hashlib
 import json
+import sys
+import types
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from agent_autofill import cli_parser, handles, service_otp, totp
 from agent_autofill.messages_adapter import parse_ax_messages_snapshot
+from agent_autofill.models import TextMessage
 from agent_autofill.service import AuthCodeError, Broker, BrokerError
 from agent_autofill.storage import Store
 from evals.autofill.probes import (
@@ -701,6 +705,12 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
         messages_preflight.preflight(
             store_path, "codex", payload(sender="Other"), key_provider=provider
         )
+        == "origin_unverified"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(sender="Care Alerts"), key_provider=provider
+        )
         == "scope_unverified"
     )
     assert (
@@ -724,18 +734,221 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
         )
 
     # Real CLI path with injected keyring produces value-free JSON and exit codes 0/1.
-    import keyring
-
-    monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
+    monkeypatch.setitem(
+        sys.modules, "keyring", types.SimpleNamespace(get_keyring=lambda: backend)
+    )
     monkeypatch.setattr("sys.stdin", io.StringIO(payload()))
     assert cli_parser.main(["--db", str(store_path), "messages-preflight", "--service", "codex"]) == 0
     out_ok = capsys.readouterr().out
-    assert json.loads(out_ok) == {"status": "scoped_timestamp_observed"}
+    assert json.loads(out_ok) == {
+        "live_delivery_verified": False,
+        "status": "scoped_timestamp_observed",
+    }
     assert "123456" not in out_ok
 
     monkeypatch.setattr("sys.stdin", io.StringIO(payload(source_id="sidebar")))
     assert cli_parser.main(["--db", str(store_path), "messages-preflight", "--service", "codex"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"status": "otp_timestamp_unavailable"}
+    assert json.loads(capsys.readouterr().out) == {
+        "live_delivery_verified": False,
+        "status": "otp_timestamp_unavailable",
+    }
+
+    # False-positive regressions: unrelated HTTPS origin, disallowed purpose, stale timestamp, NULL body.
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(target_origin="https://different.test"), key_provider=provider
+        )
+        == "origin_unverified"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(purpose="wire_transfer"), key_provider=provider
+        )
+        == "purpose_unverified"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(max_age_seconds=0), key_provider=provider
+        )
+        == "invalid_scope"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(max_age_seconds=True), key_provider=provider
+        )
+        == "invalid_scope"
+    )
+
+    # Saved credential binds short-code sender to target_origin and enforces allowed_purposes.
+    store_edit = Store(store_path, key=provider.load(local.database_key_name(store_path)))
+    try:
+        edit_broker = Broker(store_edit, emit_star_hint=False)
+        edit_broker.put_credential(
+            "portal-cred",
+            "Portal",
+            "https://portal.test",
+            "user@portal.test",
+            "synthetic-pass",
+            allowed_origins=["https://portal.test"],
+            allowed_purposes=["login"],
+        )
+    finally:
+        store_edit.db.close()
+    assert (
+        messages_preflight.preflight(
+            store_path,
+            "codex",
+            payload(target_origin="https://portal.test", purpose="checkout"),
+            key_provider=provider,
+        )
+        == "purpose_unverified"
+    )
+    assert (
+        messages_preflight.preflight(
+            store_path,
+            "codex",
+            payload(target_origin="https://portal.test", purpose="login"),
+            key_provider=provider,
+        )
+        == "scoped_timestamp_observed"
+    )
+
+    # 1-year-old fractional timestamp and NULL body must NOT pass preflight.
+    null_and_old_db = tmp_path / "null_old_chat.db"
+    nc = sqlite3.connect(null_and_old_db)
+    nc.executescript(
+        """
+        create table handle(id text);
+        create table chat(guid text, display_name text, chat_identifier text);
+        create table message(text text, handle_id integer, date integer, is_from_me integer);
+        create table chat_message_join(chat_id integer, message_id integer);
+        insert into handle values('Care');
+        insert into chat values('thread', 'Fixture', 'Care');
+        """
+    )
+    old_ns = now_ns - 365 * 24 * 3600 * 10**9
+    nc.execute("insert into message values('Care code 999999', 1, ?, 0)", (old_ns,))
+    nc.execute("insert into chat_message_join values(1, 1)")
+    nc.execute("insert into message values(NULL, 1, ?, 0)", (now_ns,))
+    nc.execute("insert into chat_message_join values(1, 2)")
+    nc.commit()
+    nc.close()
+    store_edit2 = Store(store_path, key=provider.load(local.database_key_name(store_path)))
+    try:
+        store_edit2.put(
+            "connection",
+            "old_or_null",
+            {"kind": "messages", "source_id": "old_or_null", "database": str(null_and_old_db), "backend": "db"},
+        )
+    finally:
+        store_edit2.db.close()
+    # NULL-body newest row is ignored; 1-year-old non-empty row fails with timestamp_stale.
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(source_id="old_or_null"), key_provider=provider
+        )
+        == "timestamp_stale"
+    )
+    # DB with ONLY NULL-body row fails with scope_unverified.
+    nc2 = sqlite3.connect(null_and_old_db)
+    nc2.execute("delete from message where ROWID=1")
+    nc2.commit()
+    nc2.close()
+    assert (
+        messages_preflight.preflight(
+            store_path, "codex", payload(source_id="old_or_null"), key_provider=provider
+        )
+        == "scope_unverified"
+    )
+
+    # P2: Closed WAL fixtures for BOTH store.db and chat.db must create ZERO -wal/-shm sidecars,
+    # even in a strict 0500 read-only directory on POSIX, AND active uncheckpointed WAL commits
+    # must remain visible without stale immutable reads.
+    wal_dir = tmp_path / "wal_check"
+    wal_dir.mkdir()
+    wal_store_path = wal_dir / "wal_store.sqlite3"
+    wal_chat_path = wal_dir / "wal_chat.db"
+    wchat = sqlite3.connect(wal_chat_path)
+    wchat.execute("pragma journal_mode=wal")
+    wchat.executescript(
+        """
+        create table handle(id text);
+        create table chat(guid text, display_name text, chat_identifier text);
+        create table message(text text, handle_id integer, date integer, is_from_me integer);
+        create table chat_message_join(chat_id integer, message_id integer);
+        insert into handle values('Care');
+        insert into chat values('thread', 'Fixture', 'Care');
+        """
+    )
+    wchat.execute("insert into message values('Care code is 246810', 1, ?, 0)", (now_ns,))
+    wchat.execute("insert into chat_message_join values(1, 1)")
+    wchat.commit()
+    wchat.close()
+    wconn = local.connect_service("walcheck", wal_store_path, provider)
+    try:
+        wconn.broker.store.put(
+            "connection",
+            "precise",
+            {"kind": "messages", "source_id": "precise", "database": str(wal_chat_path), "backend": "db"},
+        )
+    finally:
+        wconn.close()
+    # Both WAL DBs are closed cleanly (header bytes 18:20 == 0x02,0x02, no -wal/-shm files).
+    for base in (wal_store_path, wal_chat_path):
+        assert not Path(f"{base}-wal").exists()
+        assert not Path(f"{base}-shm").exists()
+        assert base.read_bytes()[18:20] == b"\x02\x02"
+    if os.name != "nt":
+        os.chmod(wal_dir, 0o500)
+    try:
+        assert (
+            messages_preflight.preflight(wal_store_path, "walcheck", payload(), key_provider=provider)
+            == "scoped_timestamp_observed"
+        )
+        for base in (wal_store_path, wal_chat_path):
+            assert not Path(f"{base}-wal").exists()
+            assert not Path(f"{base}-shm").exists()
+    finally:
+        if os.name != "nt":
+            os.chmod(wal_dir, 0o700)
+
+    # Active WAL visibility: uncheckpointed committed rows in BOTH store and chat.db MUST be seen.
+    active_chat = sqlite3.connect(wal_chat_path)
+    active_chat.execute("pragma wal_autocheckpoint=0")
+    active_chat.execute("insert into handle values('North')")
+    active_chat.execute("insert into chat values('north-thread', 'North', 'North')")
+    rid = active_chat.execute(
+        "insert into message values('North code is 135790', 2, ?, 0)", (now_ns,)
+    ).lastrowid
+    active_chat.execute("insert into chat_message_join values(2, ?)", (rid,))
+    active_chat.commit()
+    active_store = Store(wal_store_path, key=provider.load(local.database_key_name(wal_store_path)))
+    active_store.db.execute("pragma wal_autocheckpoint=0")
+    active_store.put(
+        "connection",
+        "precise2",
+        {"kind": "messages", "source_id": "precise2", "database": str(wal_chat_path), "backend": "db"},
+    )
+    try:
+        assert Path(f"{wal_chat_path}-wal").exists()
+        assert Path(f"{wal_store_path}-wal").exists()
+        assert (
+            messages_preflight.preflight(
+                wal_store_path,
+                "walcheck",
+                payload(
+                    source_id="precise2",
+                    target_origin="https://north.test",
+                    sender="North",
+                    conversation_scope="north-thread",
+                ),
+                key_provider=provider,
+            )
+            == "scoped_timestamp_observed"
+        )
+    finally:
+        active_store.db.close()
+        active_chat.close()
 
     # allow_migrate=False must read legacy Keychain items without calling _migrate_legacy_item.
     migrated: list[tuple[str, str]] = []
@@ -760,3 +973,247 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
     finally:
         verify_store.db.close()
         chat_conn.close()
+
+
+def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import socket as sock_mod
+    import threading
+
+    from agent_autofill.messages_adapter import _ax_row_id
+
+    now = datetime.now().astimezone()
+    body = f"Care verification code is {'71' * 3}"
+    hour24, minute = now.hour, now.minute
+    hour12 = hour24 % 12 or 12
+    meridiem = "AM" if hour24 < 12 else "PM"
+    clock_labels = [
+        f"{hour24:02d}:{minute:02d}",
+        f"{hour24}:{minute:02d}",
+        f"{hour12}:{minute:02d} {meridiem}",
+        f"{hour12}:{minute:02d}\u202f{meridiem}",
+    ]
+
+    def legacy_key(label: str) -> str:
+        row_id = _ax_row_id("Care", label, body)
+        return hashlib.sha256(f"messages\0messages\0{row_id}".encode()).hexdigest()
+
+    def ax_rows(label: str):
+        return parse_ax_messages_snapshot(
+            f'@a2 statictext "Care, Unread, {body}, {label}"', now=now
+        )
+
+    # Order 1: Candidate claims "Now" -> reopen -> legacy 0.3.7 single-locator clock labels blocked.
+    db1 = tmp_path / "order1.sqlite3"
+    key = b"k" * 32
+    b1 = Broker(Store(db1, key=key))
+    b1.create_agent(AGENT)
+    b1.enable_trusted_local(AGENT)
+    b1.add_source("messages", "messages", "Fixture")
+    b1.texts = ax_rows("Now")
+    first = b1.request_messages_auth_code(
+        AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+    )
+    assert first["handle"].startswith("afh_v1_")
+    b1.store.db.close()
+
+    reopened1 = Store(db1, key=key)
+    try:
+        for label in clock_labels:
+            assert not reopened1.put_if_absent("otp-consumed", legacy_key(label), {"used_at": "legacy"}), label
+    finally:
+        reopened1.db.close()
+
+    # Order 2: Legacy 0.3.7 claims single clock label -> reopen -> candidate "Now" rejected with 0 audits.
+    for idx, label in enumerate((clock_labels[0], clock_labels[3])):
+        db2 = tmp_path / f"order2_{idx}.sqlite3"
+        seed = Broker(Store(db2, key=key))
+        seed.create_agent(AGENT)
+        seed.enable_trusted_local(AGENT)
+        seed.add_source("messages", "messages", "Fixture")
+        assert seed.store.put_if_absent("otp-consumed", legacy_key(label), {"used_at": "legacy"})
+        seed.store.db.close()
+
+        cand = Broker(Store(db2, key=key))
+        try:
+            cand.texts = ax_rows("Now")
+            with pytest.raises(AuthCodeError) as err:
+                cand.request_messages_auth_code(
+                    AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+                )
+            assert err.value.reason == "otp_consumed"
+            assert cand.store.audits() == []
+        finally:
+            cand.store.db.close()
+
+    # Shared legacy 0.3.7 daemon (no stable_ax_replay in /v1/health) excludes AX fail-closed
+    # while keeping db queue interop working.
+    if os.name != "nt":
+        import tempfile
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="aa") as short_home:
+            fake_home = Path(short_home)
+            sock_path = fake_home / ".local/state/agent-autofill/broker.sock"
+            sock_path.parent.mkdir(parents=True)
+            monkeypatch.setenv("HOME", str(fake_home))
+            monkeypatch.setenv("USERPROFILE", str(fake_home))
+            server = sock_mod.socket(sock_mod.AF_UNIX)
+            server.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+            server.listen(4)
+            served: list[str] = []
+
+            def serve_legacy():
+                for _ in range(2):
+                    conn, _ = server.accept()
+                    with conn:
+                        req = conn.recv(4096).decode()
+                        first_line = req.splitlines()[0] if req else ""
+                        served.append(first_line)
+                        if first_line.startswith("GET /v1/health"):
+                            payload = json.dumps(
+                                {"status": "ok", "pid": os.getpid(), "build": [1, 1], "version": "0.3.7"}
+                            ).encode()
+                        else:
+                            payload = json.dumps({"handle": "afh_v1_" + "a" * 64}).encode()
+                        conn.sendall(
+                            f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+                            + payload
+                        )
+
+            thread = threading.Thread(target=serve_legacy, daemon=True)
+            thread.start()
+            try:
+                b3 = vault().broker
+                b3.add_source("messages", "messages", "Fixture")
+                b3.handles = handles.Handles(shared=True)
+                b3.texts = ax_rows("Now")
+                with pytest.raises(AuthCodeError) as err:
+                    b3.request_messages_auth_code(
+                        AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+                    )
+                assert err.value.reason == "otp_timestamp_unavailable"
+                assert b3.store.count("otp-consumed") == 0
+
+                # DB row against the same legacy 0.3.7 daemon queue still succeeds.
+                b3.texts = [
+                    TextMessage("db-1", "thread", "Care", f"Care verification code is {'73' * 3}", now.astimezone(UTC).isoformat())
+                ]
+                out = b3.request_messages_auth_code(
+                    AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+                )
+                assert out["handle"] == "afh_v1_" + "a" * 64
+            finally:
+                thread.join(timeout=3)
+                server.close()
+
+
+def test_disappearing_newest_consumed_sms_never_falls_back_across_polls(monkeypatch):
+    def make_env():
+        b = vault().broker
+        sms = Inbox(b, {"channel": "sms"})
+        monkeypatch.setattr(service_otp, "datetime", sms)
+        monkeypatch.setattr(service_otp, "sleep", sms.sleep)
+        monkeypatch.setattr(service_otp, "monotonic", lambda: sms.seconds)
+        older = replace(
+            sms.message,
+            message_id="older",
+            body=f"Care verification code is {'81' * 3}",
+            sent_at=(sms.start - timedelta(seconds=30)).isoformat(),
+        )
+        newer = replace(
+            sms.message,
+            message_id="newer",
+            body=f"Care verification code is {'82' * 3}",
+            sent_at=(sms.start - timedelta(seconds=8)).isoformat(),
+        )
+        tied = replace(
+            sms.message,
+            message_id="tied",
+            body=f"Care verification code is {'83' * 3}",
+            sent_at=(sms.start - timedelta(seconds=8)).isoformat(),
+        )
+        fresh = replace(
+            sms.message,
+            message_id="fresh",
+            body=f"Care verification code is {'84' * 3}",
+            sent_at=sms.start.isoformat(),
+        )
+        started = (sms.start - timedelta(seconds=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        monkeypatch.setattr(sms, "recent", lambda *a, **kw: [newer])
+        assert (
+            b.request_messages_auth_code(
+                AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0
+            )["provenance"]["message_id"]
+            == "newer"
+        )
+        return b, sms, older, newer, tied, fresh, started
+
+    # 1. Direct scoped SMS (challenge_started_at 40s ago, ages 30s & 8s, max_age=105):
+    # Poll 1 sees [older, consumed newer], Poll 2+ sees [older] -> must time out otp_consumed.
+    b, sms, older, newer, _, _, started = make_env()
+    polls = iter([[older, newer], [older], [older], [older]])
+    monkeypatch.setattr(sms, "recent", lambda *a, **kw: next(polls, [older]))
+    with pytest.raises(AuthCodeError) as err:
+        b.request_messages_auth_code(
+            AGENT,
+            target_origin=ORIGIN,
+            purpose="login",
+            conversation_scope="thread",
+            sender="Care",
+            max_age_seconds=105,
+            challenge_started_at=started,
+            wait_seconds=4,
+        )
+    assert err.value.reason == "otp_consumed"
+    assert b.store.count("otp-consumed") == 1
+
+    # 2. Direct SMS: disappearing newest -> delayed fresh within budget succeeds.
+    b, sms, older, newer, _, fresh, started = make_env()
+    polls = iter([[older, newer], [older], [older, fresh]])
+    monkeypatch.setattr(sms, "recent", lambda *a, **kw: next(polls, [older, fresh]))
+    out = b.request_messages_auth_code(
+        AGENT,
+        target_origin=ORIGIN,
+        purpose="login",
+        max_age_seconds=105,
+        challenge_started_at=started,
+        wait_seconds=4,
+    )
+    assert out["provenance"]["message_id"] == "fresh"
+
+    # 3. Direct SMS: tied fresh candidate at the consumed newest timestamp IS allowed.
+    b, sms, older, newer, tied, _, started = make_env()
+    polls = iter([[older, newer], [older, tied]])
+    monkeypatch.setattr(sms, "recent", lambda *a, **kw: next(polls, [older, tied]))
+    out = b.request_messages_auth_code(
+        AGENT,
+        target_origin=ORIGIN,
+        purpose="login",
+        max_age_seconds=105,
+        challenge_started_at=started,
+        wait_seconds=4,
+    )
+    assert out["provenance"]["message_id"] == "tied"
+
+    # 4. request_otp: disappearing newest consumed SMS must NOT fall back to older across polls.
+    b, sms, older, newer, _, _, _ = make_env()
+    polls = iter([[older, newer], [older], [older], [older]])
+    monkeypatch.setattr(sms, "recent", lambda *a, **kw: next(polls, [older]))
+    with pytest.raises(AuthCodeError) as err:
+        b.request_otp(AGENT, ORIGIN, "login", wait_seconds=4)
+    assert err.value.reason == "otp_consumed"
+    assert b.store.count("otp-consumed") == 1
+
+    # 5. request_otp: disappearing newest SMS + delayed fresh authorized email -> email wins, older SMS never issued.
+    b, sms, older, newer, _, _, _ = make_env()
+    mail = Inbox(b, {"channel": "email"})
+    sms_polls = iter([[older, newer], [older]])
+    mail_polls = iter([[], [mail.message]])
+    monkeypatch.setattr(sms, "recent", lambda *a, **kw: next(sms_polls, [older]))
+    monkeypatch.setattr(mail, "recent", lambda *a, **kw: next(mail_polls, [mail.message]))
+    out = b.request_otp(AGENT, ORIGIN, "login", wait_seconds=4)
+    assert out["provenance"]["source"] == "email"
+    assert b.store.count("otp-consumed") == 2
+    assert all(a["metadata"].get("message_id") != "older" for a in b.store.audits())

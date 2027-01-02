@@ -78,6 +78,49 @@ def _connect_local(peer: socket.socket) -> None:
     _verify_peer(peer)
 
 
+def _local_supports_stable_ax_replay(*, spawn: bool) -> bool:
+    if os.name == "nt":
+        return True
+    path = Path.home() / ".local/state/agent-autofill/broker.sock"
+    if not spawn:
+        try:
+            meta = path.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if (
+            not stat.S_ISSOCK(meta.st_mode)
+            or meta.st_mode & 0o077
+            or meta.st_uid != os.geteuid()
+        ):
+            return False
+    try:
+        peer = socket.socket(socket.AF_UNIX)
+    except OSError:
+        return False
+    with peer:
+        try:
+            if spawn:
+                _connect_local(peer)
+            else:
+                peer.settimeout(3)
+                try:
+                    peer.connect(str(path))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    return True
+                _verify_peer(peer)
+            peer.sendall(b"GET /v1/health HTTP/1.1\r\n\r\n")
+            response = http.client.HTTPResponse(peer)
+            response.begin()
+            if response.status != 200:
+                return False
+            health = json.loads(response.read())
+            return health.get("stable_ax_replay") is True
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError, BrokerError):
+            return False
+
+
 def _issue_local(
     origin: str, values: dict[str, Any], claim: Callable[[], None] | None
 ) -> dict[str, Any]:
@@ -123,6 +166,11 @@ class Handles:
         self.shared = shared
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[str, float, bytearray]] = {}
+
+    def supports_stable_ax_replay(self, *, delivery: str) -> bool:
+        if not self.shared:
+            return True
+        return _local_supports_stable_ax_replay(spawn=(delivery == "fmu"))
 
     def issue(
         self, target: str, values: dict[str, Any], *, claim: Callable[[], None] | None = None

@@ -483,7 +483,7 @@ def _cmd_messages_preflight(_parser: argparse.ArgumentParser, args: argparse.Nam
 
     path = default_database_path(None if args.db == "agent-autofill.sqlite3" else args.db)
     status = preflight(path, args.service, sys.stdin.read(4096))
-    print(json.dumps({"status": status}))
+    print(json.dumps({"live_delivery_verified": False, "status": status}, sort_keys=True))
     return 0 if status == "scoped_timestamp_observed" else 1
 
 

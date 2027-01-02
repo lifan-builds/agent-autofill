@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from pathlib import Path
 import re
 import unicodedata
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import getaddresses
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
@@ -42,6 +42,32 @@ _MESSAGES_OTP_ORIGIN_POLICIES = {"target-origin", "messages-read"}
 _ALIASES = json.loads(Path(__file__).with_name("otp_aliases.json").read_text(encoding="utf8"))
 _OTP_SENDER_DOMAINS = {k: set(v) for k, v in _ALIASES["sender_domains"].items()}
 _SMS_OTP_BRAND_ALIASES = {k: set(v) for k, v in _ALIASES["brands"].items()}
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _ax_clock_labels(received_at: datetime, now: datetime, max_age_seconds: int) -> set[str]:
+    window_secs = min(3600, max(300, max_age_seconds))
+    start_epoch = (int(received_at.timestamp()) - window_secs - 60) // 60 * 60
+    end_epoch = (int(max(received_at, now).timestamp()) + 120) // 60 * 60
+    labels: set[str] = set()
+    for ts in range(start_epoch, end_epoch + 1, 60):
+        local_dt = (_EPOCH_UTC + timedelta(seconds=ts)).astimezone()
+        hour24, minute = local_dt.hour, local_dt.minute
+        hour12 = hour24 % 12 or 12
+        meridiem = "AM" if hour24 < 12 else "PM"
+        labels.update(
+            (
+                f"{hour24:02d}:{minute:02d}",
+                f"{hour24}:{minute:02d}",
+                f"{hour12}:{minute:02d} {meridiem}",
+                f"{hour12}:{minute:02d}\u202f{meridiem}",
+                f"{hour12}:{minute:02d}\u00a0{meridiem}",
+                f"{hour12:02d}:{minute:02d} {meridiem}",
+                f"{hour12:02d}:{minute:02d}\u202f{meridiem}",
+                f"{hour12:02d}:{minute:02d}\u00a0{meridiem}",
+            )
+        )
+    return labels
 
 
 def _poll(wait_seconds: int) -> Iterator[int]:
@@ -801,6 +827,7 @@ class _OtpMixin:
                 mail = (account, self._ensure_email_source(account))
         if not sms and not mail:
             raise BrokerError("No unique OTP source. Specify recipient or credential.")
+        sms_floor: list[datetime | None] = [None]
         for _ in _poll(wait_seconds):
             stale_sms = None
             mismatch = None
@@ -811,8 +838,9 @@ class _OtpMixin:
                         otp_attempt("messages")
                         if self._resolve_messages_source(sms[0])[1] is not sms[1]:
                             raise BrokerError("Messages source changed during authentication")
-                        return self.request_messages_auth_code(
+                        return self._request_messages_auth_code(
                             agent_id, sms[0], target, purpose, wait_seconds=0, delivery=delivery,
+                            floor_state=sms_floor,
                         )
                     if channel == "email" and mail:
                         otp_attempt("email")
@@ -1120,6 +1148,37 @@ class _OtpMixin:
         challenge_started_at: str | None = None,
     ) -> dict[str, Any]:
         """Return one recent 2FA code from local macOS Messages without exposing text bodies."""
+        return self._request_messages_auth_code(
+            agent_id,
+            source_id=source_id,
+            target_origin=target_origin,
+            purpose=purpose,
+            max_age_seconds=max_age_seconds,
+            origin_policy=origin_policy,
+            conversation_scope=conversation_scope,
+            sender=sender,
+            wait_seconds=wait_seconds,
+            delivery=delivery,
+            challenge_started_at=challenge_started_at,
+            floor_state=[None],
+        )
+
+    def _request_messages_auth_code(
+        self,
+        agent_id: str,
+        source_id: str | None = None,
+        target_origin: str | None = None,
+        purpose: str | None = None,
+        max_age_seconds: int = 300,
+        origin_policy: str = "target-origin",
+        conversation_scope: str = "*",
+        sender: str | None = None,
+        wait_seconds: int = 15,
+        delivery: str = "direct",
+        challenge_started_at: str | None = None,
+        *,
+        floor_state: list[datetime | None],
+    ) -> dict[str, Any]:
 
         validate_delivery(delivery, target_origin, purpose)
         policy = _normalize_messages_otp_origin_policy(origin_policy)
@@ -1244,6 +1303,14 @@ class _OtpMixin:
                         "Messages sidebar timestamps cannot establish challenge freshness",
                         "Use a configured source with precise message timestamps",
                     )
+                if m.message_id.startswith("ax:") and not self.handles.supports_stable_ax_replay(
+                    delivery=delivery
+                ):
+                    raise AuthCodeError(
+                        "otp_timestamp_unavailable",
+                        "The running local broker does not support stable Messages sidebar replay protection",
+                        "Use a configured database Messages source or upgrade the local broker",
+                    )
                 if age > max_age_seconds or (started is not None and received_at < started):
                     stale = True
                     continue
@@ -1262,29 +1329,45 @@ class _OtpMixin:
                         "No recent Messages code matched the target service",
                         "Verify the SMS sender and target origin",
                     )
+                if floor_state[0] is not None:
+                    raise AuthCodeError(
+                        "otp_consumed",
+                        "Authentication code already consumed",
+                        "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
+                    )
                 raise AuthCodeError(
                     "otp_not_found",
                     "No authentication code was found in recent Messages",
                     "Check SMS delivery and Text Message Forwarding to this Mac",
                 )
 
-            newest_received_at = max(item[2] for item in candidates)
-            newest = [item for item in candidates if item[2] == newest_received_at]
+            batch_newest = max(item[2] for item in candidates)
+            floor = batch_newest if floor_state[0] is None else max(floor_state[0], batch_newest)
+            floor_state[0] = floor
+            newest = [item for item in candidates if item[2] == floor]
+            if not newest:
+                raise AuthCodeError(
+                    "otp_consumed",
+                    "Authentication code already consumed",
+                    "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
+                )
 
             def legacy_key(message_id: str) -> str:
                 return hashlib.sha256(f"messages\0{resolved_source_id}\0{message_id}".encode()).hexdigest()
 
-            def replay_keys(msg: TextMessage) -> set[str]:
+            def replay_keys(msg: TextMessage, received_at: datetime) -> set[str]:
                 keys = {legacy_key(msg.message_id)}
                 if msg.message_id.startswith("ax:"):
                     keys.add(self.store.ax_replay_key(resolved_source_id, msg.sender, msg.body))
                     for label in ("Now", "Just now", "Just Now", "now", "just now"):
                         keys.add(legacy_key(_ax_row_id(msg.sender, label, msg.body)))
+                    for label in _ax_clock_labels(received_at, now, max_age_seconds):
+                        keys.add(legacy_key(_ax_row_id(msg.sender, label, msg.body)))
                 return keys
 
             fresh: list[tuple[TextMessage, str, set[str]]] = []
-            for msg, cand_code, _ in newest:
-                cand_keys = replay_keys(msg)
+            for msg, cand_code, cand_received_at in newest:
+                cand_keys = replay_keys(msg, cand_received_at)
                 present = self.store.sms_consumed_count(cand_keys)
                 if present > 0:
                     if present < len(cand_keys):

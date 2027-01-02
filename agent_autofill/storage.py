@@ -1273,6 +1273,60 @@ class KeyringProvider(KeyProvider):
                 self._persist_vault(updated)
 
 
+def _sqlite_file_fingerprint(path: Path) -> tuple[int, int, int]:
+    info = path.stat()
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _is_closed_wal_sqlite(path: Path) -> bool:
+    """Return True only when a SQLite file uses WAL mode and has no -wal/-shm sidecars."""
+    if Path(f"{path}-wal").exists() or Path(f"{path}-shm").exists():
+        return False
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(20)
+    except OSError:
+        return False
+    return (
+        len(header) >= 20
+        and header[:16] == b"SQLite format 3\x00"
+        and header[18:20] == b"\x02\x02"
+    )
+
+
+def sqlite_immutable_snapshot_stale(path: Path, before: tuple[int, int, int]) -> bool:
+    """Detect whether a closed WAL database gained sidecars or mutated during an immutable read."""
+    if Path(f"{path}-wal").exists() or Path(f"{path}-shm").exists():
+        return True
+    try:
+        return _sqlite_file_fingerprint(path) != before
+    except OSError:
+        return True
+
+
+def open_sqlite_readonly(
+    path: Path, *, timeout: float = 10.0, allow_immutable: bool = True
+) -> tuple[sqlite3.Connection, tuple[int, int, int] | None]:
+    """Open SQLite read-only without creating -wal/-shm sidecars on closed WAL files.
+
+    Active WAL databases (where -wal or -shm already exists) open with plain mode=ro
+    so committed uncheckpointed WAL frames remain visible.
+    """
+    use_immutable = allow_immutable and _is_closed_wal_sqlite(path)
+    before = _sqlite_file_fingerprint(path) if use_immutable else None
+    uri = f"{path.as_uri()}?mode=ro&immutable=1" if use_immutable else f"{path.as_uri()}?mode=ro"
+    db = sqlite3.connect(uri, uri=True, timeout=timeout)
+    try:
+        db.execute("pragma query_only=on")
+    except Exception:
+        db.close()
+        raise
+    if before is not None and sqlite_immutable_snapshot_stale(path, before):
+        db.close()
+        return open_sqlite_readonly(path, timeout=timeout, allow_immutable=False)
+    return db, before
+
+
 class Store:
     """SQLite store with application-level authenticated encryption for values.
 
@@ -1296,6 +1350,7 @@ class Store:
                 _tighten_existing_private_file(Path(f"{db_path}{suffix}"))
         self._path = Path(db_path).absolute() if db_path != ":memory:" else None
         self._identity = self._path.stat() if self._path else None
+        self._ro_immutable_before: tuple[int, int, int] | None = None
         self.db = sqlite3.connect(db_path, timeout=10, check_same_thread=False)
         try:
             self.db.execute("pragma busy_timeout=10000")
@@ -1372,7 +1427,9 @@ class Store:
             raise
 
     @classmethod
-    def open_readonly(cls, path: Path, key: bytes) -> "Store":
+    def open_readonly(
+        cls, path: Path, key: bytes, *, allow_immutable: bool = True
+    ) -> "Store":
         """Open existing state without setup, permission repair or legacy cleanup."""
         path = Path(path).expanduser().absolute()
         for file in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
@@ -1390,11 +1447,12 @@ class Store:
         store._path = path
         store._identity = path.stat()
         store._init_cipher(key)
-        store.db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=10)
+        store.db, store._ro_immutable_before = open_sqlite_readonly(
+            path, timeout=10.0, allow_immutable=allow_immutable
+        )
         try:
             store.db.row_factory = sqlite3.Row
             store.db.execute("pragma busy_timeout=10000")
-            store.db.execute("pragma query_only=on")
         except Exception:
             store.db.close()
             raise
@@ -1531,13 +1589,17 @@ class Store:
         ordered = sorted(keys)
         if not ordered:
             return 0
-        placeholders = ",".join("?" for _ in ordered)
-        return int(
-            self.db.execute(
-                f"select count(*) from kv where namespace='otp-consumed' and key in ({placeholders})",
-                ordered,
-            ).fetchone()[0]
-        )
+        present = 0
+        for idx in range(0, len(ordered), 400):
+            chunk = ordered[idx : idx + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            present += int(
+                self.db.execute(
+                    f"select count(*) from kv where namespace='otp-consumed' and key in ({placeholders})",
+                    chunk,
+                ).fetchone()[0]
+            )
+        return present
 
     def claim_sms(self, keys: set[str], value: Any) -> bool:
         """Publish all replay aliases atomically, even when upgrading a prior claim.
@@ -1546,14 +1608,19 @@ class Store:
         contending on the same locator participates in the same uniqueness check.
         """
         ordered = sorted(keys)
-        rows = ",".join("('otp-consumed',?,?)" for _ in ordered)
-        params = [part for key in ordered for part in (key, self._seal(value))]
+        if not ordered:
+            return False
+        sealed = [(key, self._seal(value)) for key in ordered]
         with self.db:
-            inserted = self.db.execute(
-                f"insert into kv(namespace,key,value) values {rows} "
-                "on conflict(namespace,key) do nothing",
-                params,
-            ).rowcount
+            self.db.execute("begin immediate")
+            inserted = sum(
+                self.db.execute(
+                    "insert into kv(namespace,key,value) values('otp-consumed',?,?) "
+                    "on conflict(namespace,key) do nothing",
+                    pair,
+                ).rowcount
+                for pair in sealed
+            )
         return inserted == len(ordered)
 
     def put_if_absent(self, namespace: str, key: str, value: Any) -> bool:

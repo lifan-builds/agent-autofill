@@ -60,19 +60,23 @@ b.request_messages_auth_code("service:fixture", target_origin="https://care.test
     );
     let mut b = Broker::new(Store::open_with_key(&db, &[b'x'; 32]).unwrap()).unwrap();
     b.enable_trusted_local("service:fixture").unwrap();
-    let snapshot = format!(
-        "@a3 statictext \"Care, Pinned, Care verification code is {}, Just now\"",
-        "71".repeat(3)
-    );
-    b.set_memory_texts(
-        agent_autofill_rs::messages_adapter::parse_ax_messages_snapshot(&snapshot, None),
-    );
+    let now_local = chrono::Local::now();
+    let hhmm = now_local.format("%H:%M").to_string();
     let args = json!({"target_origin":"https://care.test","purpose":"login","wait_seconds":0});
-    assert!(matches!(
-        b.request_messages_auth_code("service:fixture", args.as_object().unwrap()),
-        Err(agent_autofill_rs::error::BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
-    ));
-    assert_eq!(b.store().count("otp-consumed").unwrap(), 6);
+    for label in ["Just now", hhmm.as_str()] {
+        let snapshot = format!(
+            "@a3 statictext \"Care, Pinned, Care verification code is {}, {label}\"",
+            "71".repeat(3)
+        );
+        b.set_memory_texts(
+            agent_autofill_rs::messages_adapter::parse_ax_messages_snapshot(&snapshot, Some(now_local)),
+        );
+        assert!(matches!(
+            b.request_messages_auth_code("service:fixture", args.as_object().unwrap()),
+            Err(agent_autofill_rs::error::BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
+        ));
+    }
+    assert!(b.store().count("otp-consumed").unwrap() > 6);
 }
 
 #[test]
@@ -97,24 +101,30 @@ fn rust_ax_claim_blocks_python_after_relabel_and_reopen() {
                 .unwrap()["handle"]
                 .is_string()
         );
-        assert_eq!(b.store().count("otp-consumed").unwrap(), 6);
+        assert!(b.store().count("otp-consumed").unwrap() > 6);
     }
     run_python(
         r#"
 import sys
+from datetime import datetime
 from agent_autofill.storage import Store
 from agent_autofill.service import Broker, AuthCodeError
 from agent_autofill.messages_adapter import parse_ax_messages_snapshot
 b = Broker(Store(sys.argv[1], key=b"x"*32))
-b.texts = parse_ax_messages_snapshot('@a3 statictext "Care, Pinned, Care verification code is ' + "71"*3 + ', Just now"')
-try:
-    b.request_messages_auth_code("service:fixture", target_origin="https://care.test",
-                                 purpose="login", wait_seconds=0, delivery="fmu")
-except AuthCodeError as err:
-    assert err.reason == "otp_consumed", err.reason
-else:
-    raise AssertionError("expected otp_consumed")
-assert b.store.count("otp-consumed") == 6
+now_local = datetime.now().astimezone()
+for label in ("Just now", now_local.strftime("%H:%M")):
+    b.texts = parse_ax_messages_snapshot(
+        '@a3 statictext "Care, Pinned, Care verification code is ' + "71"*3 + f', {label}"',
+        now=now_local,
+    )
+    try:
+        b.request_messages_auth_code("service:fixture", target_origin="https://care.test",
+                                     purpose="login", wait_seconds=0, delivery="fmu")
+    except AuthCodeError as err:
+        assert err.reason == "otp_consumed", err.reason
+    else:
+        raise AssertionError(f"expected otp_consumed for {label}")
+assert b.store.count("otp-consumed") > 6
 "#,
         &[db.to_str().unwrap()],
     );

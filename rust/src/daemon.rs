@@ -213,6 +213,27 @@ fn serve_session(
     }
 }
 
+pub(crate) fn supports_stable_ax_replay(spawn: bool) -> io::Result<bool> {
+    let mut stream = if spawn {
+        ensure()?
+    } else {
+        let Some(stream) = connect()? else {
+            return Ok(true);
+        };
+        stream
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.write_all(b"GET /v1/health HTTP/1.1\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let (header, data) = response.split_once("\r\n\r\n").ok_or_else(invalid)?;
+    if !header.starts_with("HTTP/1.1 200 ") {
+        return Ok(false);
+    }
+    let health: Value = serde_json::from_str(data).map_err(|_| invalid())?;
+    Ok(health["stable_ax_replay"] == true)
+}
+
 pub(crate) fn forward(
     mut stream: UnixStream,
     origin: &str,
@@ -293,7 +314,19 @@ fn serve_peer(stream: UnixStream, runtime: &Runtime) -> io::Result<()> {
         .or_else(|| first.trim().strip_suffix(" HTTP/1.0"))
         .ok_or_else(invalid)?;
     if route == "GET /v1/health" {
-        return http(reader.get_mut(),"200 OK",json!({"status":"ok","pid":std::process::id(),"build":runtime.build,"version":mcp::PACKAGE_VERSION}).to_string().as_bytes());
+        return http(
+            reader.get_mut(),
+            "200 OK",
+            json!({
+                "status": "ok",
+                "pid": std::process::id(),
+                "build": runtime.build,
+                "version": mcp::PACKAGE_VERSION,
+                "stable_ax_replay": true
+            })
+            .to_string()
+            .as_bytes(),
+        );
     }
     let len = length.filter(|n| *n <= 1024 * 1024).ok_or_else(invalid)?;
     let mut bytes = Zeroizing::new(vec![0u8; len]);

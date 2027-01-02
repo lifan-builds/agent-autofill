@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import TextMessage
+from .storage import open_sqlite_readonly, sqlite_immutable_snapshot_stale
 
 _APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=UTC)
 _APPLE_NANO_THRESHOLD = 1_000_000_000_000
@@ -722,7 +723,9 @@ class MacMessagesAdapter:
 
     # -- Optional read-only chat.db SQLite backend -----------------------------
 
-    def _open_readonly(self) -> sqlite3.Connection:
+    def _open_readonly_checked(
+        self, *, allow_immutable: bool = True
+    ) -> tuple[sqlite3.Connection, Path, tuple[int, int, int] | None]:
         try:
             exists = self.database.exists()
         except (PermissionError, OSError) as exc:
@@ -734,25 +737,33 @@ class MacMessagesAdapter:
                 next_action=_DB_NOT_FOUND_NEXT_ACTION,
             )
         try:
-            uri = f"{self.database.expanduser().resolve().as_uri()}?mode=ro"
-            db = sqlite3.connect(uri, uri=True, timeout=5.0)
-            db.execute("PRAGMA query_only = ON")
-            return db
+            resolved = self.database.expanduser().resolve()
+            db, before = open_sqlite_readonly(
+                resolved, timeout=5.0, allow_immutable=allow_immutable
+            )
+            return db, resolved, before
         except (PermissionError, sqlite3.Error, OSError) as exc:
             raise _translate_db_error(exc) from exc
+
+    def _open_readonly(self, *, allow_immutable: bool = True) -> sqlite3.Connection:
+        db, _, _ = self._open_readonly_checked(allow_immutable=allow_immutable)
+        return db
 
     def _db(self) -> sqlite3.Connection:
         return self._open_readonly()
 
     def _db_check_connection(self) -> dict[str, str]:
-        db = self._open_readonly()
-        try:
-            db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            return {"status": "ready", "backend": "db"}
-        except (PermissionError, sqlite3.Error, OSError) as exc:
-            raise _translate_db_error(exc) from exc
-        finally:
-            db.close()
+        for allow_immutable in (True, False):
+            db, resolved, before = self._open_readonly_checked(allow_immutable=allow_immutable)
+            try:
+                db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            except (PermissionError, sqlite3.Error, OSError) as exc:
+                raise _translate_db_error(exc) from exc
+            finally:
+                db.close()
+            if before is None or not sqlite_immutable_snapshot_stale(resolved, before):
+                return {"status": "ready", "backend": "db"}
+        return {"status": "ready", "backend": "db"}
 
     def _dispatch(self, ax_fn, db_fn):
         if self.backend == "ax":

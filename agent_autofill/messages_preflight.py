@@ -20,8 +20,16 @@ from .messages_adapter import (
     MacMessagesAdapter,
     MessagesUnavailable,
 )
+from .models import Grant
 from .service import Broker
-from .service_scope import BrokerError, _normal_text, _normalize_origin
+from .service_otp import _messages_otp_matches_target
+from .service_scope import (
+    AuthorizationError,
+    BrokerError,
+    _normal_text,
+    _normalize_origin,
+    _origin_matches,
+)
 from .storage import (
     _MACOS_SECURITY_BIN,
     CredentialStoreError,
@@ -30,6 +38,27 @@ from .storage import (
     _macos_default_keychain_status,
     _MacOsSecurityKeychain,
     macos_keychain_non_interactive,
+    sqlite_immutable_snapshot_stale,
+)
+
+_AUTH_PURPOSES = frozenset(
+    {
+        "login",
+        "signin",
+        "sign-in",
+        "sign_in",
+        "signup",
+        "sign-up",
+        "sign_up",
+        "verify",
+        "verification",
+        "mfa",
+        "2fa",
+        "otp",
+        "auth",
+        "authentication",
+        "recovery",
+    }
 )
 
 
@@ -59,30 +88,98 @@ def _existing_pair(
         )
 
 
-def _timing(adapter: MacMessagesAdapter, sender: str, scope: str) -> str:
+def _verify_target_binding(
+    broker: Broker,
+    agent: str,
+    source: str,
+    conversation_scope: str,
+    sender: str,
+    target: str,
+    purpose: str,
+) -> str | None:
+    """Require explicit target-origin and purpose binding beyond broad trusted-local read access."""
+    for row in broker.store.db.execute(
+        "select value from kv where namespace='grant'"
+    ).fetchall():
+        grant_data = broker.store._open(row["value"])
+        if (
+            grant_data["agent_id"] == agent
+            and grant_data["operation"] == "messages.otp"
+            and grant_data["resource_scope"] in ("*", source, conversation_scope)
+            and grant_data["target_origin"] is not None
+            and _origin_matches(grant_data["target_origin"], target)
+            and grant_data["purpose"] == purpose
+            and Grant(**grant_data).active()
+        ):
+            return None
+
+    matches = broker.match_credentials(target, limit=100)
+    if matches:
+        for item in matches:
+            cred = broker.store.get("credential", item["credential_id"]) or {}
+            purposes = list(cred.get("allowed_purposes") or [])
+            if purposes:
+                if purpose in purposes:
+                    return None
+            elif purpose.casefold() in _AUTH_PURPOSES:
+                return None
+        return "purpose_unverified"
+
+    brands = broker._learned(target, "brands")
+    if not _messages_otp_matches_target(sender, "", target, brands):
+        return "origin_unverified"
+    if purpose.casefold() not in _AUTH_PURPOSES:
+        return "purpose_unverified"
+    return None
+
+
+def _timing(
+    adapter: MacMessagesAdapter, sender: str, scope: str, max_age_seconds: int
+) -> str:
     if adapter.backend != "db":
         return "otp_timestamp_unavailable"
-    try:
-        with closing(adapter._open_readonly()) as db:
-            cols, message_cols, _ = adapter._select_clause(db)
-            joins = """from message m join handle h on h.ROWID=m.handle_id
-                       join chat_message_join cmj on cmj.message_id=m.ROWID
-                       join chat c on c.ROWID=cmj.chat_id"""
-            # Compile the retrieval projection without fetching any contents.
-            db.execute(f"select {cols} {joins} limit 0")
-            incoming = "coalesce(m.is_from_me,0)=0 and " if "is_from_me" in message_cols else ""
-            reactions = (
-                "and coalesce(m.associated_message_type,0)=0"
-                if "associated_message_type" in message_cols
-                else ""
+    row = None
+    for allow_immutable in (True, False):
+        try:
+            db, resolved, before = adapter._open_readonly_checked(
+                allow_immutable=allow_immutable
             )
-            row = db.execute(
-                f"""select m.date {joins} where {incoming}h.id=? and c.guid=?
-                    {reactions} order by m.ROWID desc limit 1""",
-                (sender, scope),
-            ).fetchone()
-    except (MessagesUnavailable, sqlite3.Error):
-        return "source_unavailable"
+            with closing(db):
+                cols, message_cols, _ = adapter._select_clause(db)
+                joins = """from message m join handle h on h.ROWID=m.handle_id
+                           join chat_message_join cmj on cmj.message_id=m.ROWID
+                           join chat c on c.ROWID=cmj.chat_id"""
+                # Compile the retrieval projection without fetching any contents.
+                db.execute(f"select {cols} {joins} limit 0")
+                body_checks: list[str] = []
+                if "text" in message_cols:
+                    body_checks.append("(m.text is not null and length(trim(m.text)) > 0)")
+                if "attributedBody" in message_cols:
+                    body_checks.append(
+                        "(m.attributedBody is not null and length(m.attributedBody) > 0)"
+                    )
+                if not body_checks:
+                    return "source_unavailable"
+                body_present = f"and ({' or '.join(body_checks)})"
+                incoming = (
+                    "coalesce(m.is_from_me,0)=0 and "
+                    if "is_from_me" in message_cols
+                    else ""
+                )
+                reactions = (
+                    "and coalesce(m.associated_message_type,0)=0"
+                    if "associated_message_type" in message_cols
+                    else ""
+                )
+                row = db.execute(
+                    f"""select m.date {joins} where {incoming}h.id=? and c.guid=?
+                        {reactions} {body_present} order by m.ROWID desc limit 1""",
+                    (sender, scope),
+                ).fetchone()
+        except (MessagesUnavailable, sqlite3.Error):
+            return "source_unavailable"
+        if before is None or not sqlite_immutable_snapshot_stale(resolved, before):
+            break
     if row is None:
         return "scope_unverified"
     raw = row[0]
@@ -92,25 +189,39 @@ def _timing(adapter: MacMessagesAdapter, sender: str, scope: str) -> str:
     if not stamp:
         return "precision_unverified"
     observed = datetime.fromisoformat(stamp)
-    if not (_APPLE_EPOCH < observed <= datetime.now(UTC)):
+    now = datetime.now(UTC)
+    if not (_APPLE_EPOCH < observed <= now):
         return "precision_unverified"
+    if (now - observed).total_seconds() > max_age_seconds:
+        return "timestamp_stale"
     return "scoped_timestamp_observed"
 
 
 def preflight(
     path: Path, service: str, request: str, *, key_provider: Any | None = None
 ) -> str:
-    fields = {"source_id", "target_origin", "purpose", "sender", "conversation_scope"}
+    required_fields = {"source_id", "target_origin", "purpose", "sender", "conversation_scope"}
+    optional_fields = {"max_age_seconds"}
     try:
         service = normalize_service_name(service)
         scope = json.loads(request)
-        if not isinstance(scope, dict) or scope.keys() != fields:
-            return "invalid_scope"
-        if any(
-            not isinstance(v, str) or _normal_text(v, k) != v or "*" in v
-            for k, v in scope.items()
+        if (
+            not isinstance(scope, dict)
+            or not required_fields.issubset(scope.keys())
+            or not (scope.keys() <= (required_fields | optional_fields))
         ):
             return "invalid_scope"
+        if any(
+            not isinstance(scope[k], str) or _normal_text(scope[k], k) != scope[k] or "*" in scope[k]
+            for k in required_fields
+        ):
+            return "invalid_scope"
+        max_age_seconds = 3600
+        if "max_age_seconds" in scope:
+            raw_age = scope["max_age_seconds"]
+            if type(raw_age) is not int or not (1 <= raw_age <= 3600):
+                return "invalid_scope"
+            max_age_seconds = raw_age
         target = _normalize_origin(scope["target_origin"])
         if target != scope["target_origin"] or not target.startswith("https://"):
             return "invalid_scope"
@@ -126,20 +237,44 @@ def preflight(
 
     agent = f"service:{service}"
     source = scope["source_id"]
-    try:
-        store = Store.open_readonly(path, key)
-        with closing(store.db):
-            store.db.execute("begin")
-            broker = Broker(store, emit_star_hint=False)
-            if not broker.authenticate_agent(agent, token.decode()) or not broker._is_trusted_local(agent):
-                return "pairing_unavailable"
-            broker._authorized(agent, "messages.otp", source, target, scope["purpose"])
-            config = store.get("connection", source)
-            if not config or config.get("kind") != "messages" or config.get("source_id", source) != source:
-                return "source_unavailable"
-            if config.get("backend") != "db":
-                return "otp_timestamp_unavailable"
-            adapter = MacMessagesAdapter(config.get("database"), backend="db")
-    except (BrokerError, OSError, sqlite3.Error, ValueError, TypeError):
-        return "binding_unavailable"
-    return _timing(adapter, scope["sender"], scope["conversation_scope"])
+    conversation_scope = scope["conversation_scope"]
+    sender = scope["sender"]
+    purpose = scope["purpose"]
+    adapter: MacMessagesAdapter | None = None
+    for allow_immutable in (True, False):
+        try:
+            store = Store.open_readonly(path, key, allow_immutable=allow_immutable)
+            with closing(store.db):
+                store.db.execute("begin")
+                broker = Broker(store, emit_star_hint=False)
+                if not broker.authenticate_agent(agent, token.decode()):
+                    return "pairing_unavailable"
+                try:
+                    broker._authorized(agent, "messages.otp", source, target, purpose)
+                except AuthorizationError:
+                    broker._authorized(
+                        agent, "messages.otp", conversation_scope, target, purpose
+                    )
+                binding_err = _verify_target_binding(
+                    broker, agent, source, conversation_scope, sender, target, purpose
+                )
+                if binding_err is not None:
+                    return binding_err
+                config = store.get("connection", source)
+                if (
+                    not config
+                    or config.get("kind") != "messages"
+                    or config.get("source_id", source) != source
+                ):
+                    return "source_unavailable"
+                if config.get("backend") != "db":
+                    return "otp_timestamp_unavailable"
+                adapter = MacMessagesAdapter(config.get("database"), backend="db")
+            before = store._ro_immutable_before
+            if before is None or store._path is None or not sqlite_immutable_snapshot_stale(store._path, before):
+                break
+        except (BrokerError, OSError, sqlite3.Error, ValueError, TypeError):
+            return "binding_unavailable"
+    if adapter is None:
+        return "source_unavailable"
+    return _timing(adapter, sender, conversation_scope, max_age_seconds)
