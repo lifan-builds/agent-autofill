@@ -40,6 +40,8 @@ fn run_python(script: &str, args: &[&str]) -> String {
 
 #[test]
 fn python_ax_claim_blocks_rust_after_relabel_and_reopen() {
+    use chrono::Timelike;
+
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("fixture.db");
     run_python(
@@ -55,6 +57,7 @@ b.add_source("messages", "messages", "Fixture")
 b.texts = parse_ax_messages_snapshot('@a1 statictext "Care, Care verification code is ' + "71"*3 + ', Now"')
 b.request_messages_auth_code("service:fixture", target_origin="https://care.test",
                              purpose="login", wait_seconds=0, delivery="fmu")
+assert b.store.count("otp-consumed") == 6
 "#,
         &[db.to_str().unwrap()],
     );
@@ -62,8 +65,12 @@ b.request_messages_auth_code("service:fixture", target_origin="https://care.test
     b.enable_trusted_local("service:fixture").unwrap();
     let now_local = chrono::Local::now();
     let hhmm = now_local.format("%H:%M").to_string();
+    let hour12 = if now_local.hour() % 12 == 0 { 12 } else { now_local.hour() % 12 };
+    let mer = if now_local.hour() < 12 { "am" } else { "pm" };
+    let lower12 = format!("{hour12}:{:02} {mer}", now_local.minute());
+    let multi12 = format!("{hour12}:{:02}  {}", now_local.minute(), mer.to_uppercase());
     let args = json!({"target_origin":"https://care.test","purpose":"login","wait_seconds":0});
-    for label in ["Just now", hhmm.as_str()] {
+    for label in ["Just now", hhmm.as_str(), lower12.as_str(), multi12.as_str()] {
         let snapshot = format!(
             "@a3 statictext \"Care, Pinned, Care verification code is {}, {label}\"",
             "71".repeat(3)
@@ -76,7 +83,19 @@ b.request_messages_auth_code("service:fixture", target_origin="https://care.test
             Err(agent_autofill_rs::error::BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
         ));
     }
-    assert!(b.store().count("otp-consumed").unwrap() > 6);
+    assert_eq!(b.store().count("otp-consumed").unwrap(), 9);
+    // Subsequent fresh AX code from the same sender still succeeds across runtimes.
+    let fresh_snap = format!(
+        "@a4 statictext \"Care, Care verification code is {}, Now\"",
+        "78".repeat(3)
+    );
+    b.set_memory_texts(
+        agent_autofill_rs::messages_adapter::parse_ax_messages_snapshot(&fresh_snap, Some(now_local)),
+    );
+    assert!(
+        b.request_messages_auth_code("service:fixture", args.as_object().unwrap())
+            .is_ok()
+    );
 }
 
 #[test]
@@ -101,7 +120,7 @@ fn rust_ax_claim_blocks_python_after_relabel_and_reopen() {
                 .unwrap()["handle"]
                 .is_string()
         );
-        assert!(b.store().count("otp-consumed").unwrap() > 6);
+        assert_eq!(b.store().count("otp-consumed").unwrap(), 6);
     }
     run_python(
         r#"
@@ -112,7 +131,9 @@ from agent_autofill.service import Broker, AuthCodeError
 from agent_autofill.messages_adapter import parse_ax_messages_snapshot
 b = Broker(Store(sys.argv[1], key=b"x"*32))
 now_local = datetime.now().astimezone()
-for label in ("Just now", now_local.strftime("%H:%M")):
+h12 = now_local.hour % 12 or 12
+mer = "am" if now_local.hour < 12 else "pm"
+for label in ("Just now", now_local.strftime("%H:%M"), f"{h12}:{now_local.minute:02d} {mer}", f"{h12}:{now_local.minute:02d}  {mer.upper()}"):
     b.texts = parse_ax_messages_snapshot(
         '@a3 statictext "Care, Pinned, Care verification code is ' + "71"*3 + f', {label}"',
         now=now_local,
@@ -124,7 +145,14 @@ for label in ("Just now", now_local.strftime("%H:%M")):
         assert err.reason == "otp_consumed", err.reason
     else:
         raise AssertionError(f"expected otp_consumed for {label}")
-assert b.store.count("otp-consumed") > 6
+assert b.store.count("otp-consumed") == 9
+b.texts = parse_ax_messages_snapshot(
+    '@a4 statictext "Care, Care verification code is ' + "78"*3 + ', Now"',
+    now=now_local,
+)
+out = b.request_messages_auth_code("service:fixture", target_origin="https://care.test",
+                                   purpose="login", wait_seconds=0, delivery="fmu")
+assert out["handle"].startswith("afh_v1_")
 "#,
         &[db.to_str().unwrap()],
     );

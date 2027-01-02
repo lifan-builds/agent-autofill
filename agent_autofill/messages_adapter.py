@@ -752,17 +752,23 @@ class MacMessagesAdapter:
     def _db(self) -> sqlite3.Connection:
         return self._open_readonly()
 
-    def _db_check_connection(self) -> dict[str, str]:
+    def _run_db_query(self, query_fn):
         for allow_immutable in (True, False):
-            db, resolved, before = self._open_readonly_checked(allow_immutable=allow_immutable)
+            db, resolved, before = self._open_readonly_checked(
+                allow_immutable=allow_immutable
+            )
             try:
-                db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                result = query_fn(db)
             except (PermissionError, sqlite3.Error, OSError) as exc:
                 raise _translate_db_error(exc) from exc
             finally:
                 db.close()
             if before is None or not sqlite_immutable_snapshot_stale(resolved, before):
-                return {"status": "ready", "backend": "db"}
+                return result
+        return result
+
+    def _db_check_connection(self) -> dict[str, str]:
+        self._run_db_query(lambda db: db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone())
         return {"status": "ready", "backend": "db"}
 
     def _dispatch(self, ax_fn, db_fn):
@@ -980,8 +986,7 @@ class MacMessagesAdapter:
         sender: str | None = None,
         limit: int = 100,
     ) -> list[TextMessage]:
-        db = self._db()
-        try:
+        def query(db: sqlite3.Connection) -> list[TextMessage]:
             cols, msg_cols, _ = self._select_clause(db)
             cutoff = datetime.now(UTC) - timedelta(seconds=max(1, int(max_age_seconds)))
             cutoff_ns, cutoff_sec = self._apple_timestamp_cutoffs(cutoff)
@@ -1025,10 +1030,8 @@ class MacMessagesAdapter:
                     if len(matches) >= bounded:
                         break
             return matches
-        except (PermissionError, sqlite3.Error, OSError) as exc:
-            raise _translate_db_error(exc) from exc
-        finally:
-            db.close()
+
+        return self._run_db_query(query)
 
     def recent(
         self,
@@ -1061,8 +1064,7 @@ class MacMessagesAdapter:
     def _db_search(
         self, query: str, conversation_scope: str = "*", limit: int = 20
     ) -> list[TextMessage]:
-        db = self._db()
-        try:
+        def run(db: sqlite3.Connection) -> list[TextMessage]:
             cols, msg_cols, _ = self._select_clause(db)
             has_attr = "attributedBody" in msg_cols
             if not has_attr:
@@ -1098,10 +1100,8 @@ class MacMessagesAdapter:
                     if len(matches) >= limit:
                         break
             return matches
-        except (PermissionError, sqlite3.Error, OSError) as exc:
-            raise _translate_db_error(exc) from exc
-        finally:
-            db.close()
+
+        return self._run_db_query(run)
 
     def search(
         self, query: str, conversation_scope: str = "*", limit: int = 20
@@ -1122,8 +1122,8 @@ class MacMessagesAdapter:
             row_id = int(message_id)
         except (TypeError, ValueError):
             raise KeyError(message_id) from None
-        db = self._db()
-        try:
+
+        def run(db: sqlite3.Connection) -> TextMessage | None:
             cols, _, _ = self._select_clause(db)
             row = db.execute(
                 f"""select {cols}
@@ -1132,13 +1132,12 @@ class MacMessagesAdapter:
                 left join chat c on c.ROWID=cmj.chat_id where m.ROWID=? limit 1""",
                 (row_id,),
             ).fetchone()
-            if row is None:
-                raise KeyError(message_id)
-            return self._row(row)
-        except (PermissionError, sqlite3.Error, OSError) as exc:
-            raise _translate_db_error(exc) from exc
-        finally:
-            db.close()
+            return None if row is None else self._row(row)
+
+        msg = self._run_db_query(run)
+        if msg is None:
+            raise KeyError(message_id)
+        return msg
 
     def get(self, message_id: str) -> TextMessage:
         if (
@@ -1169,9 +1168,8 @@ class MacMessagesAdapter:
         return conversations
 
     def _db_list_conversations(self) -> list[dict]:
-        db = self._db()
-        try:
-            return [
+        return self._run_db_query(
+            lambda db: [
                 {
                     "conversation_id": row[0] or f"chat:{row[1]}",
                     "title": row[2] or "",
@@ -1181,10 +1179,7 @@ class MacMessagesAdapter:
                     "select c.guid,c.ROWID,c.display_name from chat c order by c.ROWID"
                 )
             ]
-        except (PermissionError, sqlite3.Error, OSError) as exc:
-            raise _translate_db_error(exc) from exc
-        finally:
-            db.close()
+        )
 
     def list_conversations(self) -> list[dict]:
         return self._dispatch(

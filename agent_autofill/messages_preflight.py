@@ -241,40 +241,50 @@ def preflight(
     sender = scope["sender"]
     purpose = scope["purpose"]
     adapter: MacMessagesAdapter | None = None
+    failure: str | None = None
     for allow_immutable in (True, False):
+        adapter = None
+        failure = None
         try:
             store = Store.open_readonly(path, key, allow_immutable=allow_immutable)
             with closing(store.db):
                 store.db.execute("begin")
                 broker = Broker(store, emit_star_hint=False)
                 if not broker.authenticate_agent(agent, token.decode()):
-                    return "pairing_unavailable"
-                try:
-                    broker._authorized(agent, "messages.otp", source, target, purpose)
-                except AuthorizationError:
-                    broker._authorized(
-                        agent, "messages.otp", conversation_scope, target, purpose
+                    failure = "pairing_unavailable"
+                else:
+                    try:
+                        broker._authorized(agent, "messages.otp", source, target, purpose)
+                    except AuthorizationError:
+                        broker._authorized(
+                            agent, "messages.otp", conversation_scope, target, purpose
+                        )
+                    binding_err = _verify_target_binding(
+                        broker, agent, source, conversation_scope, sender, target, purpose
                     )
-                binding_err = _verify_target_binding(
-                    broker, agent, source, conversation_scope, sender, target, purpose
-                )
-                if binding_err is not None:
-                    return binding_err
-                config = store.get("connection", source)
-                if (
-                    not config
-                    or config.get("kind") != "messages"
-                    or config.get("source_id", source) != source
-                ):
-                    return "source_unavailable"
-                if config.get("backend") != "db":
-                    return "otp_timestamp_unavailable"
-                adapter = MacMessagesAdapter(config.get("database"), backend="db")
+                    if binding_err is not None:
+                        failure = binding_err
+                    else:
+                        config = store.get("connection", source)
+                        if (
+                            not config
+                            or config.get("kind") != "messages"
+                            or config.get("source_id", source) != source
+                        ):
+                            failure = "source_unavailable"
+                        elif config.get("backend") != "db":
+                            failure = "otp_timestamp_unavailable"
+                        else:
+                            adapter = MacMessagesAdapter(config.get("database"), backend="db")
             before = store._ro_immutable_before
             if before is None or store._path is None or not sqlite_immutable_snapshot_stale(store._path, before):
                 break
         except (BrokerError, OSError, sqlite3.Error, ValueError, TypeError):
-            return "binding_unavailable"
+            failure = "binding_unavailable"
+            if not allow_immutable:
+                break
+    if failure is not None:
+        return failure
     if adapter is None:
         return "source_unavailable"
     return _timing(adapter, sender, conversation_scope, max_age_seconds)

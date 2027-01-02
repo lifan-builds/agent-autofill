@@ -4,7 +4,7 @@
 //! Email, macOS Messages, verification-link, and OTP extraction & broker tool methods
 //! matching Python `agent_autofill/service_otp.py`.
 
-use chrono::{DateTime, Local, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use fancy_regex::Regex as FancyRegex;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -27,37 +27,7 @@ use crate::scope::{
     bounded_limit, normal_text, normalize_origin_str, now_iso, origin_hostname, origin_matches,
     parse_iso_datetime, registrable_domain,
 };
-
-fn ax_clock_labels(
-    received_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-    max_age_seconds: i64,
-) -> Vec<String> {
-    let window_secs = max_age_seconds.clamp(300, 3600);
-    let start_epoch = (received_at.timestamp() - window_secs - 60).div_euclid(60) * 60;
-    let end_epoch = (received_at.max(now).timestamp() + 120).div_euclid(60) * 60;
-    let mut labels = Vec::new();
-    let mut ts = start_epoch;
-    while ts <= end_epoch {
-        if let Some(utc_dt) = DateTime::<Utc>::from_timestamp(ts, 0) {
-            let local_dt = utc_dt.with_timezone(&Local);
-            let hour24 = local_dt.hour();
-            let minute = local_dt.minute();
-            let hour12 = if hour24 % 12 == 0 { 12 } else { hour24 % 12 };
-            let meridiem = if hour24 < 12 { "AM" } else { "PM" };
-            labels.push(format!("{hour24:02}:{minute:02}"));
-            labels.push(format!("{hour24}:{minute:02}"));
-            labels.push(format!("{hour12}:{minute:02} {meridiem}"));
-            labels.push(format!("{hour12}:{minute:02}\u{202f}{meridiem}"));
-            labels.push(format!("{hour12}:{minute:02}\u{00a0}{meridiem}"));
-            labels.push(format!("{hour12:02}:{minute:02} {meridiem}"));
-            labels.push(format!("{hour12:02}:{minute:02}\u{202f}{meridiem}"));
-            labels.push(format!("{hour12:02}:{minute:02}\u{00a0}{meridiem}"));
-        }
-        ts += 60;
-    }
-    labels
-}
+use crate::storage::SmsClaimOutcome;
 
 const VERIFICATION_LINK_TRAILING: &[char] = &[
     '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '\'',
@@ -1829,7 +1799,7 @@ impl Broker {
         }
 
         let legacy_key = |id: &str| sha256_hex(&format!("messages\0{resolved_source_id}\0{id}"));
-        let replay_keys = |msg: &TextMessage, received_at: DateTime<Utc>| {
+        let replay_keys = |msg: &TextMessage| {
             let mut keys = vec![legacy_key(&msg.message_id)];
             if msg.message_id.starts_with("ax:") {
                 keys.push(
@@ -1839,9 +1809,6 @@ impl Broker {
                 for label in ["Now", "Just now", "Just Now", "now", "just now"] {
                     keys.push(legacy_key(&ax_row_id(&msg.sender, label, &msg.body)));
                 }
-                for label in ax_clock_labels(received_at, now, max_age_seconds) {
-                    keys.push(legacy_key(&ax_row_id(&msg.sender, &label, &msg.body)));
-                }
                 keys.sort_unstable();
                 keys.dedup();
             }
@@ -1850,7 +1817,7 @@ impl Broker {
 
         let mut fresh = Vec::new();
         for (cand_msg, cand_code, cand_received_at) in newest {
-            let cand_keys = replay_keys(&cand_msg, cand_received_at);
+            let cand_keys = replay_keys(&cand_msg);
             let present = self.store.sms_consumed_count(&cand_keys)?;
             if present > 0 {
                 if present < cand_keys.len() {
@@ -1858,7 +1825,7 @@ impl Broker {
                 }
                 continue;
             }
-            fresh.push((cand_msg, cand_code, cand_keys));
+            fresh.push((cand_msg, cand_code, cand_received_at, cand_keys));
         }
         if fresh.is_empty() {
             return Err(BrokerError::AuthCode {
@@ -1876,30 +1843,50 @@ impl Broker {
             ));
         }
 
-        let (msg, code, keys) = fresh.into_iter().next().unwrap();
-        let claim = || {
-            if !self.store.claim_sms(&keys, &json!({"used_at": now_iso()}))? {
-                return Err(BrokerError::AuthCode {
-                    reason: "otp_consumed".into(),
-                    message: "Authentication code already consumed".into(),
-                    next_action: "Check whether sign-in succeeded before requesting another code".into(),
-                    retryable: true,
-                });
-            }
+        let (msg, code, received_at, keys) = fresh.into_iter().next().unwrap();
+        let is_ax = msg.message_id.starts_with("ax:");
+        let ax_cutoff = now.min(received_at) - chrono::Duration::seconds(3660);
+        if is_ax
+            && self
+                .store
+                .has_legacy_ax_audit(&resolved_source_id, &msg.conversation_id, ax_cutoff)?
+        {
+            return Err(BrokerError::auth_code(
+                "otp_timestamp_unavailable",
+                "Legacy Messages sidebar claim without stable replay protection detected on this source",
+                "Use a configured database Messages source or upgrade all local readers",
+            ));
+        }
 
-            self.store.audit(
-                agent_id,
-                "messages.otp",
-                &resolved_source_id,
-                &now_iso(),
-                &json!({
-                    "conversation_id": msg.conversation_id,
-                    "message_id": msg.message_id,
-                    "target_origin": normalized_target,
-                    "purpose": normalized_purpose,
-                    "origin_policy": policy,
-                }),
-            )
+        let claim = || match self.store.claim_and_audit_sms(
+            &keys,
+            &json!({"used_at": now_iso()}),
+            agent_id,
+            &resolved_source_id,
+            &now_iso(),
+            &json!({
+                "conversation_id": msg.conversation_id,
+                "message_id": msg.message_id,
+                "target_origin": normalized_target,
+                "purpose": normalized_purpose,
+                "origin_policy": policy,
+            }),
+            is_ax,
+            &msg.conversation_id,
+            ax_cutoff,
+        )? {
+            SmsClaimOutcome::Claimed => Ok(()),
+            SmsClaimOutcome::LegacyAxIsolated => Err(BrokerError::auth_code(
+                "otp_timestamp_unavailable",
+                "Legacy Messages sidebar claim without stable replay protection detected on this source",
+                "Use a configured database Messages source or upgrade all local readers",
+            )),
+            SmsClaimOutcome::Consumed => Err(BrokerError::AuthCode {
+                reason: "otp_consumed".into(),
+                message: "Authentication code already consumed".into(),
+                next_action: "Check whether sign-in succeeded before requesting another code".into(),
+                retryable: true,
+            }),
         };
 
         delivery.finish_with_claim(self, json!({
@@ -2404,34 +2391,68 @@ mod tests {
         };
         use chrono::{Local, Timelike};
         use serde_json::json;
+        use std::sync::{Arc, Barrier, Mutex};
 
         let agent = "service:fixture";
         let now = Local::now();
         let body = format!("Care verification code is {}", "71".repeat(3));
+        let fresh_body = format!("Care verification code is {}", "79".repeat(3));
         let hour24 = now.hour();
         let minute = now.minute();
         let hour12 = if hour24 % 12 == 0 { 12 } else { hour24 % 12 };
         let meridiem = if hour24 < 12 { "AM" } else { "PM" };
-        let clock_labels = [
-            format!("{hour24:02}:{minute:02}"),
-            format!("{hour24}:{minute:02}"),
+        let meridiem_lower = meridiem.to_lowercase();
+        let mut clock_labels = vec![
+            format!("{hour12}:{minute:02} {meridiem_lower}"),
+            format!("{hour12}:{minute:02}  {}{}", &meridiem_lower[..1], &meridiem[1..]),
+            format!("{hour12:02}:{minute:02}\u{202f}{meridiem_lower}"),
             format!("{hour12}:{minute:02} {meridiem}"),
-            format!("{hour12}:{minute:02}\u{202f}{meridiem}"),
+            format!("{hour24:02}:{minute:02}"),
         ];
-        let legacy_key = |label: &str| {
-            let row_id = ax_row_id("Care", label, &body);
-            super::sha256_hex(&format!("messages\0messages\0{row_id}"))
-        };
-        let ax_rows = |label: &str| {
+        let unpadded = format!("{hour24}:{minute:02}");
+        if !clock_labels.contains(&unpadded) {
+            clock_labels.push(unpadded);
+        }
+        let ax_rows = |label: &str, text: &str| {
             parse_ax_messages_snapshot(
-                &format!("@a2 statictext \"Care, Unread, {body}, {label}\""),
+                &format!("@a2 statictext \"Care, Unread, {text}, {label}\""),
                 Some(now),
             )
+        };
+        let legacy_claim_and_audit = |store: &Store, label: &str| -> &'static str {
+            let row_id = ax_row_id("Care", label, &body);
+            let used_key = super::sha256_hex(&format!("messages\0messages\0{row_id}"));
+            if !store
+                .put_if_absent("otp-consumed", &used_key, &json!({"used_at": super::now_iso()}))
+                .unwrap()
+            {
+                return "consumed";
+            }
+            match store.audit(
+                agent,
+                "messages.otp",
+                "messages",
+                &super::now_iso(),
+                &json!({
+                    "conversation_id": "ax:Care",
+                    "message_id": row_id,
+                    "target_origin": "https://care.test",
+                    "purpose": "login",
+                    "origin_policy": "target-origin",
+                }),
+            ) {
+                Ok(()) => "issued",
+                Err(BrokerError::Storage(msg)) if msg.contains("legacy_ax_replay_unsupported") => {
+                    "isolated"
+                }
+                Err(err) => panic!("unexpected legacy audit error: {err:?}"),
+            }
         };
         let args = json!({"target_origin":"https://care.test","purpose":"login",
                           "wait_seconds":0,"delivery":"fmu"});
 
-        // Order 1: Candidate claims "Now" -> reopen -> legacy 0.3.7 clock labels blocked.
+        // Order 1: Candidate claims "Now" -> reopen -> legacy 0.3.7 arbitrary/lowercase labels
+        // are aborted by SQLite trigger before delivery, while DB & email.otp stay unaffected.
         let dir = tempfile::tempdir().unwrap();
         let db1 = dir.path().join("order1.sqlite3");
         {
@@ -2439,44 +2460,162 @@ mod tests {
             b.create_agent(agent).unwrap();
             b.enable_trusted_local(agent).unwrap();
             b.add_source("messages", "messages", "Fixture").unwrap();
-            b.set_memory_texts(ax_rows("Now"));
+            b.set_memory_texts(ax_rows("Now", &body));
             assert!(
                 b.request_messages_auth_code(agent, args.as_object().unwrap())
                     .unwrap()["handle"]
                     .is_string()
             );
+            assert_eq!(b.store().count("otp-consumed").unwrap(), 6);
         }
         let reopened1 = Store::open_with_key(&db1, &[b'k'; 32]).unwrap();
         for label in &clock_labels {
-            assert!(
-                !reopened1
-                    .put_if_absent("otp-consumed", &legacy_key(label), &json!({"used_at": "legacy"}))
-                    .unwrap(),
-                "expected clock label {label} to be claimed"
+            assert_eq!(
+                legacy_claim_and_audit(&reopened1, label),
+                "isolated",
+                "expected legacy AX audit for {label} to be isolated"
             );
         }
+        assert_eq!(reopened1.audits().unwrap().len(), 1);
+        assert_eq!(reopened1.audits().unwrap()[0]["metadata"]["ax_replay_v1"], true);
+        // Legacy DB source on a distinct source_id and email.otp are unaffected.
+        reopened1
+            .audit(
+                agent,
+                "messages.otp",
+                "messages-db",
+                &super::now_iso(),
+                &json!({"conversation_id": "thread", "message_id": "db-1"}),
+            )
+            .unwrap();
+        reopened1
+            .audit(
+                agent,
+                "email.otp",
+                "mail",
+                &super::now_iso(),
+                &json!({"message_id": "m-1"}),
+            )
+            .unwrap();
+        assert_eq!(reopened1.audits().unwrap().len(), 3);
+        // Candidate-vs-Candidate relabel stays consumed, and a fresh AX code still succeeds.
+        let mut cand1 = Broker::new(reopened1).unwrap();
+        cand1.set_memory_texts(ax_rows(&clock_labels[0], &body));
+        assert!(matches!(
+            cand1.request_messages_auth_code(agent, args.as_object().unwrap()),
+            Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
+        ));
+        cand1.set_memory_texts(ax_rows("Now", &fresh_body));
+        assert!(
+            cand1
+                .request_messages_auth_code(agent, args.as_object().unwrap())
+                .unwrap()["handle"]
+                .is_string()
+        );
 
-        // Order 2: Legacy 0.3.7 claims single clock label -> reopen -> candidate "Now" rejected.
-        for (idx, label) in [&clock_labels[0], &clock_labels[3]].into_iter().enumerate() {
+        // Order 2: Legacy 0.3.7 claims single lowercase/multi-space/24h clock label -> reopen ->
+        // candidate "Now" fails closed with otp_timestamp_unavailable and 0 extra audits.
+        for (idx, label) in [&clock_labels[0], &clock_labels[1], &clock_labels[4]]
+            .into_iter()
+            .enumerate()
+        {
             let db2 = dir.path().join(format!("order2_{idx}.sqlite3"));
             {
                 let mut b = Broker::new(Store::open_with_key(&db2, &[b'k'; 32]).unwrap()).unwrap();
                 b.create_agent(agent).unwrap();
                 b.enable_trusted_local(agent).unwrap();
                 b.add_source("messages", "messages", "Fixture").unwrap();
-                assert!(
-                    b.store()
-                        .put_if_absent("otp-consumed", &legacy_key(label), &json!({"used_at": "legacy"}))
-                        .unwrap()
-                );
+                assert_eq!(legacy_claim_and_audit(b.store(), label), "issued");
             }
             let mut cand = Broker::new(Store::open_with_key(&db2, &[b'k'; 32]).unwrap()).unwrap();
-            cand.set_memory_texts(ax_rows("Now"));
+            cand.set_memory_texts(ax_rows("Now", &body));
             assert!(matches!(
                 cand.request_messages_auth_code(agent, args.as_object().unwrap()),
-                Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_consumed"
+                Err(BrokerError::AuthCode { reason, .. }) if reason == "otp_timestamp_unavailable"
             ));
-            assert!(cand.store().audits().unwrap().is_empty());
+            assert_eq!(cand.store().audits().unwrap().len(), 1);
+        }
+
+        // Concurrent mixed-runtime races: Candidate "Now" vs Legacy lowercase / multi-space labels.
+        for trial in 0..6 {
+            let race_db = dir.path().join(format!("race_{trial}.sqlite3"));
+            {
+                let mut b = Broker::new(Store::open_with_key(&race_db, &[b'k'; 32]).unwrap()).unwrap();
+                b.create_agent(agent).unwrap();
+                b.enable_trusted_local(agent).unwrap();
+                b.add_source("messages", "messages", "Fixture").unwrap();
+            }
+            let barrier = Arc::new(Barrier::new(2));
+            let outcomes = Arc::new(Mutex::new(Vec::<String>::new()));
+            let race_label = clock_labels[trial % 3].clone();
+
+            let db_c = race_db.clone();
+            let bar_c = barrier.clone();
+            let out_c = outcomes.clone();
+            let rows_c = ax_rows("Now", &body);
+            let args_c = args.clone();
+            let t_cand = std::thread::spawn(move || {
+                let mut b = Broker::new(Store::open_with_key(&db_c, &[b'k'; 32]).unwrap()).unwrap();
+                b.set_memory_texts(rows_c);
+                bar_c.wait();
+                let res = match b.request_messages_auth_code(agent, args_c.as_object().unwrap()) {
+                    Ok(_) => "issued".to_string(),
+                    Err(BrokerError::AuthCode { reason, .. }) => reason,
+                    Err(err) => panic!("unexpected cand error: {err:?}"),
+                };
+                out_c.lock().unwrap().push(res);
+            });
+
+            let db_l = race_db.clone();
+            let bar_l = barrier.clone();
+            let out_l = outcomes.clone();
+            let body_l = body.clone();
+            let t_legacy = std::thread::spawn(move || {
+                let s = Store::open_with_key(&db_l, &[b'k'; 32]).unwrap();
+                bar_l.wait();
+                let row_id = ax_row_id("Care", &race_label, &body_l);
+                let used_key = super::sha256_hex(&format!("messages\0messages\0{row_id}"));
+                let res = if !s
+                    .put_if_absent("otp-consumed", &used_key, &json!({"used_at": super::now_iso()}))
+                    .unwrap()
+                {
+                    "consumed"
+                } else {
+                    match s.audit(
+                        agent,
+                        "messages.otp",
+                        "messages",
+                        &super::now_iso(),
+                        &json!({
+                            "conversation_id": "ax:Care",
+                            "message_id": row_id,
+                            "target_origin": "https://care.test",
+                            "purpose": "login",
+                            "origin_policy": "target-origin",
+                        }),
+                    ) {
+                        Ok(()) => "issued",
+                        Err(BrokerError::Storage(msg))
+                            if msg.contains("legacy_ax_replay_unsupported") =>
+                        {
+                            "isolated"
+                        }
+                        Err(err) => panic!("unexpected legacy error: {err:?}"),
+                    }
+                };
+                out_l.lock().unwrap().push(res.to_string());
+            });
+
+            t_cand.join().unwrap();
+            t_legacy.join().unwrap();
+            let res = outcomes.lock().unwrap();
+            assert_eq!(
+                res.iter().filter(|r| r.as_str() == "issued").count(),
+                1,
+                "trial={trial} outcomes={res:?}"
+            );
+            let check = Store::open_with_key(&race_db, &[b'k'; 32]).unwrap();
+            assert_eq!(check.audits().unwrap().len(), 1);
         }
     }
 

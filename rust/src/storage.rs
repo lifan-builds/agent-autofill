@@ -3,6 +3,7 @@
 
 //! Wire-compatible encrypted SQLite store matching Python `agent_autofill/storage.py`.
 
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use rand::RngCore;
@@ -21,7 +22,29 @@ use zeroize::Zeroizing;
 use crate::error::BrokerError;
 use crate::fernet::FernetCipher;
 use crate::keychain::KeyringProvider;
+use crate::scope::parse_iso_datetime;
 use crate::secrets::SecretBytes;
+
+const LEGACY_AX_AUDIT_TRIGGER: &str = "
+create trigger if not exists block_legacy_ax_audit
+before insert on audit
+when new.operation = 'messages.otp'
+  and exists (select 1 from store_meta where key = 'ax_stable_replay_v1:' || new.resource)
+  and not exists (
+    select 1 from store_meta
+    where key = 'sms_audit_token:' || new.resource and value = new.created_at
+  )
+begin
+  select raise(abort, 'legacy_ax_replay_unsupported');
+end;
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SmsClaimOutcome {
+    Claimed,
+    Consumed,
+    LegacyAxIsolated,
+}
 
 const SECRET_AUDIT_KEY_PARTS: &[&str] = &[
     "access",
@@ -368,6 +391,10 @@ impl Store {
                 )
                 .map_err(|e| BrokerError::Storage(format!("sqlite key_check insert failed: {e}")))?;
         }
+
+        store.conn.lock()
+            .execute_batch(LEGACY_AX_AUDIT_TRIGGER)
+            .map_err(|e| BrokerError::Storage(format!("sqlite trigger failed: {e}")))?;
 
         store.purge_legacy_otp_markers()?;
         Ok(store)
@@ -737,6 +764,153 @@ impl Store {
             }
         }
         Ok(present)
+    }
+
+    fn has_legacy_ax_audit_conn(
+        &self,
+        conn: &Connection,
+        source: &str,
+        conversation_id: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<bool, BrokerError> {
+        let mut stmt = conn
+            .prepare(
+                "select created_at, metadata from audit
+                 where operation='messages.otp' and resource=?1 order by id desc",
+            )
+            .map_err(|e| BrokerError::Storage(format!("sqlite prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map(params![source], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .map_err(|e| BrokerError::Storage(format!("sqlite query failed: {e}")))?;
+        for row in rows {
+            let (created_at, raw_meta) =
+                row.map_err(|e| BrokerError::Storage(format!("sqlite row failed: {e}")))?;
+            if let Some(ts) = created_at.as_deref().and_then(parse_iso_datetime)
+                && ts < cutoff
+            {
+                continue;
+            }
+            let Some(raw) = raw_meta else {
+                continue;
+            };
+            let meta = match self.open_envelope(&raw) {
+                Ok(v) => v,
+                Err(_) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+            };
+            let Some(obj) = meta.as_object() else {
+                continue;
+            };
+            if obj.get("ax_replay_v1").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(msg_id) = obj.get("message_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !msg_id.starts_with("ax:") {
+                continue;
+            }
+            let row_conv = obj.get("conversation_id").and_then(Value::as_str);
+            if row_conv.is_none() || row_conv == Some(conversation_id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn has_legacy_ax_audit(
+        &self,
+        source: &str,
+        conversation_id: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<bool, BrokerError> {
+        let conn = self.conn.lock();
+        self.has_legacy_ax_audit_conn(&conn, source, conversation_id, cutoff)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_and_audit_sms(
+        &self,
+        keys: &[String],
+        value: &Value,
+        agent_id: &str,
+        source: &str,
+        created_at: &str,
+        metadata: &Value,
+        is_ax: bool,
+        conversation_id: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<SmsClaimOutcome, BrokerError> {
+        if keys.is_empty() {
+            return Ok(SmsClaimOutcome::Consumed);
+        }
+        let sealed_keys: Vec<String> = keys
+            .iter()
+            .map(|_| self.seal(value))
+            .collect::<Result<_, _>>()?;
+        let mut audit_meta = metadata.clone();
+        if is_ax && let Some(obj) = audit_meta.as_object_mut() {
+            obj.insert("ax_replay_v1".into(), Value::Bool(true));
+        }
+        let sealed_audit = self.seal(&redact_audit(&audit_meta))?;
+
+        let conn = self.conn.lock();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| BrokerError::Storage(format!("sqlite begin failed: {e}")))?;
+
+        if is_ax && self.has_legacy_ax_audit_conn(&tx, source, conversation_id, cutoff)? {
+            let _ = tx.rollback();
+            return Ok(SmsClaimOutcome::LegacyAxIsolated);
+        }
+
+        let mut inserted = 0;
+        for (key, sealed_val) in keys.iter().zip(sealed_keys.iter()) {
+            inserted += tx
+                .execute(
+                    "insert into kv(namespace,key,value) values('otp-consumed',?1,?2)
+                     on conflict(namespace,key) do nothing",
+                    params![key, sealed_val],
+                )
+                .map_err(|e| BrokerError::Storage(format!("sqlite insert failed: {e}")))?;
+        }
+        if inserted < keys.len() {
+            tx.commit()
+                .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
+            return Ok(SmsClaimOutcome::Consumed);
+        }
+        if is_ax {
+            tx.execute(
+                "insert or replace into store_meta(key, value) values (?1, '1')",
+                params![format!("ax_stable_replay_v1:{source}")],
+            )
+            .map_err(|e| BrokerError::Storage(format!("sqlite meta insert failed: {e}")))?;
+        }
+        let token_key = format!("sms_audit_token:{source}");
+        tx.execute(
+            "insert or replace into store_meta(key, value) values (?1, ?2)",
+            params![token_key, created_at],
+        )
+        .map_err(|e| BrokerError::Storage(format!("sqlite token insert failed: {e}")))?;
+        tx.execute(
+            "insert into audit(agent_id,operation,resource,created_at,metadata) values(?1,'messages.otp',?2,?3,?4)",
+            params![agent_id, source, created_at, sealed_audit],
+        )
+        .map_err(|e| BrokerError::Storage(format!("sqlite audit failed: {e}")))?;
+        tx.execute("delete from store_meta where key=?1", params![token_key])
+            .map_err(|e| BrokerError::Storage(format!("sqlite token cleanup failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| BrokerError::Storage(format!("sqlite commit failed: {e}")))?;
+        Ok(SmsClaimOutcome::Claimed)
     }
 
     // Complete partial claims from older clients. Only a writer that inserted

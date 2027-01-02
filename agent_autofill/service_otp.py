@@ -42,32 +42,6 @@ _MESSAGES_OTP_ORIGIN_POLICIES = {"target-origin", "messages-read"}
 _ALIASES = json.loads(Path(__file__).with_name("otp_aliases.json").read_text(encoding="utf8"))
 _OTP_SENDER_DOMAINS = {k: set(v) for k, v in _ALIASES["sender_domains"].items()}
 _SMS_OTP_BRAND_ALIASES = {k: set(v) for k, v in _ALIASES["brands"].items()}
-_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
-
-
-def _ax_clock_labels(received_at: datetime, now: datetime, max_age_seconds: int) -> set[str]:
-    window_secs = min(3600, max(300, max_age_seconds))
-    start_epoch = (int(received_at.timestamp()) - window_secs - 60) // 60 * 60
-    end_epoch = (int(max(received_at, now).timestamp()) + 120) // 60 * 60
-    labels: set[str] = set()
-    for ts in range(start_epoch, end_epoch + 1, 60):
-        local_dt = (_EPOCH_UTC + timedelta(seconds=ts)).astimezone()
-        hour24, minute = local_dt.hour, local_dt.minute
-        hour12 = hour24 % 12 or 12
-        meridiem = "AM" if hour24 < 12 else "PM"
-        labels.update(
-            (
-                f"{hour24:02d}:{minute:02d}",
-                f"{hour24}:{minute:02d}",
-                f"{hour12}:{minute:02d} {meridiem}",
-                f"{hour12}:{minute:02d}\u202f{meridiem}",
-                f"{hour12}:{minute:02d}\u00a0{meridiem}",
-                f"{hour12:02d}:{minute:02d} {meridiem}",
-                f"{hour12:02d}:{minute:02d}\u202f{meridiem}",
-                f"{hour12:02d}:{minute:02d}\u00a0{meridiem}",
-            )
-        )
-    return labels
 
 
 def _poll(wait_seconds: int) -> Iterator[int]:
@@ -1355,25 +1329,23 @@ class _OtpMixin:
             def legacy_key(message_id: str) -> str:
                 return hashlib.sha256(f"messages\0{resolved_source_id}\0{message_id}".encode()).hexdigest()
 
-            def replay_keys(msg: TextMessage, received_at: datetime) -> set[str]:
+            def replay_keys(msg: TextMessage) -> set[str]:
                 keys = {legacy_key(msg.message_id)}
                 if msg.message_id.startswith("ax:"):
                     keys.add(self.store.ax_replay_key(resolved_source_id, msg.sender, msg.body))
                     for label in ("Now", "Just now", "Just Now", "now", "just now"):
                         keys.add(legacy_key(_ax_row_id(msg.sender, label, msg.body)))
-                    for label in _ax_clock_labels(received_at, now, max_age_seconds):
-                        keys.add(legacy_key(_ax_row_id(msg.sender, label, msg.body)))
                 return keys
 
-            fresh: list[tuple[TextMessage, str, set[str]]] = []
+            fresh: list[tuple[TextMessage, str, datetime, set[str]]] = []
             for msg, cand_code, cand_received_at in newest:
-                cand_keys = replay_keys(msg, cand_received_at)
+                cand_keys = replay_keys(msg)
                 present = self.store.sms_consumed_count(cand_keys)
                 if present > 0:
                     if present < len(cand_keys):
                         self.store.claim_sms(cand_keys, {"used_at": now_iso()})
                     continue
-                fresh.append((msg, cand_code, cand_keys))
+                fresh.append((msg, cand_code, cand_received_at, cand_keys))
 
             if not fresh:
                 raise AuthCodeError(
@@ -1387,28 +1359,48 @@ class _OtpMixin:
                     "No unambiguous recent authentication code in Messages",
                     "Complete verification manually, narrow with sender/conversation_scope, or request one new code",
                 )
-            m, code, keys = fresh[0]
+            m, code, received_at, keys = fresh[0]
+            is_ax = m.message_id.startswith("ax:")
+            ax_cutoff = min(now, received_at) - timedelta(seconds=3660)
+            if is_ax and self.store.has_legacy_ax_audit(
+                resolved_source_id, m.conversation_id, ax_cutoff
+            ):
+                raise AuthCodeError(
+                    "otp_timestamp_unavailable",
+                    "Legacy Messages sidebar claim without stable replay protection detected on this source",
+                    "Use a configured database Messages source or upgrade all local readers",
+                )
 
             def claim() -> None:
-                if not self.store.claim_sms(keys, {"used_at": now_iso()}):
-                    raise AuthCodeError(
-                        "otp_consumed",
-                        "Authentication code already consumed",
-                        "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
-                    )
-                self.store.audit(
-                    agent_id,
-                    "messages.otp",
-                    resolved_source_id,
-                    now_iso(),
-                    {
+                outcome = self.store.claim_and_audit_sms(
+                    keys,
+                    {"used_at": now_iso()},
+                    agent_id=agent_id,
+                    source=resolved_source_id,
+                    created_at=now_iso(),
+                    metadata={
                         "conversation_id": m.conversation_id,
                         "message_id": m.message_id,
                         "target_origin": normalized_target,
                         "purpose": normalized_purpose,
                         "origin_policy": policy,
                     },
+                    is_ax=is_ax,
+                    conversation_id=m.conversation_id,
+                    cutoff=ax_cutoff,
                 )
+                if outcome == "legacy_ax_isolated":
+                    raise AuthCodeError(
+                        "otp_timestamp_unavailable",
+                        "Legacy Messages sidebar claim without stable replay protection detected on this source",
+                        "Use a configured database Messages source or upgrade all local readers",
+                    )
+                if outcome != "claimed":
+                    raise AuthCodeError(
+                        "otp_consumed",
+                        "Authentication code already consumed",
+                        "Check whether sign-in succeeded; otherwise request a new SMS code on the website",
+                    )
 
             if delivery == "fmu":
                 result = self.handles.issue(_normalize_origin(target_origin), {"code": code}, claim=claim)

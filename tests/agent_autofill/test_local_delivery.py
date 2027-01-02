@@ -979,32 +979,63 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
     import hashlib
     import os
     import socket as sock_mod
+    import sqlite3
     import threading
 
     from agent_autofill.messages_adapter import _ax_row_id
 
     now = datetime.now().astimezone()
     body = f"Care verification code is {'71' * 3}"
+    fresh_body = f"Care verification code is {'79' * 3}"
     hour24, minute = now.hour, now.minute
     hour12 = hour24 % 12 or 12
     meridiem = "AM" if hour24 < 12 else "PM"
-    clock_labels = [
-        f"{hour24:02d}:{minute:02d}",
-        f"{hour24}:{minute:02d}",
-        f"{hour12}:{minute:02d} {meridiem}",
-        f"{hour12}:{minute:02d}\u202f{meridiem}",
-    ]
+    meridiem_lower = meridiem.lower()
+    clock_labels = list(
+        dict.fromkeys(
+            [
+                f"{hour12}:{minute:02d} {meridiem_lower}",
+                f"{hour12}:{minute:02d}  {meridiem_lower[0]}{meridiem[1]}",
+                f"{hour12:02d}:{minute:02d}\u202f{meridiem_lower}",
+                f"{hour12}:{minute:02d} {meridiem}",
+                f"{hour24:02d}:{minute:02d}",
+                f"{hour24}:{minute:02d}",
+            ]
+        )
+    )
 
-    def legacy_key(label: str) -> str:
-        row_id = _ax_row_id("Care", label, body)
-        return hashlib.sha256(f"messages\0messages\0{row_id}".encode()).hexdigest()
-
-    def ax_rows(label: str):
+    def ax_rows(label: str, *, text: str = body):
         return parse_ax_messages_snapshot(
-            f'@a2 statictext "Care, Unread, {body}, {label}"', now=now
+            f'@a2 statictext "Care, Unread, {text}, {label}"', now=now
         )
 
-    # Order 1: Candidate claims "Now" -> reopen -> legacy 0.3.7 single-locator clock labels blocked.
+    def legacy_claim_and_audit(store: Store, label: str, *, source: str = "messages") -> str:
+        row_id = _ax_row_id("Care", label, body)
+        key_hash = hashlib.sha256(f"messages\0{source}\0{row_id}".encode()).hexdigest()
+        if not store.put_if_absent("otp-consumed", key_hash, {"used_at": now.astimezone(UTC).isoformat()}):
+            return "consumed"
+        try:
+            store.audit(
+                AGENT,
+                "messages.otp",
+                source,
+                now.astimezone(UTC).isoformat(),
+                {
+                    "conversation_id": "ax:Care",
+                    "message_id": row_id,
+                    "target_origin": ORIGIN,
+                    "purpose": "login",
+                    "origin_policy": "target-origin",
+                },
+            )
+        except sqlite3.IntegrityError as exc:
+            if "legacy_ax_replay_unsupported" in str(exc):
+                return "isolated"
+            raise
+        return "issued"
+
+    # Order 1: Candidate claims "Now" -> reopen -> legacy 0.3.7 arbitrary/lowercase clock labels
+    # are aborted by SQLite trigger before delivery, while DB & email.otp remain unaffected.
     db1 = tmp_path / "order1.sqlite3"
     key = b"k" * 32
     b1 = Broker(Store(db1, key=key))
@@ -1016,23 +1047,56 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
         AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
     )
     assert first["handle"].startswith("afh_v1_")
+    assert b1.store.count("otp-consumed") == 6
     b1.store.db.close()
 
     reopened1 = Store(db1, key=key)
     try:
         for label in clock_labels:
-            assert not reopened1.put_if_absent("otp-consumed", legacy_key(label), {"used_at": "legacy"}), label
+            assert legacy_claim_and_audit(reopened1, label) == "isolated", label
+        assert len(reopened1.audits()) == 1
+        assert reopened1.audits()[0]["metadata"]["ax_replay_v1"] is True
+        # Legacy DB source on a distinct source_id and email.otp are NOT blocked by AX isolation.
+        reopened1.audit(
+            AGENT,
+            "messages.otp",
+            "messages-db",
+            now.astimezone(UTC).isoformat(),
+            {"conversation_id": "thread", "message_id": "db-1"},
+        )
+        reopened1.audit(
+            AGENT,
+            "email.otp",
+            "mail",
+            now.astimezone(UTC).isoformat(),
+            {"message_id": "m-1"},
+        )
+        assert len(reopened1.audits()) == 3
+        # Candidate-vs-Candidate relabel stays consumed, and a fresh AX code still succeeds.
+        cand1 = Broker(reopened1)
+        cand1.texts = ax_rows(clock_labels[0])
+        with pytest.raises(AuthCodeError) as err:
+            cand1.request_messages_auth_code(
+                AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+            )
+        assert err.value.reason == "otp_consumed"
+        cand1.texts = ax_rows("Now", text=fresh_body)
+        second = cand1.request_messages_auth_code(
+            AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+        )
+        assert second["handle"].startswith("afh_v1_")
     finally:
         reopened1.db.close()
 
-    # Order 2: Legacy 0.3.7 claims single clock label -> reopen -> candidate "Now" rejected with 0 audits.
-    for idx, label in enumerate((clock_labels[0], clock_labels[3])):
+    # Order 2: Legacy 0.3.7 claims single lowercase/multi-space/24h clock label -> reopen ->
+    # candidate "Now" fails closed with otp_timestamp_unavailable and writes 0 audits.
+    for idx, label in enumerate((clock_labels[0], clock_labels[1], clock_labels[4])):
         db2 = tmp_path / f"order2_{idx}.sqlite3"
         seed = Broker(Store(db2, key=key))
         seed.create_agent(AGENT)
         seed.enable_trusted_local(AGENT)
         seed.add_source("messages", "messages", "Fixture")
-        assert seed.store.put_if_absent("otp-consumed", legacy_key(label), {"used_at": "legacy"})
+        assert legacy_claim_and_audit(seed.store, label) == "issued"
         seed.store.db.close()
 
         cand = Broker(Store(db2, key=key))
@@ -1042,10 +1106,76 @@ def test_ax_mixed_legacy_clock_labels_single_issuance(tmp_path, monkeypatch):
                 cand.request_messages_auth_code(
                     AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
                 )
-            assert err.value.reason == "otp_consumed"
-            assert cand.store.audits() == []
+            assert err.value.reason == "otp_timestamp_unavailable"
+            assert len(cand.store.audits()) == 1
         finally:
             cand.store.db.close()
+
+    # Concurrent mixed-runtime races (Candidate "Now" vs Legacy lowercase / multi-space labels):
+    # even when the DB starts without the trigger (legacy-created), strictly 1 winner and 1 audit.
+    for trial in range(6):
+        race_db = tmp_path / f"race_{trial}.sqlite3"
+        seed = Broker(Store(race_db, key=key))
+        seed.create_agent(AGENT)
+        seed.enable_trusted_local(AGENT)
+        seed.add_source("messages", "messages", "Fixture")
+        seed.store.db.execute("drop trigger if exists block_legacy_ax_audit")
+        seed.store.db.commit()
+        seed.store.db.close()
+
+        race_label = clock_labels[trial % 3]
+        barrier = threading.Barrier(2)
+        outcomes: list[str] = []
+        lock = threading.Lock()
+
+        def run_cand():
+            s = Store(race_db, key=key)
+            try:
+                b = Broker(s)
+                b.texts = ax_rows("Now")
+                barrier.wait()
+                try:
+                    b.request_messages_auth_code(
+                        AGENT, target_origin=ORIGIN, purpose="login", wait_seconds=0, delivery="fmu"
+                    )
+                    res = "issued"
+                except AuthCodeError as exc:
+                    res = exc.reason
+                with lock:
+                    outcomes.append(res)
+            finally:
+                s.db.close()
+
+        def run_legacy():
+            # Simulate a pre-trigger legacy connection opened before candidate adds the trigger.
+            raw = sqlite3.connect(race_db, timeout=10)
+            raw.execute("pragma busy_timeout=10000")
+            s = Store.__new__(Store)
+            s._path = race_db
+            s._identity = race_db.stat()
+            s._ro_immutable_before = None
+            s._init_cipher(key)
+            s.db = raw
+            try:
+                barrier.wait()
+                res = legacy_claim_and_audit(s, race_label)
+                with lock:
+                    outcomes.append(res)
+            finally:
+                raw.close()
+
+        t1 = threading.Thread(target=run_cand)
+        t2 = threading.Thread(target=run_legacy)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert outcomes.count("issued") == 1, f"trial={trial} label={race_label} outcomes={outcomes}"
+        check = Store(race_db, key=key)
+        try:
+            assert len(check.audits()) == 1
+        finally:
+            check.db.close()
 
     # Shared legacy 0.3.7 daemon (no stable_ax_replay in /v1/health) excludes AX fail-closed
     # while keeping db queue interop working.
