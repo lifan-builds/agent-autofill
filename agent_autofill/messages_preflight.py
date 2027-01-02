@@ -137,7 +137,9 @@ def preflight(
             config = store.get("connection", source)
             if not config or config.get("kind") != "messages" or config.get("source_id", source) != source:
                 return "source_unavailable"
-            adapter = MacMessagesAdapter(config.get("database"), backend=config.get("backend", "auto"))
+            if config.get("backend") != "db":
+                return "otp_timestamp_unavailable"
+            adapter = MacMessagesAdapter(config.get("database"), backend="db")
     except (BrokerError, OSError, sqlite3.Error, ValueError, TypeError):
         return "binding_unavailable"
     return _timing(adapter, scope["sender"], scope["conversation_scope"])

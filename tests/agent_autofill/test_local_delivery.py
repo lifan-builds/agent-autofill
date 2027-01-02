@@ -598,7 +598,9 @@ def test_messages_preflight_is_readonly_and_requires_pinned_precise_scope(
             "connection", "sidebar", {"kind": "messages", "source_id": "sidebar", "backend": "ax"}
         )
         connected.broker.store.put(
-            "connection", "default", {"kind": "messages", "source_id": "default", "backend": "auto"}
+            "connection",
+            "default",
+            {"kind": "messages", "source_id": "default", "database": str(chat_db), "backend": "auto"},
         )
         connected.broker.store.put(
             "connection",
